@@ -420,6 +420,13 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     };
   };
 
+  /** 出生/重连窗口里 entity 可能尚未出现；水层判断必须容忍这个真实中间态。 */
+  const selfInWater = (): boolean => {
+    const position = bot.entity?.position;
+    if (position == null) return false;
+    return bot.entity?.isInWater === true || isInWaterLike(bot, position, null);
+  };
+
   // 每秒扫一次，但只有状态变化才发事件（边缘触发），不按秒刷。
   const ENGAGE_COOLDOWN_MS = 3000;
   /** 一次 KillAura 最多连续打多久：太长会把排队的模型动作也拖住。 */
@@ -476,6 +483,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   const scanCombat = (): void => {
     if (!combatEnabled || combatReflexRunning) return;
+    if (bot.entity == null) return; // 还没出生：没有坐标就没法算战斗
     const targets = scanTargets(bot, 16);
     const hostiles = targets.filter((target) => target.kind !== 'food');
     const self = combatSelf();
@@ -497,8 +505,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     }
     // **只打和自己同一层（水/陆）的目标**：岸上别下水追鱼/溺尸，水里也别去够岸上的怪。
     // 否则模型走在河边时身体会被抢去追水里的目标，最后被溺水反射接管。
-    const selfInWater = bot.entity?.isInWater === true || isInWaterLike(bot, bot.entity.position, null);
-    const sameSurface = targets.filter((target) => (target.inWater === true) === selfInWater);
+    const wet = selfInWater();
+    const sameSurface = targets.filter((target) => (target.inWater === true) === wet);
     // 同层里优先打敌人；同层没有敌人时就打同层的食物动物（狩猎补给）。
     const engageable = hostiles.length > 0 ? sameSurface.filter((target) => target.kind !== 'food') : sameSurface;
     if (engageable.length === 0) return;
@@ -606,11 +614,9 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   const runKillAura = async (context: ActionContext): Promise<void> => {
     // KillAura：见啥打啥，按目标战斗力从高到低；每杀一只顺手捡掉落。
     const deadline = Date.now() + KILLAURA_MAX_MS;
-    const selfInWaterNow = (): boolean =>
-      bot.entity?.isInWater === true || isInWaterLike(bot, bot.entity.position, null);
     while (!context.signal.aborted && Date.now() < deadline) {
       // 每轮重新算一次水层：追到水边就别继续追水里的目标。
-      const wet = selfInWaterNow();
+      const wet = selfInWater();
       const targets = scanTargets(bot, 16).filter((target) => (target.inWater === true) === wet);
       if (targets.length === 0) {
         await pickupDrops(bot, context, { radius: 12, budgetMs: DROP_PICKUP_MS });

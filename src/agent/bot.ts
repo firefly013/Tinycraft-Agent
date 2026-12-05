@@ -120,6 +120,23 @@ export function withToolChoice(payload: unknown, choice: 'auto' | 'required'): u
   return { ...body, tool_choice: choice };
 }
 
+/**
+ * DeepSeek 的 thinkingLevelMap.off=null 会让 pi-ai 省略 thinking 字段，
+ * 但 OpenCode Go 默认仍可能启用思考。off 必须显式发送 disabled。
+ */
+export function withThinkingOff(
+  payload: unknown,
+  model: { reasoning?: boolean; compat?: unknown },
+  thinkingLevel: ModelThinkingLevel | undefined,
+): unknown {
+  const thinkingFormat = (model.compat as { thinkingFormat?: unknown } | undefined)?.thinkingFormat;
+  if (thinkingLevel !== 'off' || model.reasoning !== true || thinkingFormat !== 'deepseek') {
+    return undefined;
+  }
+  if (payload == null || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
+  return { ...(payload as Record<string, unknown>), thinking: { type: 'disabled' } };
+}
+
 export interface Baseline {
   runner: Runner;
   conversation: Conversation;
@@ -146,6 +163,14 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     afterResponse: () => {
       runner?.requestFinished();
       return undefined;
+    },
+  });
+
+  // DeepSeek 的 off 映射为 null，pi-ai 会省略字段；这里补成显式 disabled。
+  const thinkingOffHook = hook(GenerationTask, {
+    beforeProviderRequest: ({ model, payload }) => {
+      const replaced = withThinkingOff(payload, model, options.thinkingLevel);
+      return replaced === undefined ? undefined : { payload: replaced };
     },
   });
 
@@ -206,6 +231,7 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.compaction == null ? {} : { compaction: options.compaction }),
     hooks: [
       requestHooks,
+      thinkingOffHook,
       toolChoiceHook,
       chatHook,
       ...(options.extraHooks ?? []),

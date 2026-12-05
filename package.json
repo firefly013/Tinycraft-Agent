@@ -40,5 +40,11 @@
   "overrides": {
     "canvas": "3.2.3",
     "gl": "8.1.6"
+  },
+  "allowScripts": {
+    "canvas@3.2.3": true,
+    "gl@8.1.6": true,
+    "protobufjs@7.6.6": true,
+    "@google/genai@2.21.0": true
   }
 }

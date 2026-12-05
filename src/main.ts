@@ -141,14 +141,6 @@ const verbose = env.TRACE === '1';
 const systemPrompt = resolveSystemPrompt(bot, configRoot, SYSTEM_PROMPT, env.SYSTEM_PROMPT);
 const initMessage = resolveInitMessage(bot, configRoot, INIT_MESSAGE, env.INIT_MESSAGE);
 
-let prompt = systemPrompt;
-
-// 结构化日志：bots/<name>/logs/agent-YYYYMMDD.log + request-<页>.log
-const logger = createLogger({ dir: `./${bot.dir}/logs` });
-logger
-  .with('boot')
-  .info({ bot: botName, host, port, username, provider: providerId, model: modelId, thinking: thinkingLevel, vision, combat });
-
 // Token 预算：跨进程重启持久化；达到上限写停机标记并退出，supervisor 也会看同一文件。
 // TOKEN_BUDGET=0（或 unlimited/none）表示不限：只统计用量，不做硬停。
 const rawBudgetText = String(env.TOKEN_BUDGET ?? '').trim().toLowerCase();
@@ -159,6 +151,15 @@ const rawBudget =
       ? DEFAULT_TOKEN_BUDGET
       : Number(rawBudgetText);
 const tokenLimit = Number.isFinite(rawBudget) && rawBudget >= 0 ? Math.floor(rawBudget) : DEFAULT_TOKEN_BUDGET;
+
+let prompt = systemPrompt;
+
+// 结构化日志：bots/<name>/logs/agent-YYYYMMDD.log + request-<页>.log
+const logger = createLogger({ dir: `./${bot.dir}/logs` });
+logger
+  .with('boot')
+  .info({ bot: botName, host, port, username, provider: providerId, model: modelId, thinking: thinkingLevel, vision, combat });
+
 const budgetStatePath = resolve('state', 'token-budget.json');
 const budgetStopPath = resolve('state', 'token-budget-exhausted');
 const budget = createTokenBudget({

@@ -9,7 +9,7 @@ import type { Storage } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
-import { splitChatText, startBaseline, withToolChoice } from '../src/agent/bot.ts';
+import { splitChatText, startBaseline, withThinkingOff, withToolChoice } from '../src/agent/bot.ts';
 import type { Baseline, BuildingBridge } from '../src/agent/bot.ts';
 
 class FakeBody {
@@ -165,6 +165,21 @@ test('withToolChoice：只在有 tools 时注入；auto 原样不动', () => {
   assert.equal(withToolChoice(payload, 'auto'), undefined);
   assert.equal(withToolChoice({ model: 'm', messages: [] }, 'required'), undefined, '没工具不注入（压缩请求）');
   assert.equal(withToolChoice(null, 'required'), undefined);
+});
+
+test('withThinkingOff：DeepSeek 格式显式禁用思考，其他模式不改', () => {
+  const payload = { model: 'deepseek-v4.1-flash', messages: [] };
+  const deepseek = { reasoning: true, compat: { thinkingFormat: 'deepseek' } };
+  assert.deepEqual(withThinkingOff(payload, deepseek, 'off'), {
+    ...payload,
+    thinking: { type: 'disabled' },
+  });
+  assert.equal(withThinkingOff(payload, deepseek, 'low'), undefined);
+  assert.equal(
+    withThinkingOff(payload, { reasoning: true, compat: { thinkingFormat: 'qwen' } }, 'off'),
+    undefined,
+  );
+  assert.equal(withThinkingOff(null, deepseek, 'off'), undefined);
 });
 
 test('建筑：Session ID、审稿、打回、接受工具完整接线', async () => {

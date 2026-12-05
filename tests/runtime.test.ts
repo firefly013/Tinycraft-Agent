@@ -4,12 +4,74 @@ import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { MemoryStorage } from '@earendil-works/pi-durable';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
-import { openRuntime } from '../src/agent/runtime.ts';
+import { openRuntime, retryPolicyForProvider } from '../src/agent/runtime.ts';
 import { createIntakeDeps } from '../src/agent/bridge.ts';
 import { runnerTools } from '../src/agent/loop.ts';
 import { Runner } from '../src/agent/runner.ts';
 import type { Body } from '../src/agent/runner.ts';
 import type { ToolDeclaration } from '../src/shared/tools.ts';
+
+test('OpenCode Go 的可重试错误无限重试且不退避', () => {
+  assert.deepEqual(retryPolicyForProvider('opencode-go'), {
+    enabled: true,
+    maxRetries: Number.POSITIVE_INFINITY,
+    baseDelayMs: 0,
+    maxAgentDelayMs: 0,
+  });
+});
+
+test('其它 provider 不覆盖 pi-durable 的默认重试策略', () => {
+  assert.equal(retryPolicyForProvider('faux'), undefined);
+});
+
+test('OpenCode Go 连续两次超时后自动重试并完成', async () => {
+  const faux = fauxProvider({ provider: 'opencode-go' });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runtime = await openRuntime({
+    models,
+    model: { provider: 'opencode-go', modelId: faux.getModel().id },
+    storage: new MemoryStorage(),
+    systemPrompt: () => '你是机器人。',
+  });
+  faux.setResponses([
+    fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Request timed out.' }),
+    fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'Request timed out.' }),
+    fauxAssistantMessage('恢复成功'),
+  ]);
+
+  const settled = await (
+    await runtime.conversation.submit({ type: 'input', content: '继续' }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
+
+  assert.equal(settled.status, 'done');
+  assert.equal(faux.state.callCount, 3);
+  await runtime.close();
+});
+
+test('OpenCode Go 的配额错误不重试，快速失败', async () => {
+  const faux = fauxProvider({ provider: 'opencode-go' });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runtime = await openRuntime({
+    models,
+    model: { provider: 'opencode-go', modelId: faux.getModel().id },
+    storage: new MemoryStorage(),
+    systemPrompt: () => '你是机器人。',
+  });
+  faux.setResponses([
+    fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'insufficient_quota' }),
+    fauxAssistantMessage('不应到达'),
+  ]);
+
+  const settled = await (
+    await runtime.conversation.submit({ type: 'input', content: '继续' }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
+
+  assert.equal(settled.status, 'unanswered');
+  assert.equal(faux.state.callCount, 1);
+  await runtime.close();
+});
 
 async function setup(): Promise<{
   runtime: Awaited<ReturnType<typeof openRuntime>>;

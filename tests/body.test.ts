@@ -179,6 +179,40 @@ test('视觉：spawn 之前不初始化相机（不再构造时读 bot.entity）
   body.close();
 });
 
+test('出生前扫描：entity 尚未出现时不崩溃，也不发自动事件', () => {
+  const raw = makeRawBot();
+  raw.bot.entity = undefined;
+  const events: LogEvent[] = [];
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => '砍三棵树',
+    onEvent: (event) => events.push(event),
+  });
+
+  assert.doesNotThrow(() => body.scan());
+  assert.deepEqual(events.filter((event) => event.type === 'reflex.engage' || event.type === 'danger.nearby'), []);
+  body.close();
+});
+
+test('出生前战斗反射：没有 entity 时安全返回，不攻击也不寻路', async () => {
+  const raw = makeRawBot();
+  raw.bot.entity = undefined;
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => '砍三棵树',
+    onEvent: () => {},
+  });
+
+  await assert.doesNotReject(() => body.reflex('combat', new AbortController().signal));
+  assert.deepEqual(raw.killed, []);
+  assert.deepEqual(raw.moves, []);
+  body.close();
+});
+
 test('快照：背包、附近实体、目标都在', () => {
   const { body } = wired();
   const text = body.snapshot();
