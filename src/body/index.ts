@@ -11,7 +11,7 @@
 import { createRequire } from 'node:module';
 import type { ActionContext, Body } from '../shared/body.ts';
 import type { Kind, Level, LogEvent } from '../core/events.ts';
-import { CHAT_REPEAT_MAX, CHAT_REPEAT_WINDOW_MS, classifyChat } from '../core/chat.ts';
+import { CHAT_REPEAT_WINDOW_MS, classifyChat } from '../core/chat.ts';
 import { createBuildPrimitives } from './build.ts';
 import type { McBuild } from './mcbuild.ts';
 import type { PlaceOps } from './place_bot.ts';
@@ -73,8 +73,8 @@ export interface BodyOptions {
   build?: {
     blueprintsRoot: string;
     mcBuild: McBuild;
-    /** 目标 MC 版本；不给就用握手后的 bot.version。 */
-    mcVersion?: string | null;
+    /** 目标 MC 版本；不给就用握手后的 bot.version。用回调读同一个动态来源。 */
+    mcVersion?: () => string | null;
     /** 测试注入：替换 mineflayer 放置适配层。 */
     placeOps?: PlaceOps;
   };
@@ -113,14 +113,6 @@ function reflexContext(signal: AbortSignal): ActionContext {
   return { signal, checkpoint: () => {} };
 }
 
-/**
- * 最大自由度的 pathfinder 配置。
- *
- * GoTo 是核心移动工具，必须能挖穿、垫柱、跳远、从竖井/地下出来；
- * 不再保留“赶路不许挖”的第二套配置——那正是地下 NoPath 的根因。
- * 自由度的硬边界是**不掉血**：下落最多 3 格（MC 从第 4 格才开始摔伤），
- * 并避开岩浆、火、仙人掌、甜浆果、岩浆块等伤害方块；不做无碰撞自由移动。
- */
 /** 液体方块：水/岩浆（含流动）。 */
 function isLiquidBlock(block: any): boolean {
   if (block == null) return false;
@@ -168,6 +160,14 @@ function indirectLiquidRisk(bot: AnyBot, block: any): boolean {
   return false;
 }
 
+/**
+ * 最大自由度的 pathfinder 配置。
+ *
+ * GoTo 是核心移动工具，必须能挖穿、垫柱、跳远、从竖井/地下出来；
+ * 不再保留“赶路不许挖”的第二套配置——那正是地下 NoPath 的根因。
+ * 自由度的硬边界是**不掉血**：下落最多 3 格（MC 从第 4 格才开始摔伤），
+ * 并避开岩浆、火、仙人掌、甜浆果、岩浆块等伤害方块；不做无碰撞自由移动。
+ */
 export function createMovements(bot: AnyBot): MovementProfile | null {
   try {
     const reach = new Movements(bot);
@@ -322,16 +322,16 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   const snapshot = (): string =>
     renderSnapshot(snapshotFromBot(bot, options.goal(), options.action?.() ?? null, vision), options.snapshotSections);
   const primitives: Record<string, Primitive> = {
-  ...makePrimitives(bot, { movements: () => movements }),
-  ...(options.build == null
-    ? {}
-    : createBuildPrimitives(bot, {
-        blueprintsRoot: options.build.blueprintsRoot,
-        mcBuild: options.build.mcBuild,
-        mc: () => options.build?.mcVersion ?? (typeof bot.version === 'string' ? bot.version : null),
-        ...(options.build.placeOps == null ? {} : { placeOps: options.build.placeOps }),
-      })),
-};
+    ...makePrimitives(bot, { movements: () => movements }),
+    ...(options.build == null
+      ? {}
+      : createBuildPrimitives(bot, {
+          blueprintsRoot: options.build.blueprintsRoot,
+          mcBuild: options.build.mcBuild,
+          mc: () => options.build?.mcVersion?.() ?? (typeof bot.version === 'string' ? bot.version : null),
+          ...(options.build.placeOps == null ? {} : { placeOps: options.build.placeOps }),
+        })),
+  };
   const runPrimitive = async (
     name: string,
     args: Record<string, unknown>,
@@ -452,12 +452,14 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   let eatSignaled = false;
 
 
+  /** 按威胁从高到低列出目标，给模型看的“敌方战力”顺序。 */
   const orderText = (targets: readonly ReturnType<typeof scanTargets>[number][]): string =>
     [...targets]
       .sort((a, b) => mobPower(b) - mobPower(a) || a.distance - b.distance)
       .map((target) => `${target.name}(${mobPower(target)})`)
       .join('、');
 
+  /** 危险提醒的正文：裁决理由 + 双方战力；`suffix` 说明身体有没有动。 */
   const dangerText = (
     self: ReturnType<typeof combatSelf>,
     hostiles: ReturnType<typeof scanTargets>,
@@ -481,6 +483,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     });
   };
 
+  /** 每秒一次战斗扫描：危险只提醒一次；安全时按同层目标发起 reflex.engage（静默 L5）。 */
   const scanCombat = (): void => {
     if (!combatEnabled || combatReflexRunning) return;
     if (bot.entity == null) return; // 还没出生：没有坐标就没法算战斗
@@ -525,12 +528,14 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     );
   };
 
+  /** 背包里第一件“能直接吃”的食物；没有就 null。 */
   const findFood = (): { slot: number; name: string } | null => {
     const items = (bot.inventory?.items?.() ?? []) as Array<{ name: string; slot: number }>;
     const food = items.find((item) => isFood(item.name));
     return food == null ? null : { slot: food.slot, name: food.name };
   };
 
+  /** 低血且饱食不足以自然回血（或饿到 6 以下）时，发一次静默进食反射。 */
   const scanEat = (): void => {
     const health = Number(bot.health ?? 20);
     const food = Number(bot.food ?? 20);
@@ -611,6 +616,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   };
   bot.on('physicsTick', checkFalling);
 
+  /** 战斗反射的执行体：同层目标按战力从高到低打，打到打不过就停手提醒。 */
   const runKillAura = async (context: ActionContext): Promise<void> => {
     // KillAura：见啥打啥，按目标战斗力从高到低；每杀一只顺手捡掉落。
     const deadline = Date.now() + KILLAURA_MAX_MS;
@@ -638,6 +644,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     }
   };
 
+  /** 反射分发：按名字选执行体；每个都自带硬超时，避免 pathfinder 卡住锁死身体。 */
   const reflex = async (name: string, signal: AbortSignal): Promise<void> => {
     const context = reflexContext(signal);
     if (name === MLG_REFLEX) {

@@ -1,3 +1,4 @@
+/** 架构师会话：工具、路径边界、持久化与交付材料。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -28,6 +29,16 @@ function fakeMcBuild(): McBuild {
         warnings: [],
         selfcheck: { ok: true, errors: 0, asciiPath: null, images: [] },
         stderr: '',
+      },
+      json: {
+        out: '/tmp/plan.schem',
+        size: { x: 1, y: 1, z: 1 },
+        origin: { x: 0, y: 0, z: 0 },
+        dataVersion: 4189,
+        nonAir: 1,
+        paletteSize: 2,
+        warnings: [],
+        selfcheck: { ok: true, errors: [], images: [], asciiPath: null },
       },
     }),
     emit: async () => ({
@@ -106,6 +117,44 @@ test('设计会话：写脚本 → 编译 → 交卷，产出尺寸/材料/标�
   assert.equal(result.reusable, true);
   assert.deepEqual(result.size, { x: 1, y: 1, z: 1 });
   assert.deepEqual(result.materials, { stone: 1 });
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：交卷后材料统计失败必须报错，不能静默交付空材料', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-emit-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '材料统计失败', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], { stopReason: 'toolUse' }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-emit-fail',
+    mcBuild: { ...fakeMcBuild(), emit: async () => ({ ok: false, code: 1, stdout: '', stderr: '读 .schem 失败' }) },
+    mc: () => '1.21.4',
+  });
+  await assert.rejects(
+    () => session.run({
+      sessionId: 'session-emit-fail',
+      blueprintDir: blueprint.dir,
+      blueprintId: blueprint.id,
+      brief: '材料统计失败',
+      message: '材料统计失败',
+      revision: 1,
+      signal: new AbortController().signal,
+    }),
+    /材料统计失败/,
+  );
   rmSync(base, { recursive: true, force: true });
 });
 

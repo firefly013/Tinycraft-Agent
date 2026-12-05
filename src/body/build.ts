@@ -11,7 +11,7 @@
  * 两种重放都安全：命令是 replace 语义，放置前会核对世界。
  */
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import type { ActionContext } from '../shared/body.ts';
 import type { McBuild, EmitPlan } from './mcbuild.ts';
@@ -107,14 +107,24 @@ function chunk<T>(items: readonly T[], size: number): T[][] {
   return out;
 }
 
+/** 蓝图 id 必须落在蓝图根目录内；id 来自模型参数，不能当路径用。 */
+function blueprintDir(deps: BuildDeps, id: string): string {
+  if (id === '') throw new Error('缺少 blueprint（蓝图 id）');
+  const root = resolve(deps.blueprintsRoot);
+  const dir = resolve(root, id);
+  if (dir === root || !dir.startsWith(`${root}${sep}`)) throw new Error(`蓝图 id 越界：${id}`);
+  return dir;
+}
+
 /** 从蓝图目录里拿到 `.schem` 的绝对路径；不存在就抛。 */
 function schematicPath(deps: BuildDeps, id: string): { dir: string; schem: string } {
-  const dir = join(deps.blueprintsRoot, id);
+  const dir = blueprintDir(deps, id);
   const schem = join(dir, 'plan.schem');
   if (!existsSync(schem)) throw new Error(`蓝图 ${id} 没有 plan.schem（${schem}）`);
   return { dir, schem };
 }
 
+/** 给回执用的一句话：尺寸、非空气格数、命令数。 */
 function describePlan(plan: EmitPlan): string {
   const { stats } = plan;
   return `${plan.size.x}x${plan.size.y}x${plan.size.z} · ${stats.nonAir} 格 · ${stats.commands} 条命令`;
@@ -146,6 +156,7 @@ function unforceloadCommands(plan: EmitPlan): string[] {
   return commands;
 }
 
+/** 找到蓝图 `.schem` 并让 mc-build 产出施工计划；失败抛可读错误。 */
 async function emitPlan(deps: BuildDeps, id: string, origin: { x: number; y: number; z: number }, clearAir: boolean): Promise<EmitPlan> {
   const { dir, schem } = schematicPath(deps, id);
   const outcome = await deps.mcBuild.emit(schem, origin, { cwd: dir, clearAir });
@@ -156,6 +167,12 @@ async function emitPlan(deps: BuildDeps, id: string, origin: { x: number; y: num
   return outcome.plan;
 }
 
+/**
+ * 命令模式执行：forceload → 收施工前快照 → 分批 `/fill` `/setblock` → 抽查 → 撤 forceload。
+ *
+ * 命令是异步执行的，回执里的“抽查”只能说明“命令发出后世界大致对了”，
+ * 真正的验收仍由服务器执行；`snapshot()` 必须在区块加载后、施工前调用。
+ */
 async function runCommandPlan(
   bot: AnyBot,
   plan: EmitPlan,
@@ -276,6 +293,7 @@ function verifySample(bot: AnyBot, plan: EmitPlan): string {
   return mismatch === 0 ? `抽查 ${sample.length} 格全部对上` : `抽查 ${sample.length} 格，有 ${mismatch} 格对不上`;
 }
 
+/** 把放置器适配成规划器认识的只读世界视图。 */
 function worldView(ops: PlaceOps): WorldView {
   return {
     at(x, y, z) {
@@ -334,7 +352,12 @@ async function runPlacePlan(
   return details.length === 0 ? head : `${head}\n跳过明细：\n${details.join('\n')}`;
 }
 
-/** 建造原语。 */
+/**
+ * 建造原语：BuildAt（施工）与 UndoBuild（还原）。
+ *
+ * 每次施工先重置撤销日志；命令模式在命令前按世界现状记快照，逐块模式在每块
+ * 改动前记录旧状态。两种模式的重做/撤销都以“世界现状”为准，不重放盲命令。
+ */
 export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<string, Primitive> {
   const ops = deps.placeOps ?? createPlaceBot(bot);
   /** 探测一次、记住结果；重连会重建原语，所以不会带着旧权限跑。 */
@@ -345,13 +368,13 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     return opState;
   };
 
+  /** 施工主流程；`start` 是续做时已经完成的批次数/步骤数。 */
   const execute = async (args: Record<string, unknown>, context: ActionContext, start: number): Promise<string> => {
     const version = deps.mc();
     if (version == null) throw new Error('不知道目标 MC 版本：在 bot.json 写 mc.version，或先连上服务器');
     if (!existsSync(deps.blueprintsRoot)) throw new Error(`蓝图目录不存在：${deps.blueprintsRoot}`);
 
     const id = String(args.blueprint ?? '');
-    if (id === '') throw new Error('缺少 blueprint（蓝图 id）');
     const x = Number(args.x);
     const y = Number(args.y);
     const z = Number(args.z);
@@ -361,7 +384,7 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     const mode = requested ?? ((await hasOp()) ? 'command' : 'place');
     const plan = await emitPlan(deps, id, { x, y, z }, mode === 'command' && args.clearAir === true);
 
-    const dir = join(deps.blueprintsRoot, id);
+    const dir = blueprintDir(deps, id);
     resetUndo(dir, mode);
     const seen = new Set<string>();
     const record = (pos: { x: number; y: number; z: number }, state: string): void => {
@@ -403,8 +426,7 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
 
   const UndoBuild = async (args: Record<string, unknown>, context: ActionContext): Promise<string> => {
     const id = String(args.blueprint ?? '');
-    if (id === '') throw new Error('缺少 blueprint（蓝图 id）');
-    const dir = join(deps.blueprintsRoot, id);
+    const dir = blueprintDir(deps, id);
     const records = readUndo(dir);
     if (records.length === 0) return `没有可还原的现场：${id}`;
 

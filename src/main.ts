@@ -43,7 +43,6 @@ import {
 import { createLogger, startMemorySampler } from './agent/log.ts';
 import type { Runner } from './agent/runner.ts';
 import { createBody } from './body/index.ts';
-import type { GameBody } from './body/index.ts';
 import { REFLEXES } from './body/reflexes.ts';
 import type { LogEvent } from './core/events.ts';
 /** 聊天框播报用：工具名 + 参数；超长时由 splitChatText 无损分块。 */
@@ -126,7 +125,8 @@ const compaction =
         reserveTokens: numEnv('COMPACT_RESERVE_TOKENS', 4_096),
         keepRecentTokens: numEnv('COMPACT_KEEP_RECENT_TOKENS', 8_000),
         backgroundTokens: numEnv('COMPACT_BACKGROUND_TOKENS', 0),
-      };// 在游戏聊天框里逐条打印模型工具调用（默认关，避免吵）。
+      };
+// 在游戏聊天框里逐条打印模型工具调用（默认关，避免吵）。
 const toolChat = bot.config.toolChat ?? env.TOOL_CHAT === '1';
 let thinkingLevel;
 try {
@@ -227,7 +227,7 @@ if (mcBuildDir != null && mcBuildDir !== '') {
     blueprintsRoot,
     sessionsRoot,
     mc: () => buildVersion,
-    createSession: (sessionId, blueprintId) =>
+    createSession: (sessionId) =>
       createDesignSession({
         models: architectModels,
         model: { provider: architectProviderId, modelId: architectModelId },
@@ -320,7 +320,7 @@ const body = createBody({
   ...(snapshotSections == null ? {} : { snapshotSections }),
   ...(blueprintsRoot == null || mcBuild == null
     ? {}
-    : { build: { blueprintsRoot, mcBuild, mcVersion: buildVersion } }),
+    : { build: { blueprintsRoot, mcBuild, mcVersion: () => buildVersion } }),
   onEvent: (event) => {
     if (notify == null) inbox.push(event);
     else notify(event);

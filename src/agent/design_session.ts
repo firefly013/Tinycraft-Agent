@@ -19,6 +19,7 @@ import { UNLIMITED_OUTPUT } from '../shared/output.ts';
 import type { BuildDelivery, DesignInput, DesignSession } from './architect.ts';
 import { openRuntime } from './runtime.ts';
 
+/** 一次设计会话的装配依赖；`workspaceRoot` 是工具路径检查的边界。 */
 export interface DesignSessionDeps {
   models: Models;
   model: ModelRef;
@@ -35,6 +36,7 @@ export interface DesignSessionDeps {
   hooks?: readonly HookRegistration[];
 }
 
+/** 单张图片进上下文的硬上限；超过就只回一句错误，避免把模型请求撑爆。 */
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
 /** 架构师看到的世界。 */
@@ -83,22 +85,30 @@ function architectPrompt(vision: boolean): string {
   ].join('\n');
 }
 
+/** `finish` 工具的参数；交卷成功后会变成 `BuildDelivery` 的一部分。 */
 interface FinishPayload {
   summary: string;
   tags: string;
   reusable: boolean;
 }
 
+/** 工具回执的最简形状：只有一段文本。 */
 const textResult = (text: string): { output: [{ type: 'text'; text: string }] } => ({
   output: [{ type: 'text' as const, text }],
 });
 
+/** 路径是否落在 `root` 内（含 root 本身）。 */
 function within(root: string, target: string): boolean {
   const full = resolve(target);
   return full === root || full.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
-/** 只允许读写的路径落在工作区里；参数里看起来像路径的都要检查。 */
+/**
+ * 检查透传给 mc-build 的参数里所有“像路径”的值都落在工作区。
+ *
+ * 只做机械拦截：`-o/--out` 的值和带路径分隔符/已知扩展名的位置参数；
+ * 子命令本身由 `ALLOWED_VERBS` 白名单挡住，不在这里判断语义。
+ */
 function guardArgs(args: readonly string[], cwd: string, workspace: string): string | null {
   const pathLike = (value: string): boolean => /[\\/]/.test(value) || /\.(js|ts|schem|schematic|png|json|txt)$/i.test(value);
   for (let i = 0; i < args.length; i++) {
@@ -116,8 +126,17 @@ function guardArgs(args: readonly string[], cwd: string, workspace: string): str
   return null;
 }
 
+/** 架构师能驱动的 mc-build 子命令：只读/构建/预览/校验，不含任意执行入口。 */
 const ALLOWED_VERBS = new Set(['tutorial', 'build', 'preview', 'check', 'assets']);
 
+/**
+ * 建一个设计会话的执行体。
+ *
+ * 每次 `run` 都是一次独立的模型对话：打开同一 SQLite 会话 → 注册窄工具
+ * （writeScript / readScript / runMcBuild / listBlueprints / [viewImage] / finish）
+ * → 提交本轮 message → 等回合结束。只有 `finish` 成功且重新编译通过才产出交付；
+ * 最后再用 emit 统计材料，形成 `BuildDelivery`。
+ */
 export function createDesignSession(deps: DesignSessionDeps): DesignSession {
   const workspace = resolve(deps.workspaceRoot);
   const vision = deps.models.getModel(deps.model.provider, deps.model.modelId)?.input.includes('image') === true;
@@ -330,12 +349,14 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
       const lastBuild = state.lastBuild;
       if (finished == null || lastBuild == null || input.signal.aborted) return null;
       const plan = await deps.mcBuild.emit(schemPath, { x: 0, y: 0, z: 0 }, { cwd: dir });
+      if (!plan.ok) {
+        const detail = (plan.stderr || plan.stdout || '').trim();
+        throw new Error(`材料统计失败：${detail === '' ? `mc-build 退出码 ${plan.code}` : detail}`);
+      }
       const materials: Record<string, number> = {};
-      if (plan.ok) {
-        for (const block of plan.plan.blocks) {
-          const name = block.state.replace(/^minecraft:/, '').split('[')[0];
-          materials[name] = (materials[name] ?? 0) + 1;
-        }
+      for (const block of plan.plan.blocks) {
+        const name = block.state.replace(/^minecraft:/, '').split('[')[0];
+        materials[name] = (materials[name] ?? 0) + 1;
       }
       return {
         summary: finished.summary,

@@ -1,3 +1,4 @@
+/** 命令施工执行器与撤销：分批、报错、超长、续做、越界。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -156,6 +157,14 @@ test('续做：从检查点的批次接着发，不重发前面的批次', async
   const env = setup(planWith(commands));
   await env.resume({ mode: 'command', index: 2 });
   assert.equal(env.bot.sent.filter((line) => line.startsWith('/setblock')).length, 5);
+  env.cleanup();
+});
+
+test('蓝图 id 越出蓝图根目录：施工和撤销都直接拒绝', async () => {
+  const env = setup(planWith([], {}));
+  await assert.rejects(() => env.build({ blueprint: '../outside' }), /蓝图 id 越界/);
+  await assert.rejects(() => env.undo({ blueprint: '../outside' }), /蓝图 id 越界/);
+  assert.equal(env.bot.sent.length, 0);
   env.cleanup();
 });
 

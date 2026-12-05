@@ -1,3 +1,4 @@
+/** mc-build CLI 适配：build/emit 的 JSON 契约与失败语义。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -30,7 +31,7 @@ test('build：参数、cwd、JSON 解析都对', async () => {
     nonAir: 42,
     paletteSize: 3,
     warnings: ['w'],
-    selfcheck: { ok: true, errors: 0, asciiPath: '/tmp/blueprint/house.ascii.txt', images: [] },
+    selfcheck: { ok: true, errors: [], asciiPath: '/tmp/blueprint/house.ascii.txt', images: [] },
   };
   const fake = fakeRun({ code: 0, stdout: JSON.stringify(summary), stderr: 'note' });
   const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
@@ -43,6 +44,7 @@ test('build：参数、cwd、JSON 解析都对', async () => {
   assert.equal(outcome.summary.schem, SCHEM);
   assert.equal(outcome.summary.blocks, 42);
   assert.equal(outcome.summary.selfcheck?.asciiPath, '/tmp/blueprint/house.ascii.txt');
+  assert.equal(outcome.summary.selfcheck?.errors, 0);
   assert.equal(outcome.summary.stderr, 'note');
 });
 
@@ -94,6 +96,17 @@ test('emit：默认不带 --clear-air，显式要求才带', async () => {
 
   await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS, clearAir: true });
   assert.ok(fake.calls[1].includes('--clear-air'));
+});
+
+test('emit 退出码非 0：即使 stdout 有 JSON 也算失败', async () => {
+  const plan = { size: { x: 1, y: 1, z: 1 }, origin: { x: 0, y: 0, z: 0 }, commands: [], blocks: [] };
+  const fake = fakeRun({ code: 1, stdout: JSON.stringify(plan), stderr: '后半段失败' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.emit(SCHEM, { x: 0, y: 0, z: 0 }, { cwd: CHECKS });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 1);
+  assert.match(outcome.stderr, /后半段失败/);
 });
 
 test('emit 失败（stdout 为空）：ok=false，不尝试解析', async () => {

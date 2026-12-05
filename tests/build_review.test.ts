@@ -1,3 +1,4 @@
+/** 主模型审稿：编译、check、ASCII、图片与 preview 参数。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
@@ -31,15 +32,35 @@ function fixture() {
   const buildJson = {
     out: join(blueprint.dir, 'plan.schem'),
     size: { x: 7, y: 5, z: 7 },
+    origin: { x: 0, y: 0, z: 0 },
+    dataVersion: 4189,
     nonAir: 80,
     paletteSize: 3,
+    warnings: [] as string[],
     selfcheck: { ok: true, errors: [], warnings: [], images, asciiPath: join(blueprint.dir, 'house.ascii.txt'), planPath: join(blueprint.dir, 'house.ascii-plan.txt') },
   };
   const checkJson = { ok: true, invalidCount: 0, invalid: [], nonAir: 80 };
   const mcBuild: McBuild = {
     dir: '/mc-build',
-    run: async (argv) => ({ code: 0, stdout: argv[0] === 'build' ? JSON.stringify(buildJson) : JSON.stringify(checkJson), stderr: '' }),
-    build: async () => { throw new Error('not used'); },
+    run: async (argv) => {
+      if (argv[0] === 'build') throw new Error('审稿不应绕过适配层直接跑 build');
+      return { code: 0, stdout: JSON.stringify(checkJson), stderr: '' };
+    },
+    build: async () => ({
+      ok: true,
+      summary: {
+        schem: buildJson.out,
+        size: buildJson.size,
+        origin: { x: 0, y: 0, z: 0 },
+        dataVersion: 4189,
+        blocks: buildJson.nonAir,
+        paletteSize: buildJson.paletteSize,
+        warnings: [],
+        selfcheck: { ok: true, errors: 0, asciiPath: buildJson.selfcheck.asciiPath, images },
+        stderr: '',
+      },
+      json: buildJson,
+    }),
     emit: async () => { throw new Error('not used'); },
   };
   return { base, blueprintsRoot, blueprint, mcBuild };
@@ -117,7 +138,10 @@ test('主模型审稿：编译失败返回完整错误，不伪装成通过', as
     blueprintId: env.blueprint.id,
     sessionId: 'session-review',
     revision: 3,
-    mcBuild: { ...env.mcBuild, run: async () => ({ code: 1, stdout: '', stderr: '完整错误：未知方块 END' }) },
+    mcBuild: {
+      ...env.mcBuild,
+      build: async () => ({ ok: false, code: 1, stdout: '', stderr: '完整错误：未知方块 END' }),
+    },
     mc: () => '1.21.4',
     vision: true,
   });

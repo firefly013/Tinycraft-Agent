@@ -1,5 +1,9 @@
+/** 身体装配：插件、事件翻译、快照、动作分发、重连。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { createBody, createMovements, wireBody } from '../src/body/index.ts';
 import type { BodyOptions, GameBody } from '../src/body/index.ts';
@@ -596,4 +600,52 @@ test('寻路：两格内的间接流动也会拒绝挖掘', () => {
   assert.equal(reach.safeToBreak(stone), false, '隔一格有水，不能挖');
   set(2, 64, 0, 'air');
   assert.equal(reach.safeToBreak(stone), true, '水没了就能挖');
+});
+
+test('建筑：MC 版本读同一个动态来源，握手后无需重建身体', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tc-body-build-'));
+  mkdirSync(join(root, 'tower'), { recursive: true });
+  writeFileSync(join(root, 'tower', 'plan.schem'), 'x');
+
+  let current: string | null = null;
+  const raw = makeRawBot();
+  raw.bot.chat = () => {};
+  const events: LogEvent[] = [];
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => null,
+    onEvent: (event) => events.push(event),
+    build: {
+      blueprintsRoot: root,
+      mcVersion: () => current,
+      mcBuild: {
+        dir: '/mc-build',
+        run: async () => ({ code: 0, stdout: '', stderr: '' }),
+        build: async () => { throw new Error('not used'); },
+        emit: async () => ({
+          ok: true,
+          plan: {
+            size: { x: 0, y: 0, z: 0 },
+            origin: { x: 0, y: 64, z: 0 },
+            commands: [],
+            blocks: [],
+            stats: { cells: 0, nonAir: 0, states: 0, fills: 0, setblocks: 0, entities: 0, commands: 0, maxCommandLength: 0, tooLong: 0 },
+            forceload: { x1: 0, z1: 0, x2: 0, z2: 0 },
+            tooLong: [],
+          },
+        }),
+      },
+    },
+  });
+  const context = () => ({ signal: new AbortController().signal, checkpoint: () => {} });
+  const args = { blueprint: 'tower', x: 0, y: 64, z: 0, mode: 'command' };
+
+  await assert.rejects(() => body.execute('BuildAt', args, context()), /不知道目标 MC 版本/);
+  current = '1.21.4';
+  assert.match((await body.execute('BuildAt', args, context())).text, /施工完成/);
+
+  body.close();
+  rmSync(root, { recursive: true, force: true });
 });

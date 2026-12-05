@@ -8,12 +8,14 @@ import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 
+/** 一次子进程调用的原始结果；`code` 是退出码，超时/信号也会归一成非 0。 */
 export interface RunResult {
   code: number;
   stdout: string;
   stderr: string;
 }
 
+/** 子进程执行器；测试注入一个假实现就能离线测 CLI 适配层。 */
 export type RunCli = (argv: string[], cwd: string, timeoutMs: number) => Promise<RunResult>;
 
 export interface McBuildOptions {
@@ -26,25 +28,60 @@ export interface McBuildOptions {
   run?: RunCli;
 }
 
+/** `mc-build build --json` 的原始输出；审稿要逐条错误和图片路径，所以原样保留。 */
+export interface BuildJson {
+  /** 产出的 `.schem` 绝对路径。 */
+  out: string;
+  /** 蓝图尺寸（格）。 */
+  size: { x: number; y: number; z: number };
+  /** 蓝图最小角对应的世界坐标。 */
+  origin: { x: number; y: number; z: number };
+  /** Minecraft 数据版本。 */
+  dataVersion: number;
+  /** 非空气方块数。 */
+  nonAir: number;
+  /** 用到的方块状态数。 */
+  paletteSize: number;
+  /** 编译期警告（不阻断构建）。 */
+  warnings: string[];
+  /** 自检结果；`null` 表示本次没有跑自检。 */
+  selfcheck: {
+    ok: boolean;
+    errors: unknown[];
+    warnings?: unknown[];
+    images?: { view?: string; path?: string }[];
+    asciiPath?: string | null;
+    planPath?: string | null;
+  } | null;
+}
+
+/** 编译结果给上层用的摘要：把原始 JSON 里“数不过来”的字段先归一化。 */
 export interface BuildSummary {
+  /** 产出的 `.schem` 路径。 */
   schem: string;
   size: { x: number; y: number; z: number };
   origin: { x: number; y: number; z: number };
   dataVersion: number;
+  /** 非空气方块数（来自 `nonAir`）。 */
   blocks: number;
   paletteSize: number;
   warnings: string[];
+  /** 自检摘要：`errors` 是数量、`images` 原样保留，方便回执直接引用。 */
   selfcheck: {
     ok: boolean;
     errors: number;
     asciiPath: string | null;
     images: unknown;
   } | null;
+  /** 编译过程写到 stderr 的内容（成功时也可能有）。 */
   stderr: string;
 }
 
-export type BuildOutcome = { ok: true; summary: BuildSummary } | { ok: false; code: number; stdout: string; stderr: string };
+export type BuildOutcome =
+  | { ok: true; summary: BuildSummary; json: BuildJson }
+  | { ok: false; code: number; stdout: string; stderr: string };
 
+/** 计划里的一个方块；坐标是世界坐标，`state` 是完整状态串。 */
 export interface EmitBlock {
   x: number;
   y: number;
@@ -53,10 +90,13 @@ export interface EmitBlock {
   entity?: string;
 }
 
+/** `mc-build emit --json` 的施工计划：命令模式与逐块模式共用同一份方块清单。 */
 export interface EmitPlan {
   size: { x: number; y: number; z: number };
   origin: { x: number; y: number; z: number };
+  /** `/fill` / `/setblock` 命令序列（命令模式用）。 */
   commands: string[];
+  /** 逐块放置清单（place 模式与撤销快照用）。 */
   blocks: EmitBlock[];
   stats: {
     cells: number;
@@ -67,9 +107,12 @@ export interface EmitPlan {
     entities: number;
     commands: number;
     maxCommandLength: number;
+    /** 超过服务器 256 字符上限的命令数。 */
     tooLong: number;
   };
+  /** 为了让命令执行时区块已加载，需要 forceload 的范围。 */
   forceload: { x1: number; z1: number; x2: number; z2: number };
+  /** 具体超长命令（`tooLong` 的明细）。 */
   tooLong: string[];
 }
 
@@ -77,6 +120,7 @@ export type EmitOutcome = { ok: true; plan: EmitPlan } | { ok: false; code: numb
 
 export type McBuild = ReturnType<typeof createMcBuild>;
 
+/** 起一个 mc-build 子进程；永远 resolve，把超时/退出码都折算进 `RunResult`。 */
 function spawnRun(node: string, cli: string, argv: string[], cwd: string, timeoutMs: number): Promise<RunResult> {
   return new Promise((resolve) => {
     execFile(
@@ -91,6 +135,7 @@ function spawnRun(node: string, cli: string, argv: string[], cwd: string, timeou
   });
 }
 
+/** 解析 `--json` 输出；空输出和坏 JSON 都报成带原文的错误，方便定位。 */
 function parseJson<T>(stdout: string, label: string): T {
   const text = stdout.trim();
   if (text === '') throw new Error(`${label} 没有输出 JSON`);
@@ -101,6 +146,7 @@ function parseJson<T>(stdout: string, label: string): T {
   }
 }
 
+/** 绑死一个 mc-build 目录，返回 `run` / `build` / `emit` 三个入口。 */
 export function createMcBuild(options: McBuildOptions) {
   const dir = options.dir;
   const cli = join(dir, 'src', 'cli.mjs');
@@ -132,29 +178,29 @@ export function createMcBuild(options: McBuildOptions) {
       if (result.code !== 0) {
         return { ok: false, code: result.code, stdout: result.stdout, stderr: result.stderr };
       }
-      const summary = parseJson<{
-        out: string;
-        size: { x: number; y: number; z: number };
-        origin: { x: number; y: number; z: number };
-        dataVersion: number;
-        nonAir: number;
-        paletteSize: number;
-        warnings: string[];
-        selfcheck: { ok: boolean; errors: number; asciiPath: string | null; images: unknown } | null;
-      }>(result.stdout, 'mc-build build');
+      const json = parseJson<BuildJson>(result.stdout, 'mc-build build');
       return {
         ok: true,
         summary: {
-          schem: summary.out,
-          size: summary.size,
-          origin: summary.origin,
-          dataVersion: summary.dataVersion,
-          blocks: summary.nonAir,
-          paletteSize: summary.paletteSize,
-          warnings: summary.warnings ?? [],
-          selfcheck: summary.selfcheck,
+          schem: json.out,
+          size: json.size,
+          origin: json.origin,
+          dataVersion: json.dataVersion,
+          blocks: json.nonAir,
+          paletteSize: json.paletteSize,
+          warnings: json.warnings ?? [],
+          selfcheck:
+            json.selfcheck == null
+              ? null
+              : {
+                  ok: json.selfcheck.ok,
+                  errors: json.selfcheck.errors.length,
+                  asciiPath: json.selfcheck.asciiPath ?? null,
+                  images: json.selfcheck.images ?? [],
+                },
           stderr: result.stderr,
         },
+        json,
       };
     },
 
@@ -167,7 +213,7 @@ export function createMcBuild(options: McBuildOptions) {
       const argv = ['emit', schem, '--origin', `${origin.x},${origin.y},${origin.z}`, '--json'];
       if (opts.clearAir === true) argv.push('--clear-air');
       const result = await run(argv, opts.cwd, timeoutMs);
-      if (result.stdout.trim() === '') {
+      if (result.code !== 0 || result.stdout.trim() === '') {
         return { ok: false, code: result.code, stdout: result.stdout, stderr: result.stderr };
       }
       const plan = parseJson<EmitPlan>(result.stdout, 'mc-build emit');
