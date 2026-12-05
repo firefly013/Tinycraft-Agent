@@ -6,6 +6,7 @@
  */
 import { defineDoc } from '@earendil-works/pi-durable';
 
+/** 会话级目标文档；`fork: 'initial'` 让新会话从空目标开始，`latest` 保留最近值。 */
 export const GoalDoc = defineDoc<{ goal: string | null }>({
   kind: 'baseline.goal',
   version: 1,

@@ -1,3 +1,4 @@
+/** 快照采样与渲染：字段完整性、感知截断与截图引用。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { renderSnapshot, snapshotFromBot } from '../src/body/live_state.ts';

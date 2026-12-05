@@ -15,6 +15,7 @@ export interface UndoRecord {
 
 export type UndoMode = 'command' | 'place';
 
+/** 撤销快照文件路径（JSONL）。 */
 export function undoPath(blueprintDir: string): string {
   return join(blueprintDir, 'undo.jsonl');
 }
@@ -29,6 +30,7 @@ export function resetUndo(blueprintDir: string, mode: UndoMode): void {
   writeFileSync(undoPath(blueprintDir), '');
 }
 
+/** 读这次施工用的模式；文件缺失/损坏返回 null。 */
 export function readUndoMode(blueprintDir: string): UndoMode | null {
   try {
     const text = readFileSync(modePath(blueprintDir), 'utf8').trim();
@@ -38,6 +40,7 @@ export function readUndoMode(blueprintDir: string): UndoMode | null {
   }
 }
 
+/** 追加一条“改之前长什么样”；一行一条，崩溃后仍能读到部分。 */
 export function appendUndo(blueprintDir: string, record: UndoRecord): void {
   appendFileSync(undoPath(blueprintDir), `${JSON.stringify(record)}\n`);
 }
@@ -60,6 +63,7 @@ export function readUndo(blueprintDir: string): UndoRecord[] {
   return records;
 }
 
+/** 撤销完成后删掉快照与模式文件；下次施工重新开始。 */
 export function clearUndo(blueprintDir: string): void {
   rmSync(undoPath(blueprintDir), { force: true });
   rmSync(modePath(blueprintDir), { force: true });

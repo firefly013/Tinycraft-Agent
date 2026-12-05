@@ -1,3 +1,4 @@
+/** 工具参数校验与输出限制。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkArgs } from '../src/shared/tools.ts';

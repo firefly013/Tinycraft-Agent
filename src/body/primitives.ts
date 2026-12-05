@@ -126,8 +126,6 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** 右键容器会打开窗口：没有搬运工具时，开着窗口只会让后续背包操作点错窗口。 */
-
 /** 从背包里挑伤害最高的剑；没有剑返回 null。 */
 export function pickWeapon(items: readonly { name: string }[]): string | null {
   let best: string | null = null;
@@ -172,6 +170,7 @@ function lookAtEntity(bot: any, entity: any): void {
 /** 燃料：煤/木炭按 8 个算，木板/原木按 1.5 个算。 */
 const FUEL_YIELD: Readonly<Record<string, number>> = { coal: 8, charcoal: 8 };
 
+/** 按燃料热值算要几个：煤按 8 个物品、木板按 1.5 个，结果夹在 1..64。 */
 function fuelCountFor(name: string, want: number): number {
   return Math.min(64, Math.max(1, Math.ceil(want / (FUEL_YIELD[name] ?? 1.5))));
 }
@@ -306,11 +305,6 @@ async function descendShaft(
   return { ok: false, message: `挖到 y=${Math.floor(bot.entity.position.y)}，还没到 ${targetY}` };
 }
 
-/** 这个方块是不是水（水源/流动水）。 */
-function isWaterBlockName(name: string): boolean {
-  return name === 'water' || name === 'flowing_water';
-}
-
 /** 方块是不是液体：water/flowing_water 或 lava/flowing_lava。 */
 function liquidKind(block: any): 'water' | 'lava' | null {
   const name = String(block?.name ?? '');
@@ -354,8 +348,6 @@ function digLiquidRisk(
   const tz = Math.floor(target.z);
   const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y + 0.1), z: Math.floor(pos.z) };
   const head = { x: feet.x, y: feet.y + 1, z: feet.z };
-  const blockName = (x: number, y: number, z: number): string =>
-    String(bot.blockAt(new Vec3(x, y, z))?.name ?? '');
   const isPassable = (x: number, y: number, z: number): boolean => {
     if (x === tx && y === ty && z === tz) return true; // 挖开后就是空气
     const block = bot.blockAt(new Vec3(x, y, z));
@@ -528,33 +520,33 @@ async function ensureCraftMaterials(
   if (recipes.length === 0) return;
   // 两遍：第二遍补"被下游合成消耗掉的上游材料"（例如做木棍用掉木板后，主配方又缺木板）。
   for (let pass = 0; pass < 2; pass += 1) {
-  const recipe = pickRecipe(bot, recipes, times, table);
-  if (recipe == null) return;
-  const delta = Array.isArray(recipe.delta) ? (recipe.delta as Array<{ id?: unknown; count?: unknown }>) : [];
-  for (const entry of delta) {
-    const count = Number(entry?.count);
-    if (!(count < 0)) continue;
-    const need = -count * times;
-    const id = Number(entry?.id);
-    const name = bot.registry?.items?.[id]?.name;
-    if (typeof name !== 'string') continue;
-    const have = countInventory(bot, name);
-    if (have >= need) continue;
-    const subRecipes = discoverRecipes(bot, id, table);
-    const probe = pickRecipe(bot, subRecipes, 1, table);
-    if (probe == null) continue; // 原料（原木/圆石）：做不了，交给主流程报错
-    const perCraft = Math.max(1, Number(probe.result?.count ?? 1));
-    const needTimes = Math.ceil((need - have) / perCraft);
-    const subRecipe = pickRecipe(bot, subRecipes, needTimes, table) ?? probe;
-    await ensureCraftMaterials(bot, id, needTimes, table, context, depth + 1, notes);
-    if (context.signal.aborted) return;
-    const before = countInventory(bot, name);
-    await bot.craft(subRecipe, needTimes, table);
-    // 连着两次 2×2 合成时服务器窗口状态还没同步，紧接着的合成会"吃掉一个材料但不出产物"。
-    await sleep(300);
-    const after = countInventory(bot, name);
-    if (after > before && notes.length < 4) notes.push(`${name} ${before}→${after}`);
-  }
+    const recipe = pickRecipe(bot, recipes, times, table);
+    if (recipe == null) return;
+    const delta = Array.isArray(recipe.delta) ? (recipe.delta as Array<{ id?: unknown; count?: unknown }>) : [];
+    for (const entry of delta) {
+      const count = Number(entry?.count);
+      if (!(count < 0)) continue;
+      const need = -count * times;
+      const id = Number(entry?.id);
+      const name = bot.registry?.items?.[id]?.name;
+      if (typeof name !== 'string') continue;
+      const have = countInventory(bot, name);
+      if (have >= need) continue;
+      const subRecipes = discoverRecipes(bot, id, table);
+      const probe = pickRecipe(bot, subRecipes, 1, table);
+      if (probe == null) continue; // 原料（原木/圆石）：做不了，交给主流程报错
+      const perCraft = Math.max(1, Number(probe.result?.count ?? 1));
+      const needTimes = Math.ceil((need - have) / perCraft);
+      const subRecipe = pickRecipe(bot, subRecipes, needTimes, table) ?? probe;
+      await ensureCraftMaterials(bot, id, needTimes, table, context, depth + 1, notes);
+      if (context.signal.aborted) return;
+      const before = countInventory(bot, name);
+      await bot.craft(subRecipe, needTimes, table);
+      // 连着两次 2×2 合成时服务器窗口状态还没同步，紧接着的合成会"吃掉一个材料但不出产物"。
+      await sleep(300);
+      const after = countInventory(bot, name);
+      if (after > before && notes.length < 4) notes.push(`${name} ${before}→${after}`);
+    }
   }
 }
 /** 当前主手是否真的能收获这个方块。读不到就当"不知道"，交给 dig 自己试。 */
@@ -618,7 +610,6 @@ function planDig(bot: any, block: any, force: boolean): { ok: boolean; note: str
   };
 }
 
-/** 挖/采集之后把附近的掉落物捡起来；失败不影响主结果。 */
 /** 按名字/类型找攻击目标（旧 attack 的 target/type 语义）。 */
 function resolveAttackTarget(
   bot: any,
@@ -768,6 +759,7 @@ async function findOrPlaceFurnace(
   if (placed != null && FURNACE_BLOCK_NAMES.has(String(placed.name ?? ''))) return placed;
   return found;
 }
+/** 解析模型给的 `"x,y,z"`；格式不对返回 null，由调用方给可行动的回执。 */
 function parseCoords(raw: unknown): { x: number; y: number; z: number } | null {
   if (typeof raw !== 'string') return null;
   const parts = raw.split(',').map((part) => Number(part.trim()));
@@ -775,6 +767,7 @@ function parseCoords(raw: unknown): { x: number; y: number; z: number } | null {
   return { x: parts[0]!, y: parts[1]!, z: parts[2]! };
 }
 
+/** 解析 `"iron_ingot:5, coal"`：逗号分隔物品，`name:count` 的 count 可省。 */
 function parseItemSpec(raw: unknown): Array<{ name: string; count: number | null }> {
   if (typeof raw !== 'string' || raw.trim() === '') return [];
   return raw
@@ -790,6 +783,7 @@ function parseItemSpec(raw: unknown): Array<{ name: string; count: number | null
     .filter((entry) => entry.name !== '');
 }
 
+/** 找容器：给了 coords 就用它，否则找 4 格内最近的；熔炉会被明确引导到 furnace 工具。 */
 function findContainerBlock(bot: any, args: Record<string, unknown>): any | string {
   const coords = parseCoords(args.coords);
   if (coords != null) {
@@ -811,11 +805,13 @@ function findContainerBlock(bot: any, args: Record<string, unknown>): any | stri
   return block ?? '附近 4 格没有容器：先 goTo 过去，或在参数里给 coords';
 }
 
+/** 打开容器窗口；有界——openContainer 可能永远不 resolve。 */
 async function openContainerWindow(bot: any, block: any, context: ActionContext): Promise<any> {
   const name = String(block.name ?? '');
   return bounded(bot.openContainer(block), context, undefined, 10_000, `打开 ${name} 超过 10 秒`);
 }
 
+/** 读窗口内容；假窗口/读失败一律当空，不抛。 */
 function containerItems(win: any): any[] {
   try {
     const items = typeof win?.containerItems === 'function' ? win.containerItems() : [];
@@ -825,6 +821,7 @@ function containerItems(win: any): any[] {
   }
 }
 
+/** 把窗口内容压成一行 `name×count`，同类合并；空容器写“空”。 */
 function formatContainerItems(items: readonly any[]): string {
   if (items.length === 0) return '空';
   const counts = new Map<string, number>();
@@ -835,7 +832,8 @@ function formatContainerItems(items: readonly any[]): string {
   return [...counts.entries()].map(([name, count]) => `${name}×${count}`).join('、');
 }
 
-async function withdrawMatching(win: any, bot: any, spec: Array<{ name: string; count: number | null }>, context: ActionContext): Promise<string[]> {
+/** 从已打开的容器里取出匹配的物品；`spec` 为空表示全拿走。 */
+async function withdrawMatching(win: any, spec: Array<{ name: string; count: number | null }>, context: ActionContext): Promise<string[]> {
   const done: string[] = [];
   const wanted = spec.length > 0 ? spec : null;
   for (const item of containerItems(win)) {
@@ -850,6 +848,7 @@ async function withdrawMatching(win: any, bot: any, spec: Array<{ name: string; 
   return done;
 }
 
+/** 把背包里匹配的物品放进已打开的容器；`spec` 为空就什么都不做。 */
 async function depositMatching(win: any, bot: any, spec: Array<{ name: string; count: number | null }>, context: ActionContext): Promise<string[]> {
   const done: string[] = [];
   if (spec.length === 0) return done;
@@ -1248,7 +1247,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       let stalls = 0;
       let waterHit = false;
       const startHealth = Number(bot.health ?? 20);
-      let lastHealth = startHealth;
       let healthDropped = false;
       const healthTimer = setInterval(() => {
         const health = Number(bot.health);
@@ -1264,7 +1262,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
               // 停手失败也继续退出，不能继续掉血。
             }
           }
-          lastHealth = health;
         }
         // 深目标挖到水里：直接停手换位置（继续挖会把人淹进来，
         // goTo 永远走不到"换位置"的分支）。这里先把这段寻路停掉，让主循环换位置。
@@ -1573,13 +1570,13 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           return `${where} 的内容：${formatContainerItems(containerItems(win))}`;
         }
         if (op === 'loot') {
-          const done = await withdrawMatching(win, bot, [], context);
+          const done = await withdrawMatching(win, [], context);
           return `${where} 取走：${done.length > 0 ? done.join('、') : '没有可取的物品'}；剩余：${formatContainerItems(containerItems(win))}`;
         }
         if (op === 'take') {
           const spec = parseItemSpec(args.items);
           if (spec.length === 0) return 'take 需要 items，例如 "iron_ingot:5, dirt"';
-          const done = await withdrawMatching(win, bot, spec, context);
+          const done = await withdrawMatching(win, spec, context);
           return `${where} 取走：${done.length > 0 ? done.join('、') : '没找到指定物品'}；剩余：${formatContainerItems(containerItems(win))}`;
         }
         if (op === 'put') {

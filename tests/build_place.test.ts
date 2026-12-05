@@ -1,3 +1,4 @@
+/** 逐块放置执行器与撤销：规划、失败、续做、还原。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

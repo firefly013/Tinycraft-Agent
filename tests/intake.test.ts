@@ -1,3 +1,4 @@
+/** 事件投递：L2–L5 的整流、打断与静默记录。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventIntake } from '../src/core/intake.ts';

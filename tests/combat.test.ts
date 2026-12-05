@@ -1,3 +1,4 @@
+/** 战力评估与目标扫描：打/跑/不管。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MOB_PROFILES, armorPoints, assessCombat, combatPower, isInWaterLike, mobPower, scanTargets } from '../src/body/combat.ts';

@@ -1,3 +1,4 @@
+/** Token 预算：累计、持久化、硬停与不限模式。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';

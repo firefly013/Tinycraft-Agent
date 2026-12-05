@@ -48,6 +48,7 @@ export interface ControlState {
   pendingResume: PendingResume | null;
 }
 
+/** 初始状态：身体空闲、没有待续做、代次为 0。 */
 export function initialState(): ControlState {
   return { epoch: 0, body: null, pendingResume: null };
 }
@@ -84,6 +85,20 @@ const reject = (state: ControlState, now: number, detail: string): Reduction => 
   trace: note(now, 'busy', detail),
 });
 
+/**
+ * 唯一的转移函数：输入一条事实，返回新状态 + 需要执行的效果 + 轨迹。
+ *
+ * 效果只是“意图”，真正的 abort/续做/回执由调用方执行；因此这里所有分支都
+ * 可离线测试。被拒绝时状态原样返回（不做部分修改），`trace.detail` 说明原因。
+ *
+ * 关键规则：
+ *   - 模型动作不能抢占任何占着身体的执行者（返回 busy），只有 `yieldToModel`
+ *     的拾取反射会在没有待续做动作时主动让位；
+ *   - 反射可以抢占可续做的模型动作（存 `pendingResume`），也可以打断优先级更低
+ *     且 `interruptible` 的反射；
+ *   - `action-done` 带 epoch，过期结果直接丢弃；
+ *   - `stop` 递增 epoch，让所有在飞结果作废。
+ */
 export function reduce(state: ControlState, input: Input, now: number): Reduction {
   switch (input.kind) {
     case 'claim-model': {

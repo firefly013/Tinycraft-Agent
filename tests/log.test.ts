@@ -1,3 +1,4 @@
+/** 结构化日志、请求快照、生命周期 hooks 与内存采样。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';

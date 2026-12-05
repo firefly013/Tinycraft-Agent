@@ -19,7 +19,6 @@ import {
   type LiveBlock,
   type LiveEntity,
   type LiveEnvironment,
-  type LiveHeld,
   type LiveScreenshot,
   type LiveState,
 } from '../shared/live_state.ts';
@@ -145,7 +144,6 @@ export interface SampleContext {
    * 这个字段为 false 时，渲染层必须写"还没同步上来（**不是空的**）"。
    */
   inventorySynced?: boolean;
-  now?: () => number;
 }
 
 /**
@@ -153,7 +151,6 @@ export interface SampleContext {
  * vision 是 VisionInterpreter（读 lastScreenshot，可空）。
  */
 export function sampleLiveState(ctx: SampleContext): LiveState {
-  const now = ctx.now ?? Date.now;
   const bot = ctx.bot ?? {};
   const empty: LiveState = {
     body: {
@@ -380,6 +377,7 @@ function poseOf(entity: Record<string, unknown>): string | null {
   return POSE_NAMES[idx] ?? `pose#${idx}`;
 }
 
+/** 天气：thunderState > rainState/isRaining > Clear；字段缺失/不可读写 Unknown。 */
 function weatherOf(bot: Record<string, unknown>): LiveEnvironment['weather'] {
   try {
     // mineflayer 的 thunderState/rainState 是**数字**等级（rain.js 初值 0，
@@ -397,6 +395,7 @@ function weatherOf(bot: Record<string, unknown>): LiveEnvironment['weather'] {
   }
 }
 
+/** 脚下亮度：方块光与天光取大；夜里天光不算数，置信度按是否露天给。 */
 function lightOf(
   bot: Record<string, unknown>,
   feet: { x: number; y: number; z: number },
@@ -453,6 +452,7 @@ function skyExposed(bot: Record<string, unknown>, feet: { x: number; y: number; 
   }
 }
 
+/** 脚下群系名；读不到返回 null（渲染成 unknown，不猜）。 */
 function biomeOf(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): string | null {
   try {
     const blockAt = (bot as { blockAt?: (p: unknown) => unknown }).blockAt;
@@ -491,6 +491,7 @@ function entityTag(e: Record<string, unknown>): string | undefined {
   }
 }
 
+/** 采样感知半径内的实体（排除自己），按距离排序；单条坏数据跳过。 */
 function sampleEntities(
   bot: Record<string, unknown>,
   feet: { x: number; y: number; z: number },
@@ -549,6 +550,11 @@ function sampleEntities(
   return out;
 }
 
+/**
+ * 采样感知半径内的关键方块（矿石/容器/熔炉/通关关键块）。
+ *
+ * 只读 `KEY_BLOCK_SET` 里的名字；空间剪枝只跳过必然在球外的格，返回内容与顺序不变。
+ */
 function sampleBlocks(
   bot: Record<string, unknown>,
   feet: { x: number; y: number; z: number },
@@ -594,6 +600,7 @@ function sampleBlocks(
   return out;
 }
 
+/** 最近一帧截图及其拍摄时朝向/颜色统计；没拍到就写明确的 unavailableReason。 */
 function screenshotOf(vision: unknown): LiveScreenshot {
   try {
     const v = vision as

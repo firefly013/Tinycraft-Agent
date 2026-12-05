@@ -80,6 +80,7 @@ export function checkArgs(declaration: ToolDeclaration, args: Record<string, unk
   return issues.length === 0 ? { ok: true, args: given } : { ok: false, issues };
 }
 
+/** 参数类型校验；int 必须是整数，float 接受任意有限数。 */
 function matchesType(type: ToolParam['type'], value: unknown): boolean {
   switch (type) {
     case 'string':

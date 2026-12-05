@@ -1,3 +1,4 @@
+/** 完整装配：模型 ↔ 工具 ↔ 身体 ↔ 公聊的端到端行为。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';

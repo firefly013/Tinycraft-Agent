@@ -1,3 +1,4 @@
+/** 工具目录的结构、文案来源与意图参数。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CATALOG, TOOL_BY_NAME } from '../src/body/catalog.ts';

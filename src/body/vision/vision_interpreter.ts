@@ -17,6 +17,7 @@ export interface VisionOptions {
   readyTimeoutMs?: number;
 }
 
+/** 一个 bot 的视觉入口；相机不可用时构造就抛错，由装配层降级为纯文本。 */
 export class VisionInterpreter {
   readonly bot: any;
   readonly dir: string;

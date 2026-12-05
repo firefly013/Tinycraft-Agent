@@ -6,6 +6,7 @@
 import { appendFileSync, mkdirSync } from 'node:fs';
 
 const args = process.argv.slice(2);
+/** 读 `--name value` 参数；缺失用 fallback。 */
 const argOf = (name: string, fallback: string): string => {
   const index = args.indexOf(`--${name}`);
   return index >= 0 && args[index + 1] != null ? args[index + 1]! : fallback;
@@ -27,6 +28,7 @@ interface Status {
 }
 
 const stamp = (): string => new Date().toLocaleTimeString('zh-CN', { hour12: false });
+/** 同时打到终端和监控日志；日志失败不影响轮询。 */
 const out = (line: string): void => {
   console.log(line);
   try {
@@ -57,6 +59,7 @@ const post = async (path: string, body: unknown = {}): Promise<unknown> => {
   }
 };
 
+/** 把一行结构化日志压成可读文本；非 JSON 或调试/请求日志跳过。 */
 const parseLine = (raw: string): string | null => {
   try {
     const event = JSON.parse(raw) as Record<string, unknown>;
@@ -82,6 +85,7 @@ let polls = 0;
 let stops = 0;
 let budgetWarned = false;
 
+/** 一次轮询：打状态、增量拉日志、卡死时 Stop、预算告警。 */
 const tick = async (): Promise<void> => {
   const status = await getJson<Status>('/status');
   if (status == null) {

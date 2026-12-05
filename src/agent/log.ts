@@ -65,6 +65,7 @@ function dayStamp(date: Date): string {
   return `${y}${m}${d}`;
 }
 
+/** 建结构化日志器；按天切文件，warn/error 同时镜像到控制台。 */
 export function createLogger(options: LoggerOptions): Logger {
   const now = options.now ?? ((): Date => new Date());
   const mirror =
@@ -154,6 +155,7 @@ export interface RequestLog {
   readonly file: string;
 }
 
+/** 建请求快照日志；每页覆盖写，压缩时 `nextPage()` 切到新文件。 */
 export function createRequestLog(options: RequestLogOptions): RequestLog {
   const now = options.now ?? ((): Date => new Date());
   let page = 1;
@@ -196,6 +198,7 @@ export interface LoggingHooksOptions {
   requestLog: RequestLog;
 }
 
+/** provider 终态与上下文压缩的日志 hooks；不改变请求内容。 */
 export function loggingHooks(options: LoggingHooksOptions): HookRegistration[] {
   const provider = options.logger.with('provider');
   const compact = options.logger.with('compact');

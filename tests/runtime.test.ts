@@ -1,3 +1,4 @@
+/** 运行时装配：provider 重试、会话、hooks 与动态尾巴。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';

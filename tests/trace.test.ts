@@ -1,3 +1,4 @@
+/** 轨迹记录与相对时间渲染。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Trace, formatNote } from '../src/core/trace.ts';

@@ -1,3 +1,4 @@
+/** 外部管理口：鉴权、状态/日志、消息注入与 Stop。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync } from 'node:fs';

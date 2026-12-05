@@ -1,3 +1,4 @@
+/** 施工模式选择：op 探测与 command/place 覆盖。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

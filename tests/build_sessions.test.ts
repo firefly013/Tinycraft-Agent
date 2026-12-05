@@ -1,3 +1,4 @@
+/** 建筑会话 meta 的持久化、读取与崩溃恢复。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync } from 'node:fs';

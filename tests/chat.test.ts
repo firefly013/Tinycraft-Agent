@@ -1,3 +1,4 @@
+/** 聊天判级：玩家/私聊/命令回执与重复刷屏。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CHAT_REPEAT_MAX, classifyChat, isCommandFeedback } from '../src/core/chat.ts';

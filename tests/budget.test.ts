@@ -1,3 +1,4 @@
+/** 架构门禁：core 纯净度、工具面规模与反射表约束。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';

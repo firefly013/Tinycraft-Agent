@@ -32,6 +32,12 @@ export interface IntakeDeps {
   onError?: (error: unknown) => void;
 }
 
+/**
+ * 投递泵：把事件按等级分流到 write / submit / abort。
+ *
+ * 同一时刻只有一个泵在跑；请求在飞时 L3 只攒，等 `requestFinished` 一起 submit。
+ * 反射持有身体期间 L3/L4 也先排队，避免模型被叫醒来抢安全反射。
+ */
 export class EventIntake {
   private deps: IntakeDeps | null = null;
   /** 优先通道：L4/L5。 */

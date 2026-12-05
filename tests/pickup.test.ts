@@ -1,3 +1,4 @@
+/** 全局拾取：扫描、丢弃物免疫与唯一执行体。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DISCARD_IGNORE_MS, isDiscarded, markDiscarded, nearbyDrops, pickupDrops } from '../src/body/pickup.ts';

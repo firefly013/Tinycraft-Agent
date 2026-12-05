@@ -8,6 +8,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
 
 const args = process.argv.slice(2);
+/** 读 `--name value` 参数；缺失用 fallback。 */
 const argOf = (name: string, fallback: string): string => {
   const index = args.indexOf(`--${name}`);
   return index >= 0 && args[index + 1] != null ? args[index + 1]! : fallback;
@@ -64,6 +65,7 @@ let lastUsed = -1;
 let lastUsedAt = Date.now();
 let lastProdAt = 0;
 
+/** 起 agent 子进程；stdout/stderr 落盘，退出码只记录，重启由主循环决定。 */
 const start = (): void => {
   child = spawn(process.execPath, ['src/main.ts'], { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout?.on('data', (chunk: Buffer) => appendFileSync(`${logDir}/agent-console.log`, chunk));

@@ -8,8 +8,13 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+/**
+ * 会话生命周期：运行中 → 待审 / 失败 / 取消；待审可被打回（回到运行中）或被接受。
+ * 终态是 `accepted` / `failed` / `cancelled`，不再变化。
+ */
 export type BuildSessionState = 'running' | 'awaiting_review' | 'accepted' | 'failed' | 'cancelled';
 
+/** 子模型的一次交付：施工所需的一切事实，审稿与验收都看它。 */
 export interface BuildDelivery {
   summary: string;
   tags: string[];
@@ -20,30 +25,38 @@ export interface BuildDelivery {
   revision: number;
 }
 
+/** 落盘的会话元数据；对话本体在 `conversation.db`，这里只存可查询的生命周期。 */
 export interface BuildSessionMeta {
   sessionId: string;
   blueprintId: string;
   brief: string;
   state: BuildSessionState;
+  /** 已经尝试交付到第几版（从 0 开始，每次运行 +1）。 */
   revision: number;
   createdAt: string;
   updatedAt: string;
+  /** 最近一次成功交付；失败/取消时保留上一版，便于继续审。 */
   lastDelivery?: BuildDelivery;
+  /** 最近一次失败原因（成功/取消时清空）。 */
   lastError?: string;
 }
 
+/** 一个会话一个目录。 */
 function sessionDir(root: string, sessionId: string): string {
   return join(root, sessionId);
 }
 
+/** 会话元数据文件路径。 */
 function metaPath(root: string, sessionId: string): string {
   return join(sessionDir(root, sessionId), 'meta.json');
 }
 
+/** 同一 Session ID 的持久对话库路径；重开必须指向同一路径。 */
 export function buildSessionStoragePath(root: string, sessionId: string): string {
   return join(sessionDir(root, sessionId), 'conversation.db');
 }
 
+/** 新建一个随机 ID 的会话目录与 meta；撞名就重摇。 */
 export function createBuildSession(root: string, input: { blueprintId: string; brief: string }): BuildSessionMeta {
   for (;;) {
     const sessionId = `session-${randomBytes(4).toString('hex')}`;
@@ -65,6 +78,7 @@ export function createBuildSession(root: string, input: { blueprintId: string; b
   }
 }
 
+/** 读会话 meta；目录不存在或 meta 损坏都返回 null。 */
 export function readBuildSession(root: string, sessionId: string): BuildSessionMeta | null {
   try {
     const meta = JSON.parse(readFileSync(metaPath(root, sessionId), 'utf8')) as BuildSessionMeta;
@@ -74,6 +88,7 @@ export function readBuildSession(root: string, sessionId: string): BuildSessionM
   }
 }
 
+/** 原子写 meta（临时文件 + rename），并刷新 `updatedAt`。 */
 export function writeBuildSession(root: string, meta: BuildSessionMeta): BuildSessionMeta {
   const next = { ...meta, updatedAt: new Date().toISOString() };
   const target = metaPath(root, meta.sessionId);
@@ -84,6 +99,7 @@ export function writeBuildSession(root: string, meta: BuildSessionMeta): BuildSe
   return next;
 }
 
+/** 列出全部会话，按最近更新倒序。 */
 export function listBuildSessions(root: string): BuildSessionMeta[] {
   if (!existsSync(root)) return [];
   const found: BuildSessionMeta[] = [];

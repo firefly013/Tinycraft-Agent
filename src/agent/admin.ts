@@ -43,6 +43,7 @@ interface Reply {
 
 const MAX_BODY = 64 * 1024;
 
+/** 读请求体并限长；超过 `MAX_BODY` 直接销毁连接。 */
 function readBody(request: IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let size = 0;
@@ -61,6 +62,7 @@ function readBody(request: IncomingMessage): Promise<string> {
   });
 }
 
+/** 读日志文件末尾若干行；文件不存在返回空数组。 */
 function tailLines(file: string, count?: number): string[] {
   try {
     const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line !== '');
@@ -70,6 +72,7 @@ function tailLines(file: string, count?: number): string[] {
   }
 }
 
+/** 启动管理 HTTP 服务；只处理几个固定路由，其余一律 404。 */
 export function startAdmin(options: AdminOptions): Promise<AdminServer> {
   const host = options.host ?? '127.0.0.1';
   const startedAt = Date.now();

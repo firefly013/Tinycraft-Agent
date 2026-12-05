@@ -63,6 +63,7 @@ export interface LoadedBot {
   config: BotConfig;
 }
 
+/** 读并解析 JSON；文件缺失和解析失败分开报，错误信息带路径。 */
 function readJson<T>(path: string, label: string): T {
   let raw: string;
   try {
@@ -128,7 +129,7 @@ export function resolveInitMessage(
 
 export { readJson };
 
-/** 可用的思考等级（deepseek-flash 实际支持 off / low / high / max）。 */
+/** 可用的思考等级；不同供应商实际支持的是其中的子集（非法值会被 `resolveThinkingLevel` 拒绝）。 */
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'max', 'xhigh'] as const;
 
 /** 思考等级：环境变量优先于 bot.json；默认 off。非法值直接报错。 */

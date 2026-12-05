@@ -58,6 +58,12 @@ export function retryPolicyForProvider(provider: string): ConversationRetryPolic
   };
 }
 
+/**
+ * 打开一个可驱动的会话：把 section/hook/tool 装进 registry，再交给 Harness 持久化。
+ *
+ * `tail` 与 `image` 只影响每次请求，不写 transcript；工具回执的完整性由调用方的
+ * `outputLimits` 决定（这里不裁剪）。
+ */
 export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime> {
   const sections: PromptSection[] = [systemSection(options.systemPrompt)];
   const hooks: HookRegistration[] = [

@@ -1,3 +1,4 @@
+/** 视觉资产：实体贴图复制与模型补丁。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

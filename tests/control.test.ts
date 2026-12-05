@@ -1,3 +1,4 @@
+/** 控制面纯函数状态机：认领、抢占、续做、让位。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { describe as describeState, initialState, reduce } from '../src/core/control.ts';

@@ -12,6 +12,7 @@ export const COMBAT_REFLEX = 'combat';
 export const EAT_REFLEX = 'eat';
 export const PICKUP_REFLEX = 'pickup';
 
+/** 全部反射（按优先级从高到低）；装配层直接把它交给 Runner。 */
 export const REFLEXES: readonly ReflexSpec[] = [
   // 落地水：最高优先级——摔死不能等，也不能被模型动作踩掉。
   // 触发条件是"正在掉 + 够高 + 背包有 water_bucket"，由身体每 tick 检测。

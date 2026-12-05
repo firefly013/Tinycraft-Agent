@@ -1,3 +1,4 @@
+/** 配置加载：供应商、Bot、提示词、.env 与思考等级。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

@@ -74,10 +74,12 @@ export interface BuildPlanOptions {
 const AIR = new Set(['minecraft:air', 'air', 'minecraft:cave_air', 'minecraft:void_air']);
 const LIQUID = new Set(['minecraft:water', 'water', 'minecraft:lava', 'lava']);
 
+/** 状态串是不是空气（含 cave_air / void_air，带不带命名空间都认）。 */
 export function isAirState(state: string): boolean {
   return AIR.has(state) || AIR.has(`minecraft:${state}`);
 }
 
+/** 把 `minecraft:oak_stairs[facing=east]` 拆成名字和属性表。 */
 function parseState(state: string): { name: string; props: Record<string, string> } {
   const text = state.replace(/^minecraft:/, '');
   const open = text.indexOf('[');
@@ -130,6 +132,7 @@ const NEIGHBORS: readonly { x: number; y: number; z: number }[] = [
   { x: 0, y: 1, z: 0 },
 ];
 
+/** 默认可挖规则：空气、非液体、非基岩。 */
 function defaultDiggable(cell: WorldCell): boolean {
   if (AIR.has(cell.state)) return true;
   if (LIQUID.has(cell.state)) return false;

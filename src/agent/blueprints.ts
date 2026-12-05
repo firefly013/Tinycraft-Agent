@@ -73,6 +73,7 @@ export function newBlueprintId(root: string, brief: string): string {
   }
 }
 
+/** 蓝图 id → 目录路径；id 只用于拼接，不做越界检查（调用方负责来源可信）。 */
 export function blueprintDir(root: string, id: string): string {
   return join(root, id);
 }

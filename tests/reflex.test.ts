@@ -1,3 +1,4 @@
+/** 反射选择：优先级、抢占与让位。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertUniquePriorities, selectReflex } from '../src/core/reflex.ts';

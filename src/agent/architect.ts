@@ -3,11 +3,16 @@
  *
  * 会话元数据持久化，真正的模型运行时按需打开/关闭；这里只保留活动运行句柄。
  * 主模型通过稳定 Session ID 打回意见，同一蓝图逐 revision 交付。
+ *
+ * 状态机（持久在 meta.json）：
+ *   running → awaiting_review（交卷） / failed（没产出或报错） / cancelled（被取消）
+ *   awaiting_review → running（主模型打回，revision+1） / accepted（主模型接受）
+ * 只有 `awaiting_review` 能接受；`running` 不能打回；取消只对活动句柄有效。
  */
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { BlueprintMeta } from './blueprints.ts';
-import { createBlueprint, readBlueprint, updateBlueprint } from './blueprints.ts';
+import { createBlueprint, updateBlueprint } from './blueprints.ts';
 import type { BuildDelivery, BuildSessionMeta } from './build_sessions.ts';
 import {
   createBuildSession,
@@ -19,6 +24,7 @@ import {
 
 export type { BuildDelivery } from './build_sessions.ts';
 
+/** 一次设计运行的全部输入；每次打回都会带新的 revision 和主模型意见。 */
 export interface DesignInput {
   sessionId: string;
   blueprintDir: string;
@@ -31,11 +37,13 @@ export interface DesignInput {
   signal: AbortSignal;
 }
 
+/** 子模型会话的执行体；`run` 返回 null = 没有通过自检，不算交付。 */
 export interface DesignSession {
   run(input: DesignInput): Promise<BuildDelivery | null>;
   close?(): Promise<void>;
 }
 
+/** 一次设计运行的终态通知：完成 / 失败 / 取消。 */
 export interface DesignEvent {
   kind: 'done' | 'failed' | 'cancelled';
   sessionId: string;
@@ -44,6 +52,7 @@ export interface DesignEvent {
   text: string;
 }
 
+/** 装配依赖：目录、目标版本、会话工厂与事件出口。 */
 export interface ArchitectureOptions {
   blueprintsRoot: string;
   sessionsRoot: string;
@@ -52,6 +61,7 @@ export interface ArchitectureOptions {
   onEvent: (event: DesignEvent) => void;
 }
 
+/** 给管理口/工具看的会话视图（不暴露 lastDelivery 等大字段）。 */
 export interface DesignTaskView {
   sessionId: string;
   blueprintId: string;
@@ -60,6 +70,7 @@ export interface DesignTaskView {
   revision: number;
 }
 
+/** 建筑会话调度面：启动、打回、接受、取消、查询、等待全部收尾。 */
 export interface Architecture {
   start(brief: string, tags?: readonly string[]): DesignTaskView;
   send(sessionId: string, message: string): DesignTaskView;
@@ -70,11 +81,13 @@ export interface Architecture {
   settle(): Promise<void>;
 }
 
+/** 一个正在跑的设计运行：abort 让子模型收手，work 用来等待它真正结束。 */
 interface ActiveRun {
   controller: AbortController;
   work: Promise<void>;
 }
 
+/** 标签输入可能是 `a,b` 或 `['a','b']`：拆开、去空、去重，保持首次出现顺序。 */
 function parseTags(tags: readonly string[] | undefined): string[] {
   const out: string[] = [];
   for (const tag of tags ?? []) {
@@ -96,10 +109,12 @@ function view(meta: BuildSessionMeta): DesignTaskView {
   };
 }
 
+/** 建调度器；构造时先把上次进程遗留的 `running` 会话标记为失败。 */
 export function createArchitecture(options: ArchitectureOptions): Architecture {
   const active = new Map<string, ActiveRun>();
   recoverInterruptedSessions(options.sessionsRoot, new Set());
 
+  /** 开一次运行：立刻把状态写回 running 并在后台跑，事件在终态发出。 */
   const run = (initial: BuildSessionMeta, message: string): DesignTaskView => {
     const revision = initial.revision + 1;
     const running = writeBuildSession(options.sessionsRoot, {
@@ -244,6 +259,7 @@ export function createArchitecture(options: ArchitectureOptions): Architecture {
   };
 }
 
+/** 交付成功的事件正文：尺寸、方块数、标签、可复用标记和目录。 */
 function doneText(meta: BlueprintMeta, delivery: BuildDelivery, sessionId: string): string {
   const { x, y, z } = delivery.size;
   const tags = delivery.tags.length === 0 ? '' : ` · ${delivery.tags.join(',')}`;

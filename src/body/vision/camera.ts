@@ -1,3 +1,10 @@
+/**
+ * 离屏相机：用 prismarine-viewer + node-canvas-webgl 把 bot 当前看到的世界渲染成 JPEG。
+ *
+ * 只在真实 bot 上使用；初始化依赖世界与实体贴图，失败时发出 `failed` 而不是抛到
+ * 调用方。`capture()` 同时给出文件名、这一帧的朝向和颜色统计，三者必须来自同一次
+ * 渲染（见 frame_record.ts）。
+ */
 import { Viewer } from 'prismarine-viewer/viewer/lib/viewer.js';
 import { WorldView } from 'prismarine-viewer/viewer/lib/worldView.js';
 import { getBufferFromStream } from 'prismarine-viewer/viewer/lib/simpleUtils.js';
@@ -26,8 +33,12 @@ import { patchViewerEntityModels } from './entity_models.ts';
 (global as unknown as Record<string, unknown>).THREE = THREE;
 (global as unknown as Record<string, unknown>).Worker = worker_threads.Worker;
 
+// 必须在任何实体被渲染前改 entities.json 的内存副本；否则 zombie 系列会塌成方块。
+patchViewerEntityModels();
+
 // 朝向的类型在 `frame_record.ts`（纯逻辑，测试里不会把 `window` 带进来）。
 
+/** 一个 bot 一个相机实例；事件：`ready`（世界视图就绪）或 `failed`（不可用）。 */
 export class Camera extends EventEmitter {
     bot: any; // mineflayer 无类型，bot 统一 any
     fp: string;
@@ -60,6 +71,7 @@ export class Camera extends EventEmitter {
             });
     }
 
+    /** 初始化世界视图：先保证实体贴图就位，再按 bot 当前版本搭 WorldView。 */
     async _init (): Promise<void> {
         // 实体贴图必须先就位：缺一张图就可能让 loadImage 抛未处理 rejection 杀掉进程。
         const assets = ensureViewerEntityTextures();
@@ -141,6 +153,7 @@ export class Camera extends EventEmitter {
         };
     }
 
+    /** 截图目录不存在就建；`stat` 失败时按“不存在”处理。 */
     async _ensureScreenshotDirectory(): Promise<void> {
         let stats: { isDirectory(): boolean } | undefined;
         try {

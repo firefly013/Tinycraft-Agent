@@ -111,6 +111,7 @@ export function armorPoints(slots: readonly (string | null | undefined)[]): numb
 /** 打到多稳才上：ttd 至少是 ttk 的 1.5 倍。 */
 const SAFETY_MARGIN = 1.5;
 
+/** 我方现状：时间线模型只需要血量、护甲与武器。 */
 export interface CombatSelf {
   health: number;
   /** 护甲点数（0–20）。每点减 4% 伤害，最多 80%。 */
@@ -119,6 +120,7 @@ export interface CombatSelf {
   weapon?: string | null;
 }
 
+/** 一只被看到的目标，字段是 `MOB_PROFILES` 查表后的结果。 */
 export interface MobSighting {
   id: number;
   name: string;
@@ -208,6 +210,7 @@ export interface CombatPlan {
   reason: string;
 }
 
+/** 武器单次伤害；不认识/空手都按 4 算。 */
 export function weaponDamage(weapon: string | null | undefined): number {
   if (weapon == null) return 4;
   const key = weapon.replace(/^minecraft:/, '');
@@ -240,6 +243,7 @@ export function mobProfilePower(profile: MobProfile): number {
   return Math.round((dps * profile.hp) / 10 * 10) / 10;
 }
 
+/** 单只目标的威胁值；用于“先打谁”的排序，与 assessCombat 的 ttk/ttd 无关。 */
 export function mobPower(mob: MobSighting): number {
   return mobProfilePower({
     hp: mob.hp,

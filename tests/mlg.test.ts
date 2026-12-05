@@ -1,3 +1,4 @@
+/** 落地水反射：检测、落点、泼水与收水。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { findLandingBlock, needsMlg } from '../src/body/mlg.ts';

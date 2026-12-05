@@ -11,11 +11,13 @@ export interface TraceNote {
   detail: string;
 }
 
+/** 一条轨迹渲染成 `+1.2s kind detail`；`base` 是相对时间原点。 */
 export function formatNote(note: TraceNote, base: number): string {
   const dt = ((note.t - base) / 1000).toFixed(1);
   return `+${dt}s ${note.kind.padEnd(8)} ${note.detail}`;
 }
 
+/** 内存轨迹：只追加、不设容量上限（一次会话的转移量很小）。 */
 export class Trace {
   private readonly notes: TraceNote[] = [];
   /** 第一条轨迹的时间，格式化时的相对原点。 */

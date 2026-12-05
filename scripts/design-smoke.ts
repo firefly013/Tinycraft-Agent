@@ -39,6 +39,7 @@ const sessionsRoot = resolve(root, 'build', 'sessions');
 mkdirSync(blueprintsRoot, { recursive: true });
 mkdirSync(sessionsRoot, { recursive: true });
 
+// 1) 组装真实的架构师调度：模型、mc-build、蓝图/会话目录都指向本地。
 const events: DesignEvent[] = [];
 const architecture = createArchitecture({
   blueprintsRoot,
@@ -67,9 +68,11 @@ const task = env.SMOKE_SESSION_ID == null
   : architecture.send(env.SMOKE_SESSION_ID, brief);
 console.log(`设计${env.SMOKE_SESSION_ID == null ? '开始' : '继续'}：${task.sessionId} / ${task.blueprintId}（${brief}）`);
 
+// 2) 等任务收尾；超时也继续往下查，好把失败原因打出来而不是挂住。
 const timeout = new Promise<void>((resolve) => setTimeout(resolve, Number(env.SMOKE_TIMEOUT_MS ?? 600_000)));
 await Promise.race([architecture.settle(), timeout]);
 
+// 3) 只认 `done` 且蓝图真的编译出方块；失败/超时都要明确退出码。
 const meta = readBlueprint(blueprintsRoot, task.blueprintId);
 if (events.length === 0) {
   console.error('SMOKE FAIL：设计任务没有结束（超时或卡住）');

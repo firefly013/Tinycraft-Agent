@@ -33,6 +33,7 @@ export interface TokenBudget {
   snapshot(): TokenBudgetState;
 }
 
+/** 读回上次的累计用量；文件缺失/损坏都当第一次启动。 */
 function readState(path: string): TokenBudgetState | null {
   try {
     const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<TokenBudgetState>;
@@ -49,6 +50,7 @@ function readState(path: string): TokenBudgetState | null {
   }
 }
 
+/** 原子写预算状态（临时文件 + rename），崩溃时不会留下半截 JSON。 */
 function writeState(path: string, state: TokenBudgetState): void {
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.tmp`;
@@ -56,6 +58,7 @@ function writeState(path: string, state: TokenBudgetState): void {
   renameSync(tmp, path);
 }
 
+/** 一次响应的 token 数：优先 totalTokens，没有就 input + output。 */
 function tokenCount(message: { usage?: { totalTokens?: number; input?: number; output?: number } }): number {
   const usage = message.usage;
   if (usage == null) return 0;
@@ -67,6 +70,11 @@ function tokenCount(message: { usage?: { totalTokens?: number; input?: number; o
   return Math.max(0, Math.floor(input + output));
 }
 
+/**
+ * 建预算对象：启动时恢复累计值，之后每次终态响应累加并落盘。
+ *
+ * `limit = 0` 表示只统计、不硬停。`onExhausted` 只调用一次，即使后续还有响应。
+ */
 export function createTokenBudget(options: TokenBudgetOptions): TokenBudget {
   // limit = 0 表示不限：只统计用量，不做硬停。
   const limit = options.limit == null ? DEFAULT_TOKEN_BUDGET : Math.max(0, Math.floor(options.limit));

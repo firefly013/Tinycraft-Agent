@@ -1,3 +1,4 @@
+/** 蓝图目录与 meta：创建、读取、更新、检索。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';

@@ -1,3 +1,4 @@
+/** 身体原语：移动、挖掘、放置、合成、熔炉、容器、攻击。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { makePrimitives, pickWeapon } from '../src/body/primitives.ts';

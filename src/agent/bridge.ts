@@ -19,6 +19,7 @@ export interface BridgeHooks {
   onError?: (error: unknown) => void;
 }
 
+/** 把控制面的投递出口接到一个 pi-durable 会话上。 */
 export function createIntakeDeps(conversation: Conversation, hooks: BridgeHooks = {}): IntakeDeps {
   const context = BACKGROUND_CONTEXT;
   return {

@@ -1,3 +1,4 @@
+/** 建造规划器：排序、依附面、跳过、材料缺口。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 

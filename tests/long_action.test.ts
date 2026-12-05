@@ -1,3 +1,4 @@
+/** 长动作被反射抢占后从检查点续做。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';

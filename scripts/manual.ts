@@ -17,9 +17,25 @@ import { CATALOG } from '../src/body/catalog.ts';
 import { createBody } from '../src/body/index.ts';
 import { checkArgs } from '../src/shared/tools.ts';
 
-/** 这 12 个工具里只有 9 个由身体实现；其余三个是装配层的本地工具。 */
-const LOCAL_TOOLS = new Set(['Say', 'Stop', 'UpdateGoal']);
+/**
+ * 不经过身体原语的工具：3 个流程工具由装配层实现，8 个建筑工具需要额外装配 mc-build。
+ * manual 只接身体，所以这些都不列、也不直调。
+ */
+const NON_BODY_TOOLS = new Set([
+  'Finish',
+  'Stop',
+  'UpdateGoal',
+  'DesignBuild',
+  'ReviewBuild',
+  'SendToSubagent',
+  'AcceptBuild',
+  'CancelDesign',
+  'ListBlueprints',
+  'BuildAt',
+  'UndoBuild',
+]);
 
+/** 读 `--name` 或 `MC_NAME` 环境变量。 */
 function arg(name: string): string | undefined {
   const index = process.argv.indexOf(`--${name}`);
   if (index >= 0) return process.argv[index + 1];
@@ -45,6 +61,7 @@ const body = createBody({
 
 const rl = createInterface({ input: process.stdin, output: process.stdout, prompt: 'body> ' });
 
+/** 处理一行交互命令；动作串行执行，避免两个动作抢身体。 */
 async function run(line: string): Promise<void> {
   const text = line.trim();
   if (text === '') return;
@@ -59,7 +76,7 @@ async function run(line: string): Promise<void> {
   }
   if (text === 'tools') {
     console.log(
-      CATALOG.filter((tool) => !LOCAL_TOOLS.has(tool.name))
+      CATALOG.filter((tool) => !NON_BODY_TOOLS.has(tool.name))
         .map((tool) => tool.name)
         .join('、'),
     );
@@ -82,7 +99,7 @@ async function run(line: string): Promise<void> {
   const name = space < 0 ? text : text.slice(0, space);
   const rest = space < 0 ? '{}' : text.slice(space + 1).trim() || '{}';
   const declaration = CATALOG.find((tool) => tool.name === name);
-  if (declaration == null || LOCAL_TOOLS.has(name)) {
+  if (declaration == null || NON_BODY_TOOLS.has(name)) {
     console.log(`身体没有这个动作：${name}；输入 tools 看列表`);
     return;
   }

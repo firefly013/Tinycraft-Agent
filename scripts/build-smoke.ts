@@ -40,11 +40,13 @@ if (configuredOrigin != null && (configuredOrigin.length !== 3 || !configuredOri
   throw new Error('SMOKE_ORIGIN 要 x,y,z');
 }
 
+/** 冒烟失败统一退出码 1，并打清失败点。 */
 function fail(message: string): never {
   console.error(`SMOKE FAIL: ${message}`);
   process.exit(1);
 }
 
+// 1) 准备一个最小蓝图：地板 + 三面墙，覆盖 `fill` 与楼梯/方块放置。
 const blueprintsRoot = resolve('bots', botName, 'build', 'blueprints');
 mkdirSync(blueprintsRoot, { recursive: true });
 const blueprint = createBlueprint(blueprintsRoot, 'smoke cabin', { mc: version });
@@ -53,6 +55,7 @@ writeFileSync(join(blueprint.dir, 'script.js'), [
   "builder.walls(0, 1, 0, 3, 2, 3, 'oak_planks');",
 ].join('\n'));
 
+// 2) 真 mc-build 编译 + 自检；失败直接停，不连服务器。
 const mcBuild = createMcBuild({ dir: mcBuildDir });
 const built = await mcBuild.build('script.js', 'plan.schem', { mc: version, cwd: blueprint.dir });
 if (!built.ok) fail(`编译失败（${built.code}）：${built.stderr}`);
@@ -63,6 +66,7 @@ updateBlueprint(blueprintsRoot, blueprint.id, {
 });
 console.log(`编译 OK：${blueprint.id} ${built.summary.size.x}x${built.summary.size.y}x${built.summary.size.z}`);
 
+// 3) 连服务器并等真正出生（login 就有 entity，不能用它判断）。
 const bot: any = mineflayer.createBot({ host, port, username, auth: 'offline', version });
 bot.on('error', (error: unknown) => console.error('[bot]', error));
 await new Promise<void>((ok, bad) => {
@@ -83,6 +87,7 @@ const position = bot.entity.position;
 const origin: number[] = configuredOrigin ?? [Math.floor(position.x) + 4, Math.floor(position.y), Math.floor(position.z)];
 console.log(`[${username}] 已出生，开始施工 ${origin.join(',')}`);
 
+// 4) 命令行模式：施工 → 验收原点方块 → 撤销 → 验收恢复原状。
 const primitives = createBuildPrimitives(bot, {
   blueprintsRoot,
   mcBuild,
@@ -118,7 +123,8 @@ const after = at(origin[0], origin[1], origin[2]);
 if (after !== before) fail(`撤销后应该是 ${before}，实际是 ${after}`);
 
 if (env.SMOKE_PLACE === '1') {
-  // 真实放置：给材料、搭一个支撑面，再用默认的 place 模式放一块。
+  // 5) 可选：真实逐块放置。给材料、搭一个支撑面，再用 place 模式放一块。
+  // 这一段需要 op 但故意走 place，验证“无命令权限也能施工”。
   const spot = bot.entity.position;
   const target = [Math.floor(spot.x) + 2, Math.floor(spot.y), Math.floor(spot.z)];
   bot.chat(`/setblock ${target[0]} ${target[1] - 1} ${target[2]} minecraft:stone`);

@@ -76,6 +76,7 @@ function preferredDir(state: string): Pos | null {
   return null;
 }
 
+/** 用真实 bot 实现放置接口；所有错误都抛给执行器，由它决定跳过/中断。 */
 export function createPlaceBot(bot: AnyBot): PlaceOps {
   const vec = (pos: Pos): AnyVec => new Vec3(pos.x, pos.y, pos.z);
   const blockAt = (pos: Pos): AnyBlock => bot.blockAt(vec(pos), false);

@@ -18,6 +18,7 @@ const ORE_ALIASES: Readonly<Record<string, readonly string[]>> = {
   emerald_ore: ['emerald_ore', 'deepslate_emerald_ore'],
 };
 
+/** 方块名（含深板岩变体）→ 注册表 id；认不出的名字直接跳过。 */
 function blockIds(bot: any, name: string): number[] {
   const names = ORE_ALIASES[name] ?? [name];
   return names

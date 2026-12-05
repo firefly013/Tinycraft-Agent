@@ -1,5 +1,8 @@
 /**
- * 14 个工具：模型看到的全部能力面。
+ * 工具目录：模型能看到的全部能力面。
+ *
+ * 一共 22 条声明 = 14 个核心工具（11 个动作原语 + Finish / Stop / UpdateGoal）
+ * + 8 个建筑工具。建筑工具在运行时是否交给模型，由装配层按 `building` 是否存在过滤。
  *
  * 名字沿用旧仓库（模型已经学会）；**说明文字全部在 `src/prompts.ts`**，
  * 这里只留结构：名字、占不占身体、参数类型。
@@ -211,6 +214,8 @@ function withIntent(declaration: ToolDeclaration): ToolDeclaration {
   };
 }
 
+/** 模型可见的完整工具声明：结构 + prompts.ts 文案 + 必填 descriptions。 */
 export const CATALOG: readonly ToolDeclaration[] = DECLARATIONS.map(withText).map(withIntent);
 
+/** 按名字查声明；执行器与参数校验用。 */
 export const TOOL_BY_NAME = new Map(CATALOG.map((tool) => [tool.name, tool]));

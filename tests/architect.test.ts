@@ -1,3 +1,4 @@
+/** 建筑会话调度：交付、失败、取消、打回、接受与并发。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';

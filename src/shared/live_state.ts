@@ -193,14 +193,17 @@ export function durabilityFraction(used: unknown, max: unknown): number | null {
   return Math.min(1, Math.max(0, 1 - u / m));
 }
 
+/** 有限数字，否则 null；快照里的缺字段一律走这里，避免把 NaN 印给模型。 */
 export function num(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+/** 非空字符串，否则 null。 */
 export function str(value: unknown): string | null {
   return typeof value === 'string' && value !== '' ? value : null;
 }
 
+/** 三维欧氏距离；调用方保证坐标已是非空数字。 */
 export function dist3(
   ax: number,
   ay: number,
@@ -219,6 +222,10 @@ export function compassOf(dx: number, dz: number): string {
   return ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'][idx] as string;
 }
 
+/**
+ * 快照里值得特别列出的方块：矿石/容器/熔炉族，加上通关路线关键方块。
+ * 顺序会原样出现在快照里，改顺序等于改模型看到的优先级。
+ */
 export const KEY_BLOCKS: readonly string[] = Object.freeze([
   'coal_ore', 'deepslate_coal_ore', 'iron_ore', 'deepslate_iron_ore',
   'copper_ore', 'deepslate_copper_ore', 'gold_ore', 'deepslate_gold_ore',
@@ -299,6 +306,7 @@ const DIMENSIONS: Readonly<Record<string, string>> = {
   the_end: '末地',
 };
 
+/** 数字渲染：缺值写 `?`，整数不带小数点。 */
 function fmt(value: number | null | undefined): string {
   if (value == null) return UNKNOWN;
   return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
@@ -441,6 +449,7 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
   },
 };
 
+/** 全部可渲染段落名；顺序即默认渲染顺序。 */
 export const SNAPSHOT_SECTIONS = Object.keys(SECTION_RENDERERS);
 
 /**

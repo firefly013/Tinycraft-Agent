@@ -89,7 +89,7 @@ export interface BaselineOptions {
   onToolCall?: (name: string, args: Record<string, unknown>) => void;
   /** 反射表。空数组表示没装反射。 */
   reflexes?: readonly ReflexSpec[];
-  /** 建筑：设计任务与蓝图查询；不给就隐藏这 6 个工具。 */
+  /** 建筑：设计任务与蓝图查询；不给就隐藏这 8 个工具。 */
   building?: BuildingBridge;
   /** 控制面转移的观测出口（TRACE=1 时接到日志）。 */
   onTrace?: (note: TraceNote) => void;
@@ -147,6 +147,12 @@ export interface Baseline {
   close(): Promise<void>;
 }
 
+/**
+ * 装配一个可运行的 baseline：运行时 + hooks + 工具目录 + Runner + 本地工具。
+ *
+ * 工具面在这里就定死（`catalog` 过滤建筑工具、子集过滤）；Runner 之后只负责
+ * 执行与事件投递，不再增删工具。
+ */
 export async function startBaseline(options: BaselineOptions): Promise<Baseline> {
   // 反射表是配置：优先级重复会让"谁先跑"说不清，启动时就炸掉。
   if (options.reflexes != null) assertUniquePriorities(options.reflexes);

@@ -51,11 +51,13 @@ const COMMAND_FEEDBACK_PREFIXES: readonly string[] = [
   'unknown or incomplete command',
 ];
 
+/** 是不是服务器/命令回执；是就不进聊天上下文。 */
 export function isCommandFeedback(message: string): boolean {
   const lower = message.toLowerCase();
   return COMMAND_FEEDBACK_PREFIXES.some((prefix) => lower.startsWith(prefix));
 }
 
+/** 把一条聊天判成 L2/L3/L4、是否点名、是否要回复；drop 表示直接丢。 */
 export function classifyChat(input: ChatInput): ChatDecision {
   const { username, message, selfName } = input;
   const whisper = input.whisper === true;

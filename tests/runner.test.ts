@@ -1,3 +1,4 @@
+/** 装配线：工具调用、控制面、事件投递与反射接力。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Runner } from '../src/agent/runner.ts';

@@ -9,6 +9,7 @@
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+/** 需要换成 player 骨架的实体：它们本来就是玩家模型。 */
 const COMPATIBLE_GEOMETRY = ['zombie', 'husk', 'drowned', 'zombie_villager'];
 
 /** 把已知坏掉的实体模型换成 player 骨架；返回被替换的名字。 */

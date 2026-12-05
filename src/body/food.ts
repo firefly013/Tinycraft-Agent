@@ -26,6 +26,7 @@ const FOODS: ReadonlySet<string> = new Set([
   'rabbit',
 ]);
 
+/** 去掉命名空间后查表；不在表里的东西不自动吃。 */
 export function isFood(name: string): boolean {
   return FOODS.has(name.replace(/^minecraft:/, ''));
 }
