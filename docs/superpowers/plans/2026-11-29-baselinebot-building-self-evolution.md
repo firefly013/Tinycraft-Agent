@@ -4,7 +4,7 @@
 
 **Goal:** 让 BaselineBot 在真实 Minecraft 服务器上完整验证建筑功能，并在发现代码缺陷时通过自我进化 worktree自行修复；主代理持续监控主模型、建筑子会话与进程，必要时接管修复。
 
-**Architecture:** 使用现有 `scripts/self/supervisor.ts` 在 `C:\Users\bobo\tinycraft-labs-self` 启动 BaselineBot，代码改动只发生在该 worktree。真实服务器使用 `C:\Users\bobo\MyCraft\server` 的 1.21.4 世界，`mc-build` 使用 `C:\Users\bobo\mc-build`。通过本地 admin 口、建筑会话元数据、请求日志与 token 文件监控运行；测试指令通过 admin 注入。
+**Architecture:** 使用现有 `scripts/self/supervisor.ts` 在 `../tinycraft-labs-self` 启动 BaselineBot，代码改动只发生在该 worktree。真实服务器使用 `~/MyCraft/server` 的 1.21.4 世界，`mc-build` 使用 `~/mc-build`。通过本地 admin 口、建筑会话元数据、请求日志与 token 文件监控运行；测试指令通过 admin 注入。
 
 **Tech Stack:** TypeScript、Node.js、pi-durable、mineflayer、mc-build、Minecraft Java 1.21.4、PowerShell/Git Bash。
 
@@ -32,11 +32,12 @@
 ### Task 1: 固定测试基线与环境
 
 **Files:**
+
 - Read: `package.json`、`docs/BUILDING.md`、`scripts/self/supervisor.ts`
-- Modify: `C:\Users\bobo\tinycraft-labs-self`（Git worktree，非主工作区）
+- Modify: `../tinycraft-labs-self`（Git worktree，非主工作区）
 
 - [x] 在主工作区运行 `npm run check`，确认 308 项测试通过。
-- [x] 确认 `C:\Users\bobo\mc-build\src\cli.mjs` 与 1.21.4 服务器文件存在。
+- [x] 确认 `~/mc-build/src/cli.mjs` 与 1.21.4 服务器文件存在。
 - [x] 将 `self/auto` 快进到当前 `master`，确认 worktree 干净。
 - [x] 启动 Minecraft 测试服，确认端口 25600 监听且日志出现 `Done (...)`。
 - [x] 确认 `ProtoCraft` 为 op，BaselineBot 将使用该游戏用户名但保留 `bots/BaselineBot` 身份目录。
@@ -44,10 +45,11 @@
 ### Task 2: 启动自我进化 BaselineBot 与监控
 
 **Files:**
+
 - Run: `scripts/self/supervisor.ts`
 - Observe: `state/supervisor.log`、`state/token-budget.json`、`bots/BaselineBot/logs/`、`bots/BaselineBot/build/sessions/*/meta.json`
 
-- [x] 以 `BOT=BaselineBot`、`MC_PORT=25600`、`MC_USERNAME=ProtoCraft`、`MC_VERSION=1.21.4`、`MC_BUILD_DIR=C:/Users/bobo/mc-build`、`SELF_THINKING=low`、`ADMIN_PORT=39002` 启动 supervisor。
+- [x] 以 `BOT=BaselineBot`、`MC_PORT=25600`、`MC_USERNAME=ProtoCraft`、`MC_VERSION=1.21.4`、`MC_BUILD_DIR=~/mc-build`、`SELF_THINKING=low`、`ADMIN_PORT=39002` 启动 supervisor。
 - [x] 确认主模型实际加载 `opencode-go/deepseek-v4.1-flash`、思考 `low`、建筑工具与 5 个自我进化工具。
 - [x] 启动持续监控，记录主模型状态、当前动作、token 增量、子会话状态和异常日志。
 - [x] 通过 `/message` 注入建筑测试任务，而不是依赖自我进化模式的通用开场白。
@@ -55,6 +57,7 @@
 ### Task 3: 执行建筑端到端测试
 
 **Files:**
+
 - Runtime artifacts: `bots/BaselineBot/build/blueprints/`、`bots/BaselineBot/build/sessions/`
 
 - [x] BaselineBot 设计一座约 5×5、带门和窗、有屋顶的小屋，并交付 revision 1。
@@ -67,7 +70,8 @@
 ### Task 4: 缺陷复现、自修复与必要接管
 
 **Files:**
-- Modify only on confirmed bug: `C:\Users\bobo\tinycraft-labs-self\src\...`、`tests\...`
+
+- Modify only on confirmed bug: `../tinycraft-labs-self/src/...`、`tests/...`
 - Observe: self worktree Git diff/log、supervisor rollback records
 
 - [x] 每个异常先分类为测试指令问题、模型行为问题或代码缺陷；代码缺陷必须给出最小复现。
@@ -80,7 +84,8 @@
 ### Task 5: 收尾验证与报告
 
 **Files:**
-- Review: `C:\Users\bobo\tinycraft-labs-self` Git diff
+
+- Review: `../tinycraft-labs-self` Git diff
 - Report: 最终回复与必要artifact
 
 - [x] 在 self worktree 运行 `npm run check`，保存最终结果。

@@ -234,7 +234,7 @@ difficulty=peaceful
   "mc": { "host": "127.0.0.1", "port": 25565, "username": "Alice", "auth": "offline" },
   "combat": true,
   "toolChat": true,
-  "build": { "mcBuildDir": "C:/path/to/mc-build" }
+  "build": { "mcBuildDir": "/path/to/mc-build" }
 }
 ```
 

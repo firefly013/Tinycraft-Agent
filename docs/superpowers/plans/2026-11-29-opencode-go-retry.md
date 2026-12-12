@@ -12,7 +12,7 @@
 
 ## Global Constraints
 
-- 只改隔离 worktree `C:\Users\bobo\tinycraft-labs-self` 的产品代码与测试。
+- 只改隔离 worktree `../tinycraft-labs-self` 的产品代码与测试。
 - 不新增依赖。
 - 其它 provider 保持库默认策略。
 - 先写失败测试并观察红灯，再实现。
@@ -29,6 +29,7 @@
 ### Task 1: 钉住重试策略
 
 **Files:**
+
 - Modify: `tests/runtime.test.ts`
 - Produce: `retryPolicyForProvider(provider: string)` from `src/agent/runtime.ts`
 
@@ -39,6 +40,7 @@
 ### Task 2: 接入运行时
 
 **Files:**
+
 - Modify: `src/agent/runtime.ts`
 
 - [x] 实现 `retryPolicyForProvider`。
@@ -48,6 +50,7 @@
 ### Task 3: 验证真实重试语义
 
 **Files:**
+
 - Modify: `tests/runtime.test.ts`
 
 - [x] 用自定义 `opencode-go` 假供应商连续返回两次 `Request timed out.` 后成功，断言提交完成且调用 3 次。
