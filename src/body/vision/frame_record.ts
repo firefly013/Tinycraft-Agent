@@ -14,16 +14,16 @@
 
 /** **这一帧自己的朝向**（弧度）。在渲染这一帧时读、和传给相机的同一次读数。 */
 export interface FrameView {
-    yaw: number | null;
-    pitch: number | null;
+  yaw: number | null;
+  pitch: number | null;
 }
 
 export interface FrameRecord {
-    file: string;
-    takenAt: number;
-    view: FrameView | null;
-    /** **这一帧的颜色测过了吗**（测的是渲染出来的像素，不是 JPEG 字节）。 */
-    color?: FrameColor | null;
+  file: string;
+  takenAt: number;
+  view: FrameView | null;
+  /** **这一帧的颜色测过了吗**（测的是渲染出来的像素，不是 JPEG 字节）。 */
+  color?: FrameColor | null;
 }
 
 /**
@@ -39,14 +39,14 @@ export interface FrameRecord {
  * 判灰**只当彩色像素占比可以忽略**（< `GREYSCALE_MAX_COLOURED_FRACTION`）。
  */
 export interface FrameColor {
-    /** 平均彩度（次要指标，保留但**不再单独决定**结论）。 */
-    mean: number | null;
-    /** 彩度 ≥ 24 的采样像素占比（0~1）。 */
-    colouredFraction: number | null;
-    /** 第 95 百分位彩度（尾部强度）。 */
-    p95: number | null;
-    /** 判据命中 ⇒ 丢了颜色。`null` = 没测。 */
-    grayscale: boolean | null;
+  /** 平均彩度（次要指标，保留但**不再单独决定**结论）。 */
+  mean: number | null;
+  /** 彩度 ≥ 24 的采样像素占比（0~1）。 */
+  colouredFraction: number | null;
+  /** 第 95 百分位彩度（尾部强度）。 */
+  p95: number | null;
+  /** 判据命中 ⇒ 丢了颜色。`null` = 没测。 */
+  grayscale: boolean | null;
 }
 
 /** 单像素彩度到这个数就算"彩色"（灰墙/石头通常 < 10，铁矿橙褐/花岗岩红棕远高于此）。 */
@@ -60,75 +60,75 @@ export const GREYSCALE_MAX_COLOURED_FRACTION = 0.02;
  * @param step 采样步长（每 step 个像素取 1 个；默认 7 —— 800×512 约 8k 个样本，够且便宜）
  */
 export function chromaStatsOf(
-    data: ArrayLike<number> | null | undefined,
-    width: number,
-    height: number,
-    step = 7,
+  data: ArrayLike<number> | null | undefined,
+  width: number,
+  height: number,
+  step = 7,
 ): { mean: number; p95: number; colouredFraction: number; sampled: number } | null {
-    if (data == null) return null;
-    const w = Number(width);
-    const h = Number(height);
-    const stride = Math.max(1, Math.floor(Number(step) || 1));
-    if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
-    if (data.length < w * h * 4) return null;
-    const samples: number[] = [];
-    let coloured = 0;
-    for (let y = 0; y < h; y += stride) {
-        for (let x = 0; x < w; x += stride) {
-            const i = (y * w + x) * 4;
-            const r = Number(data[i] ?? 0);
-            const g = Number(data[i + 1] ?? 0);
-            const b = Number(data[i + 2] ?? 0);
-            const chroma = Math.abs(r - g) + Math.abs(g - b);
-            samples.push(chroma);
-            if (chroma >= COLOURED_CHROMA_MIN) coloured += 1;
-        }
+  if (data == null) return null;
+  const w = Number(width);
+  const h = Number(height);
+  const stride = Math.max(1, Math.floor(Number(step) || 1));
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) return null;
+  if (data.length < w * h * 4) return null;
+  const samples: number[] = [];
+  let coloured = 0;
+  for (let y = 0; y < h; y += stride) {
+    for (let x = 0; x < w; x += stride) {
+      const i = (y * w + x) * 4;
+      const r = Number(data[i] ?? 0);
+      const g = Number(data[i + 1] ?? 0);
+      const b = Number(data[i + 2] ?? 0);
+      const chroma = Math.abs(r - g) + Math.abs(g - b);
+      samples.push(chroma);
+      if (chroma >= COLOURED_CHROMA_MIN) coloured += 1;
     }
-    if (samples.length === 0) return null;
-    samples.sort((a, b) => a - b);
-    const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
-    const p95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))] ?? 0;
-    return {
-        mean: Math.round(mean * 100) / 100,
-        p95: Math.round(p95 * 100) / 100,
-        colouredFraction: Math.round((coloured / samples.length) * 10000) / 10000,
-        sampled: samples.length,
-    };
+  }
+  if (samples.length === 0) return null;
+  samples.sort((a, b) => a - b);
+  const mean = samples.reduce((sum, value) => sum + value, 0) / samples.length;
+  const p95 = samples[Math.min(samples.length - 1, Math.floor(samples.length * 0.95))] ?? 0;
+  return {
+    mean: Math.round(mean * 100) / 100,
+    p95: Math.round(p95 * 100) / 100,
+    colouredFraction: Math.round((coloured / samples.length) * 10000) / 10000,
+    sampled: samples.length,
+  };
 }
 
 /** 由统计得到"测过的颜色记录"；`null` 进 ⇒ `null` 出（不猜）。 */
 export function colorFromStats(
-    stats: { mean: number; p95: number; colouredFraction: number } | null | undefined,
+  stats: { mean: number; p95: number; colouredFraction: number } | null | undefined,
 ): FrameColor | null {
-    if (stats == null) return null;
-    const mean = Number(stats.mean);
-    const p95 = Number(stats.p95);
-    const fraction = Number(stats.colouredFraction);
-    if (!Number.isFinite(mean) || !Number.isFinite(p95) || !Number.isFinite(fraction)) return null;
-    return {
-        mean,
-        p95,
-        colouredFraction: fraction,
-        grayscale: fraction < GREYSCALE_MAX_COLOURED_FRACTION,
-    };
+  if (stats == null) return null;
+  const mean = Number(stats.mean);
+  const p95 = Number(stats.p95);
+  const fraction = Number(stats.colouredFraction);
+  if (!Number.isFinite(mean) || !Number.isFinite(p95) || !Number.isFinite(fraction)) return null;
+  return {
+    mean,
+    p95,
+    colouredFraction: fraction,
+    grayscale: fraction < GREYSCALE_MAX_COLOURED_FRACTION,
+  };
 }
 
 /** 相机返回的原始形状（不 import Camera，避免把 `window` 带进测试）。 */
 export interface CapturedShot {
-    file?: unknown;
-    view?: { yaw?: unknown; pitch?: unknown } | null;
-    color?: {
-        mean?: unknown;
-        p95?: unknown;
-        colouredFraction?: unknown;
-        grayscale?: unknown;
-    } | null;
+  file?: unknown;
+  view?: { yaw?: unknown; pitch?: unknown } | null;
+  color?: {
+    mean?: unknown;
+    p95?: unknown;
+    colouredFraction?: unknown;
+    grayscale?: unknown;
+  } | null;
 }
 
 function finiteOrNull(value: unknown): number | null {
-    // **`null` 不是 0**：`Number(null) === 0`，直转会把"没读到"读成"平视"。
-    if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-    return value;
+  // **`null` 不是 0**：`Number(null) === 0`，直转会把"没读到"读成"平视"。
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return value;
 }
 
 /**
@@ -136,29 +136,21 @@ function finiteOrNull(value: unknown): number | null {
  * （调用方据此"什么都不说"，而不是编一个朝向）。
  */
 export function frameRecordOf(shot: unknown, takenAt: number): FrameRecord | null {
-    if (shot == null || typeof shot !== 'object') return null;
-    const raw = shot as CapturedShot;
-    if (typeof raw.file !== 'string' || raw.file === '') return null;
-    if (typeof takenAt !== 'number' || !Number.isFinite(takenAt)) return null;
-    const view = raw.view;
-    const recordedView: FrameView | null =
-        view != null && typeof view === 'object'
-            ? { yaw: finiteOrNull(view.yaw), pitch: finiteOrNull(view.pitch) }
-            : null;
-    const mean = finiteOrNull(raw.color?.mean);
-    const p95 = finiteOrNull(raw.color?.p95);
-    const colouredFraction = finiteOrNull(raw.color?.colouredFraction);
-    const recordedColor: FrameColor | null =
-        mean == null || p95 == null || colouredFraction == null
-            ? null
-            : {
-                  mean,
-                  p95,
-                  colouredFraction,
-                  grayscale:
-                      typeof raw.color?.grayscale === 'boolean'
-                          ? raw.color.grayscale
-                          : colouredFraction < GREYSCALE_MAX_COLOURED_FRACTION,
-              };
-    return { file: raw.file, takenAt, view: recordedView, color: recordedColor };
+  if (shot == null || typeof shot !== 'object') return null;
+  const raw = shot as CapturedShot;
+  if (typeof raw.file !== 'string' || raw.file === '') return null;
+  if (typeof takenAt !== 'number' || !Number.isFinite(takenAt)) return null;
+  const view = raw.view;
+  const recordedView: FrameView | null =
+    view != null && typeof view === 'object' ? { yaw: finiteOrNull(view.yaw), pitch: finiteOrNull(view.pitch) } : null;
+  const mean = finiteOrNull(raw.color?.mean);
+  const p95 = finiteOrNull(raw.color?.p95);
+  const colouredFraction = finiteOrNull(raw.color?.colouredFraction);
+  const recordedColor: FrameColor | null =
+    mean == null || p95 == null || colouredFraction == null ? null : colorFromStats({ mean, p95, colouredFraction });
+  // 相机若给了自己的判灰结论，以它为准；否则用同一条判据算出来。
+  if (recordedColor != null && typeof raw.color?.grayscale === 'boolean') {
+    recordedColor.grayscale = raw.color.grayscale;
+  }
+  return { file: raw.file, takenAt, view: recordedView, color: recordedColor };
 }

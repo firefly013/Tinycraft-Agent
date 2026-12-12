@@ -4,7 +4,13 @@
   "type": "module",
   "description": "A minimal Minecraft agent: an agent loop and a handful of tools.",
   "license": "GPL-3.0",
-  "keywords": ["minecraft", "agent", "llm", "mineflayer", "typescript"],
+  "keywords": [
+    "minecraft",
+    "agent",
+    "llm",
+    "mineflayer",
+    "typescript"
+  ],
   "engines": {
     "node": ">=22.18.0"
   },
@@ -12,7 +18,12 @@
     "test": "node --test",
     "typecheck": "tsc --noEmit",
     "check": "tsc --noEmit && node --test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
     "smoke": "node scripts/smoke.ts",
+    "smoke:portal": "node scripts/portal-smoke.ts",
+    "smoke:mlg": "node scripts/mlg-smoke.ts",
+    "smoke:nether": "node scripts/nether-smoke.ts",
     "smoke:build": "node scripts/build-smoke.ts",
     "smoke:design": "node scripts/design-smoke.ts",
     "start": "node src/main.ts",
@@ -35,6 +46,7 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.5",
+    "prettier": "^3.10.2",
     "typescript": "^5.9.3"
   },
   "overrides": {

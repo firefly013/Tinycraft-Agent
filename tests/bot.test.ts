@@ -1,7 +1,7 @@
 /** 完整装配：模型 ↔ 工具 ↔ 身体 ↔ 公聊的端到端行为。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
@@ -33,7 +33,10 @@ class FakeBody {
   cancel(): void {}
 }
 
-async function setup(storage: Storage = new MemoryStorage(), building?: BuildingBridge): Promise<{
+async function setup(
+  storage: Storage = new MemoryStorage(),
+  building?: BuildingBridge,
+): Promise<{
   faux: ReturnType<typeof fauxProvider>;
   body: FakeBody;
   said: string[];
@@ -67,10 +70,9 @@ test('完整装配：模型调工具 → 身体 → 结果回模型 → 第二�
   const baseline = await start();
 
   faux.setResponses([
-    fauxAssistantMessage(
-      [fauxToolCall('mineBlock', { x: 1, y: 2, z: 3, descriptions: '挖掉这块石头' })],
-      { stopReason: 'toolUse' },
-    ),
+    fauxAssistantMessage([fauxToolCall('mineBlock', { x: 1, y: 2, z: 3, descriptions: '挖掉这块石头' })], {
+      stopReason: 'toolUse',
+    }),
     (context) => {
       assert.ok(JSON.stringify(context.messages).includes('身体执行了 mineBlock'));
       return fauxAssistantMessage('挖好了');
@@ -86,12 +88,65 @@ test('完整装配：模型调工具 → 身体 → 结果回模型 → 第二�
   await baseline.close();
 });
 
+test('项目规范：每轮请求动态附加，改了文件下一轮立刻生效', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'rules-'));
+  try {
+    writeFileSync(join(dir, 'AGENTS.md'), '规则一\n', 'utf8');
+    const faux = fauxProvider();
+    const models = createModels();
+    models.setProvider(faux.provider);
+    const goal: { value: string | null } = { value: null };
+    const body = new FakeBody(goal);
+    const baseline = await startBaseline({
+      models,
+      model: { provider: 'faux', modelId: faux.getModel().id },
+      storage: new MemoryStorage(),
+      body,
+      systemPrompt: '你是 Minecraft 机器人。',
+      projectRoot: dir,
+      goal,
+      say: () => {},
+    });
+    const seen: string[] = [];
+    faux.setResponses([
+      (context) => {
+        seen.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('一');
+      },
+      (context) => {
+        seen.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('二');
+      },
+    ]);
+
+    await baseline.kick('开始');
+    await idle(baseline);
+    writeFileSync(join(dir, 'AGENTS.md'), '规则二\n', 'utf8');
+    await baseline.kick('再来');
+    await idle(baseline);
+
+    assert.match(seen[0] ?? '', /规则一/);
+    assert.match(seen[1] ?? '', /规则二/);
+    // 规范放进 system 段后，框架按“增量 system 消息”下发变化（保前缀缓存）；
+    // 旧内容可能作为历史增量留在 transcript，但**最后一条规范**必须是新内容。
+    const last = (seen[1] ?? '').lastIndexOf('规则');
+    assert.ok(last >= 0);
+    assert.match((seen[1] ?? '').slice(last), /^规则二/, '最后一条规范必须是本轮重新读到的新内容');
+    await baseline.close();
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('模型正文自动进公聊；Stop 在空闲时是空操作；UpdateGoal 写进快照', async () => {
   const { faux, said, goal, start } = await setup();
   const baseline = await start();
 
   assert.equal(await baseline.runner.toolText('Stop', { descriptions: '确认身体空闲' }), '身体空闲，没有要停的动作');
-  assert.equal(await baseline.runner.toolText('UpdateGoal', { goal: '砍三棵树', descriptions: '设定砍树目标' }), '目标更新为：砍三棵树');
+  assert.equal(
+    await baseline.runner.toolText('UpdateGoal', { goal: '砍三棵树', descriptions: '设定砍树目标' }),
+    '目标更新为：砍三棵树',
+  );
   assert.equal(goal.value, '砍三棵树');
 
   faux.setResponses([
@@ -110,10 +165,7 @@ test('身体动作失败/不存在：回执说清楚，不崩', async () => {
   const { start } = await setup();
   const baseline = await start();
   assert.match(await baseline.runner.toolText('mineBlock', {}), /参数不对/);
-  assert.match(
-    await baseline.runner.toolText('Stop', { descriptions: '   ' }),
-    /descriptions 不能为空/,
-  );
+  assert.match(await baseline.runner.toolText('Stop', { descriptions: '   ' }), /descriptions 不能为空/);
   assert.match(await baseline.runner.toolText('fly', {}), /没有这个工具/);
   await baseline.close();
 });
@@ -123,7 +175,10 @@ test('目标存在会话文档里：重启后还在', async () => {
   try {
     const first = await setup(await openNodeSqliteStorage(dbPath));
     const one = await first.start();
-    assert.equal(await one.runner.toolText('UpdateGoal', { goal: '挖 8 个铁', descriptions: '设定挖铁目标' }), '目标更新为：挖 8 个铁');
+    assert.equal(
+      await one.runner.toolText('UpdateGoal', { goal: '挖 8 个铁', descriptions: '设定挖铁目标' }),
+      '目标更新为：挖 8 个铁',
+    );
     assert.equal(first.goal.value, '挖 8 个铁');
     await one.close();
 
@@ -176,10 +231,7 @@ test('withThinkingOff：DeepSeek 格式显式禁用思考，其他模式不改',
     thinking: { type: 'disabled' },
   });
   assert.equal(withThinkingOff(payload, deepseek, 'low'), undefined);
-  assert.equal(
-    withThinkingOff(payload, { reasoning: true, compat: { thinkingFormat: 'qwen' } }, 'off'),
-    undefined,
-  );
+  assert.equal(withThinkingOff(payload, { reasoning: true, compat: { thinkingFormat: 'qwen' } }, 'off'), undefined);
   assert.equal(withThinkingOff(null, deepseek, 'off'), undefined);
 });
 
@@ -199,16 +251,23 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
       reviews.push([...(previewArgs ?? [])]);
       return { text: `审稿 ${sessionId}`, images: [{ data: 'aW1n', mimeType: 'image/png' }] };
     },
-    accept: (sessionId) => sessionId === 'session-1' ? '已接受 session-1' : '不能接受',
+    accept: (sessionId) => (sessionId === 'session-1' ? '已接受 session-1' : '不能接受'),
     cancel: (sessionId) => sessionId === 'session-1',
     list: () => 'session-1 b1 revision 1 awaiting_review',
   };
   const { start } = await setup(new MemoryStorage(), building);
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 22);
+  assert.equal(baseline.toolNames.length, 27);
   assert.match(await baseline.runner.toolText('DesignBuild', { brief: '小塔', descriptions: '设计小塔' }), /session-1/);
   assert.deepEqual(calls, ['小塔:-']);
-  assert.match(await baseline.runner.toolText('SendToSubagent', { sessionId: 'session-1', instructions: '屋顶改深色', descriptions: '打回修改' }), /已打回/);
+  assert.match(
+    await baseline.runner.toolText('SendToSubagent', {
+      sessionId: 'session-1',
+      instructions: '屋顶改深色',
+      descriptions: '打回修改',
+    }),
+    /已打回/,
+  );
   const review = await baseline.runner.tool('ReviewBuild', { sessionId: 'session-1', descriptions: '审稿' });
   assert.match(review.text, /审稿 session-1/);
   assert.equal(review.images?.[0].data, 'aW1n');
@@ -218,8 +277,14 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
     descriptions: '看细节',
   });
   assert.deepEqual(reviews.at(-1), ['preview', 'plan.schem', '-o', 'detail.png', '--persp']);
-  assert.equal(await baseline.runner.toolText('AcceptBuild', { sessionId: 'session-1', descriptions: '接受' }), '已接受 session-1');
-  assert.equal(await baseline.runner.toolText('CancelDesign', { sessionId: 'session-1', descriptions: '取消它' }), '已取消会话 session-1');
+  assert.equal(
+    await baseline.runner.toolText('AcceptBuild', { sessionId: 'session-1', descriptions: '接受' }),
+    '已接受 session-1',
+  );
+  assert.equal(
+    await baseline.runner.toolText('CancelDesign', { sessionId: 'session-1', descriptions: '取消它' }),
+    '已取消会话 session-1',
+  );
   assert.match(await baseline.runner.toolText('ListBlueprints', { descriptions: '看看蓝图' }), /revision 1/);
   await baseline.close();
 });
@@ -227,7 +292,7 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
 test('建筑：没配置 mc-build 时，8 个建筑工具不出现在工具表里', async () => {
   const { start } = await setup();
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 14);
+  assert.equal(baseline.toolNames.length, 19);
   assert.ok(!baseline.toolNames.includes('DesignBuild'));
   assert.ok(!baseline.toolNames.includes('BuildAt'));
   await baseline.close();

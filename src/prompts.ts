@@ -2,7 +2,7 @@
  * 所有模型可见的提示词，集中在这一个文件。
  *
  * 想改机器人的行为、语气、工具说明，只改这里，不用翻别的文件。
- * 修改范围：系统提示词、初始消息、14 个核心工具（11 动作 + 3 流程；配置建筑后另有 8 个）及其参数描述。
+ * 修改范围：系统提示词、初始消息、19 个核心工具（15 动作 + 4 本地/查询；配置建筑后另有 8 个）及其参数描述。
  *
  * 运行期回执（"身体正忙"、"没走到"、事件文本）不在这里——那些是行为的
  * 一部分，和逻辑强耦合，改它们等于改代码。
@@ -40,6 +40,20 @@ export const BUILDING_WORKFLOW = [
   '2. 施工前先 ReviewBuild(sessionId)，看完整报告、ASCII 和图片。',
   '3. 不满意就 SendToSubagent(sessionId, instructions)，等同一会话交付下一 revision，再审稿。',
   '4. 不要自己改脚本或蓝图；只有子模型修改。满意后 AcceptBuild(sessionId)，再 BuildAt。',
+].join('\n');
+
+/** 下界里程碑：从备料到返回主世界的默认流程。 */
+export const NETHER_WORKFLOW = [
+  '下界流程：',
+  '1. 备料：优先 10 块黑曜石 + 打火石 + 6 个土/圆石（直接摆框）；没有黑曜石就备 10 个岩浆桶、1 个水桶、打火石、约 80 个土/圆石，找到岩浆源把桶装满。金装备至少一件。',
+  '2. 建门：走到一块开阔平地，调用 BuildNetherPortal()；它会自动选址、浇筑、点亮并进门。等它返回，你就在下界。',
+  '3. 如果它报缺料/没场地：按回执补齐材料或换一块平地，再调用一次；不要自己硬砌。',
+  '4. 找要塞：调用 FindFortress()；它按方向直线推进并报告最近要塞（停在 16 格外），按返回坐标 goTo 过去。找不到就换方向再调用。',
+  '5. 烈焰棒：要塞刷怪笼附近打烈焰人；烈焰棒 → 烈焰粉。',
+  '6. 交易：穿金装备；确保背包有金锭；调用 TradeWithPiglin({ item: "ender_pearl", count: 1 })，它负责重复交易/拾取并报告明细。金锭不够就先挖下界金矿。不要攻击猪灵、不要在猪灵旁边开箱子。',
+  '7. 危险：不要在床上睡觉（下界床会爆炸）；水桶在下界无效，但细雪桶/船/蜘蛛网/干草等垫具可用；随身带一种下界可用的落地垫。被恶魂火球打灭的门要重新点燃。',
+  '8. 返回：记住门的坐标；findBlock("nether_portal", 64)；走回门内返回主世界。',
+  '9. 死亡：下界死亡掉落物在原地；是否回去捡由你自己按风险决定。',
 ].join('\n');
 
 export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
@@ -86,7 +100,8 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   container: {
-    description: '操作附近容器（存储）：inspect 看内容 / loot 全拿走 / take 拿指定物品 / put 存指定物品。熔炉用 furnace 工具。',
+    description:
+      '操作附近容器（存储）：inspect 看内容 / loot 全拿走 / take 拿指定物品 / put 存指定物品。熔炉用 furnace 工具。',
     params: {
       op: '操作：inspect、loot、take、put',
       items: '可选；take/put 用，格式 "iron_ingot:5, coal"',
@@ -110,7 +125,8 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   furnace: {
-    description: '操作熔炉（三个槽按名字读写）：read 看三槽 / put 往指定槽放东西 / take 取指定槽 / smelt 自动烧炼一整轮（放燃料和原料、等烧好、取产物）。',
+    description:
+      '操作熔炉（三个槽按名字读写）：read 看三槽 / put 往指定槽放东西 / take 取指定槽 / smelt 自动烧炼一整轮（放燃料和原料、等烧好、取产物）。',
     params: {
       op: '操作：read、put、take、smelt',
       slot: '可选；put 必填、take 默认 output。取值 input（原料槽）/ fuel（燃料槽）/ output（产物槽）',
@@ -127,6 +143,14 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
       type: '可选；配合 target 指定类型：entity 或 player',
     },
   },
+  useEntity: {
+    description: '右键/使用一个实体（上船、开矿车、按按钮等）；不会攻击。猪灵交易请用 TradeWithPiglin。',
+    params: {
+      entityId: '可选；快照里的实体 id',
+      target: '可选；实体名字（比如 piglin、boat）',
+      type: '可选；配合 target 指定类型：entity 或 player',
+    },
+  },
   inventory: {
     description: '背包：equip 装备（槽位号 slot 或物品名 item，自动装到手/护甲/副手）/ consume 吃/喝 / discard 丢弃。',
     params: {
@@ -135,11 +159,43 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
       count: '可选；discard 时丢几个，默认整叠',
     },
   },
+  findBlock: {
+    description: '在已加载区块里找最近的指定方块，返回坐标、距离和方向；不移动。找不到就换个方向 goTo 后再查。',
+    params: {
+      name: '方块 id，比如 nether_bricks、spawner、obsidian',
+      radius: '可选；搜索半径（格），默认 64，范围 8–128',
+    },
+  },
+  BuildNetherPortal: {
+    description:
+      '自动选址、搭出 10 格黑曜石门框、点亮并走进下界。有 10 块黑曜石时直接摆框；没有则用 10 个岩浆桶+1 个水桶浇筑（需要 ≥40 个土/圆石）。缺料或没场地会直接拒绝，不跑腿。',
+    params: {
+      radius: '可选；选址搜索半径（格），默认 8，范围 4–32',
+    },
+  },
+  FindFortress: {
+    description: '在下界沿一个方向直线推进，扫描下界砖/刷怪笼/烈焰人，报告最近要塞坐标；停在 16 格外，不主动进要塞。',
+    params: {
+      direction: '可选；x+ / x- / z+ / z-；不给就按当前朝向',
+      maxDistance: '可选；最多走多少格，默认 512',
+    },
+  },
+  TradeWithPiglin: {
+    description:
+      '重复用金锭和成年猪灵以物易物，直到拿到目标物品或金锭耗尽；会先确保穿着金装备。不攻击猪灵、不开旁边的容器。',
+    params: {
+      item: '可选；目标物品 id，默认 ender_pearl',
+      count: '可选；要几个，默认 1',
+      maxGold: '可选；最多用几个金锭；不给就用到目标达成或金锭耗尽',
+      radius: '可选；找猪灵的半径，默认 16',
+    },
+  },
   Finish: {
     description: '本轮没有动作时调用：结束本轮；不要用它代替正常动作。',
   },
   Stop: {
-    description: '有序停机：打断当前动作，等它把现场收拾好（比如把熔炉清空、把东西收回背包）再返回；不续做。回执会说明收拾结果。',
+    description:
+      '有序停机：打断当前动作，等它把现场收拾好（比如把熔炉清空、把东西收回背包）再返回；不续做。回执会说明收拾结果。',
   },
   UpdateGoal: {
     description: '更新当前目标（单一目标，会出现在每轮快照里）。',

@@ -204,14 +204,7 @@ export function str(value: unknown): string | null {
 }
 
 /** 三维欧氏距离；调用方保证坐标已是非空数字。 */
-export function dist3(
-  ax: number,
-  ay: number,
-  az: number,
-  bx: number,
-  by: number,
-  bz: number,
-): number {
+export function dist3(ax: number, ay: number, az: number, bx: number, by: number, bz: number): number {
   return Math.hypot(ax - bx, ay - by, az - bz);
 }
 
@@ -227,19 +220,50 @@ export function compassOf(dx: number, dz: number): string {
  * 顺序会原样出现在快照里，改顺序等于改模型看到的优先级。
  */
 export const KEY_BLOCKS: readonly string[] = Object.freeze([
-  'coal_ore', 'deepslate_coal_ore', 'iron_ore', 'deepslate_iron_ore',
-  'copper_ore', 'deepslate_copper_ore', 'gold_ore', 'deepslate_gold_ore',
-  'redstone_ore', 'deepslate_redstone_ore', 'lapis_ore', 'deepslate_lapis_ore',
-  'diamond_ore', 'deepslate_diamond_ore', 'emerald_ore', 'deepslate_emerald_ore',
-  'nether_gold_ore', 'nether_quartz_ore', 'ancient_debris',
-  'chest', 'trapped_chest', 'barrel', 'shulker_box', 'ender_chest',
-  'furnace', 'blast_furnace', 'smoker', 'crafting_table', 'enchanting_table',
-  'anvil', 'chipped_anvil', 'damaged_anvil', 'brewing_stand', 'beacon',
-  'bedrock', 'spawner', 'trial_spawner', 'bed',
+  'coal_ore',
+  'deepslate_coal_ore',
+  'iron_ore',
+  'deepslate_iron_ore',
+  'gold_ore',
+  'deepslate_gold_ore',
+  'redstone_ore',
+  'deepslate_redstone_ore',
+  'lapis_ore',
+  'deepslate_lapis_ore',
+  'diamond_ore',
+  'deepslate_diamond_ore',
+  'emerald_ore',
+  'deepslate_emerald_ore',
+  'nether_gold_ore',
+  'nether_quartz_ore',
+  'ancient_debris',
+  'chest',
+  'trapped_chest',
+  'barrel',
+  'shulker_box',
+  'ender_chest',
+  'furnace',
+  'blast_furnace',
+  'smoker',
+  'crafting_table',
+  'enchanting_table',
+  'anvil',
+  'chipped_anvil',
+  'damaged_anvil',
+  'brewing_stand',
+  'beacon',
+  'bedrock',
+  'spawner',
+  'trial_spawner',
+  'bed',
   // **通关路线上的三个关键方块。** 真机上黑曜石下界门就在 1.9 米外，快照里却
-  // 只列铜矿/煤矿，模型据此判断"门不在附近"并去质疑队友坐标（Feedback #28）。
+  // 只列煤矿/铁矿，模型据此判断"门不在附近"并去质疑队友坐标（Feedback #28）。
   // 要塞的 nether_bricks、末地传送门框 end_portal_frame 同理：看不见就等于没有。
-  'obsidian', 'nether_bricks', 'end_portal_frame',
+  'obsidian',
+  'nether_bricks',
+  'end_portal_frame',
+  // 下界里程碑：返回门（要塞本身由 nether_bricks 标识）。
+  'nether_portal',
 ]);
 
 /**
@@ -306,6 +330,12 @@ const DIMENSIONS: Readonly<Record<string, string>> = {
   the_end: '末地',
 };
 
+/** 维度中文名：快照与事件共用同一份映射。未知维度原样返回。 */
+export function dimensionName(dimension: string | null | undefined): string {
+  if (dimension == null || dimension === '') return UNKNOWN;
+  return DIMENSIONS[dimension] ?? DIMENSIONS[dimension.replace(/^minecraft:/, '')] ?? dimension;
+}
+
 /** 数字渲染：缺值写 `?`，整数不带小数点。 */
 function fmt(value: number | null | undefined): string {
   if (value == null) return UNKNOWN;
@@ -349,7 +379,7 @@ function viewTag(pitch: unknown, yaw: unknown): string {
 }
 
 /** 每段渲成若干行：主体一行，实体/方块一行一个。 */
-  /** 快照段落：同一份采样按固定顺序渲染，只用于提示词末尾。 */
+/** 快照段落：同一份采样按固定顺序渲染，只用于提示词末尾。 */
 const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = {
   body: (s) => {
     const b = s.body;
@@ -394,7 +424,7 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
     const speed = p.speed == null ? UNKNOWN : fmt(p.speed);
     return [
       `位置：(${fmt(p.x)}, ${fmt(p.y)}, ${fmt(p.z)})，朝向 ${yaw}°/${pitch}°，速度 ${speed} 格/秒，` +
-        `${DIMENSIONS[p.dimension ?? ''] ?? p.dimension ?? UNKNOWN}，${p.biome ?? UNKNOWN}`,
+        `${dimensionName(p.dimension)}，${p.biome ?? UNKNOWN}`,
     ];
   },
   environment: (s) => {
@@ -418,16 +448,16 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
     if (s.blocks.length === 0) return ['关键方块：0 个'];
     const lines = [`关键方块：${s.blocks.length} 个`];
     for (const block of [...s.blocks].sort((a, b) => a.distance - b.distance)) {
-      lines.push(`  ${block.name}，距离 ${block.distance} 格，坐标 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})`);
+      lines.push(
+        `  ${block.name}，距离 ${block.distance} 格，坐标 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})`,
+      );
     }
     return lines;
   },
   fluids: (s) => {
     if (s.fluids.length === 0) return [];
     const tag = (n: string): string => (n === 'water' ? '水' : '岩浆');
-    const bits = s.fluids.map(
-      (f) => `${tag(f.name)} 最近 ${f.distance} 格 (${fmt(f.x)}, ${fmt(f.y)}, ${fmt(f.z)})`,
-    );
+    const bits = s.fluids.map((f) => `${tag(f.name)} 最近 ${f.distance} 格 (${fmt(f.x)}, ${fmt(f.y)}, ${fmt(f.z)})`);
     return [`寻找液体（全已加载区块）：${bits.join('；')}`];
   },
   screenshot: (s) => {
@@ -464,11 +494,4 @@ export function renderLiveState(s: LiveState, options: { sections?: readonly str
     if (render != null) for (const line of render(s)) lines.push(line);
   }
   return lines.join('\n');
-}
-
-/** token 粗估（预算 guard，不是计费表）：CJK 一字≈1 token，ASCII≈1/4，故意往大估。 */
-export function estimateTokens(text: string): number {
-  let tokens = 0;
-  for (const ch of String(text)) tokens += ch.charCodeAt(0) > 0x2e7f ? 1 : 0.25;
-  return Math.ceil(tokens);
 }

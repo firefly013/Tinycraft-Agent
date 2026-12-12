@@ -15,6 +15,11 @@ export function systemSection(render: () => string): PromptSection {
   return section('system', render, { tag: false });
 }
 
+/** 项目规范：独立 key，放在 system 段之后、transcript 之前，享受前缀缓存。 */
+export function rulesSection(render: () => string): PromptSection {
+  return section('project-rules', render, { tag: false });
+}
+
 /**
  * 每轮请求前把动态尾巴作为最后一条 user 消息；空尾巴且没有图就不加。
  * 有图时 content 是消息数组（pi-ai 的 user content 支持 image part）。
@@ -88,7 +93,11 @@ export function toToolRegistration(declaration: ToolDeclaration, run: ToolRun): 
       return {
         output: [
           { type: 'text' as const, text: outcome.text },
-          ...(outcome.images ?? []).map((image) => ({ type: 'image' as const, data: image.data, mimeType: image.mimeType })),
+          ...(outcome.images ?? []).map((image) => ({
+            type: 'image' as const,
+            data: image.data,
+            mimeType: image.mimeType,
+          })),
         ],
         ...(outcome.terminate === true ? { control: { terminate: true } } : {}),
       };
@@ -101,7 +110,5 @@ export function runnerTools(
   runner: { tool(name: string, args: Record<string, unknown>): Promise<ToolOutcome> },
   declarations: readonly ToolDeclaration[],
 ): ToolRegistration[] {
-  return declarations.map((declaration) =>
-    toToolRegistration(declaration, (name, args) => runner.tool(name, args)),
-  );
+  return declarations.map((declaration) => toToolRegistration(declaration, (name, args) => runner.tool(name, args)));
 }

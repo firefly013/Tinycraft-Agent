@@ -105,7 +105,7 @@ test('快照字段：身体/装备/背包/位置/环境/实体/方块/当前动�
   assert.equal(zombie?.power, 6, '僵尸战力 = 3 伤害/秒 × 20 血 / 10');
   assert.equal(cow?.power, undefined, '食物动物没有威胁值');
   assert.equal(state.entitiesPower, 6, '总战力只算敌对实体');
-  assert.equal(state.selfPower, 8, '铁镐不算剑伤害（4）× 18 血 + 3 点护甲 / 10');
+  assert.equal(state.selfPower, 10, '铁镐 DPS 4.8 × 有效血 20.45 / 10 ≈ 10');
 
   assert.equal(state.meta.currentAction, 'mineBlock（工具，已经 3.2 秒）');
   assert.equal(state.meta.gamemode, 'survival');
@@ -179,7 +179,7 @@ test('渲染：模型能看到的关键行都在', () => {
   assert.match(text, /zombie#5/);
   assert.match(text, /敌对总战力 6/);
   assert.match(text, /战力 6/);
-  assert.match(text, /身体：.*战力 8/);
+  assert.match(text, /身体：.*战力 10/);
   assert.ok(text.length <= 800, `快照渲染 ${text.length} 字符，超出预算 800`);
   assert.match(text, /iron_ore，距离 4.1 格，坐标 \(8, 62, -1\)/);
   assert.match(text, /动作 idle/);
@@ -206,4 +206,3 @@ test('空 bot 也返回完整结构，不抛错', () => {
   assert.equal(state.backpack.synced, true);
   assert.match(renderSnapshot(state), /## 世界快照/);
 });
-

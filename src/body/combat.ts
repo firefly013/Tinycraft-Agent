@@ -77,7 +77,10 @@ export const MOB_PROFILES: Readonly<Record<string, MobProfile>> = Object.freeze(
 /** 不认识的怪：按注册表 category 兜底。只兜 Hostile——不认识的 Passive 不乱打。 */
 const UNKNOWN_HOSTILE: MobProfile = { hp: 20, damage: 3, intervalSec: 1.0 };
 
-/** 剑的伤害（未附魔）。手上不是剑时按 4 算。 */
+/**
+ * 主手物品的单次攻击伤害（含玩家自带的 1 点；未附魔、满冷却）。
+ * 空手 / 不认识的物品 = 1（空手的 4 是 DPS，不是单次伤害）。
+ */
 const WEAPON_DAMAGE: Readonly<Record<string, number>> = {
   wooden_sword: 4,
   stone_sword: 5,
@@ -85,16 +88,80 @@ const WEAPON_DAMAGE: Readonly<Record<string, number>> = {
   golden_sword: 4,
   diamond_sword: 7,
   netherite_sword: 8,
+  wooden_pickaxe: 2,
+  stone_pickaxe: 3,
+  iron_pickaxe: 4,
+  golden_pickaxe: 2,
+  diamond_pickaxe: 5,
+  netherite_pickaxe: 6,
+  wooden_axe: 7,
+  stone_axe: 9,
+  iron_axe: 9,
+  golden_axe: 7,
+  diamond_axe: 9,
+  netherite_axe: 10,
+  wooden_shovel: 2.5,
+  stone_shovel: 3.5,
+  iron_shovel: 4.5,
+  golden_shovel: 2.5,
+  diamond_shovel: 5.5,
+  netherite_shovel: 6.5,
+};
+
+/** 各物品的攻击速度（次/秒）；空手 4。 */
+const ATTACK_SPEED: Readonly<Record<string, number>> = {
+  wooden_sword: 1.6,
+  stone_sword: 1.6,
+  iron_sword: 1.6,
+  golden_sword: 1.6,
+  diamond_sword: 1.6,
+  netherite_sword: 1.6,
+  wooden_pickaxe: 1.2,
+  stone_pickaxe: 1.2,
+  iron_pickaxe: 1.2,
+  golden_pickaxe: 1.2,
+  diamond_pickaxe: 1.2,
+  netherite_pickaxe: 1.2,
+  wooden_axe: 0.8,
+  stone_axe: 0.8,
+  iron_axe: 0.9,
+  golden_axe: 1,
+  diamond_axe: 1,
+  netherite_axe: 1,
+  wooden_shovel: 1,
+  stone_shovel: 1,
+  iron_shovel: 1,
+  golden_shovel: 1,
+  diamond_shovel: 1,
+  netherite_shovel: 1,
 };
 
 /** 各部位护甲点数（与原版一致）。身上没有就按 0。 */
 const ARMOR_POINTS: Readonly<Record<string, number>> = {
-  leather_helmet: 1, leather_chestplate: 3, leather_leggings: 2, leather_boots: 1,
-  chainmail_helmet: 2, chainmail_chestplate: 5, chainmail_leggings: 4, chainmail_boots: 1,
-  iron_helmet: 2, iron_chestplate: 6, iron_leggings: 5, iron_boots: 2,
-  golden_helmet: 2, golden_chestplate: 5, golden_leggings: 3, golden_boots: 1,
-  diamond_helmet: 3, diamond_chestplate: 8, diamond_leggings: 6, diamond_boots: 3,
-  netherite_helmet: 3, netherite_chestplate: 8, netherite_leggings: 6, netherite_boots: 3,
+  leather_helmet: 1,
+  leather_chestplate: 3,
+  leather_leggings: 2,
+  leather_boots: 1,
+  chainmail_helmet: 2,
+  chainmail_chestplate: 5,
+  chainmail_leggings: 4,
+  chainmail_boots: 1,
+  iron_helmet: 2,
+  iron_chestplate: 6,
+  iron_leggings: 5,
+  iron_boots: 2,
+  golden_helmet: 2,
+  golden_chestplate: 5,
+  golden_leggings: 3,
+  golden_boots: 1,
+  diamond_helmet: 3,
+  diamond_chestplate: 8,
+  diamond_leggings: 6,
+  diamond_boots: 3,
+  netherite_helmet: 3,
+  netherite_chestplate: 8,
+  netherite_leggings: 6,
+  netherite_boots: 3,
   turtle_helmet: 2,
 };
 
@@ -110,6 +177,47 @@ export function armorPoints(slots: readonly (string | null | undefined)[]): numb
 
 /** 打到多稳才上：ttd 至少是 ttk 的 1.5 倍。 */
 const SAFETY_MARGIN = 1.5;
+
+/**
+ * 怪的跟随/仇恨距离（follow_range）；没列出的按 16。
+ * 战斗/逃跑用它算“安全距离”：跟丢之后再留一点余量，防止随机游荡又撞进仇恨范围。
+ */
+export const FOLLOW_RANGE: Readonly<Record<string, number>> = {
+  zombie: 35,
+  husk: 35,
+  drowned: 35,
+  zombie_villager: 35,
+  skeleton: 16,
+  stray: 16,
+  bogged: 16,
+  spider: 16,
+  cave_spider: 16,
+  creeper: 16,
+  enderman: 64,
+  endermite: 16,
+  silverfish: 16,
+  slime: 16,
+  magma_cube: 16,
+  phantom: 64,
+  ghast: 64,
+  blaze: 16,
+  wither: 40,
+  ender_dragon: 64,
+};
+
+/** 安全距离 = 仇恨距离 × 这个略大于 1 的系数。 */
+export const FLEE_SAFE_FACTOR = 1.25;
+
+/** 这只怪的安全距离：跟丢它之后还要再拉开的距离。 */
+export function safeDistanceFor(name: string): number {
+  const range = FOLLOW_RANGE[name.replace(/^minecraft:/, '')] ?? 16;
+  return range * FLEE_SAFE_FACTOR;
+}
+
+/** 是否已经安全：每只怪都超出它自己的安全距离（没有怪也算安全）。 */
+export function isSafeFrom(hostiles: readonly MobSighting[]): boolean {
+  return hostiles.every((mob) => mob.distance > safeDistanceFor(mob.name));
+}
 
 /** 我方现状：时间线模型只需要血量、护甲与武器。 */
 export interface CombatSelf {
@@ -141,12 +249,27 @@ const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number
 
 /** 水里的生物：鱼、鱿鱼、海豚、守卫者、溺尸等——它们只在同一水层里才打得着。 */
 const AQUATIC_MOBS = new Set([
-  'cod', 'salmon', 'tropical_fish', 'pufferfish', 'squid', 'glow_squid', 'dolphin',
-  'guardian', 'elder_guardian', 'drowned', 'turtle', 'axolotl', 'tadpole',
+  'cod',
+  'salmon',
+  'tropical_fish',
+  'pufferfish',
+  'squid',
+  'glow_squid',
+  'dolphin',
+  'guardian',
+  'elder_guardian',
+  'drowned',
+  'turtle',
+  'axolotl',
+  'tadpole',
 ]);
 
 /** 生物是不是在水里（名字本身就 aquatic，或者脚下/身体所在格是水）。 */
-export function isInWaterLike(bot: ScanBotLike, position: { x: number; y: number; z: number }, name?: string | null): boolean {
+export function isInWaterLike(
+  bot: ScanBotLike,
+  position: { x: number; y: number; z: number },
+  name?: string | null,
+): boolean {
   if (name != null && AQUATIC_MOBS.has(String(name))) return true;
   const blockAt = (bot as { blockAt?: (pos: unknown) => { name?: string } | null }).blockAt;
   if (typeof blockAt !== 'function') return false;
@@ -200,7 +323,6 @@ export function scanTargets(bot: ScanBotLike, radius = 16): MobSighting[] {
   return out.sort((a, b) => a.distance - b.distance);
 }
 
-
 export interface CombatPlan {
   action: 'engage' | 'flee' | 'ignore';
   /** 我杀光它们要几秒。 */
@@ -210,11 +332,34 @@ export interface CombatPlan {
   reason: string;
 }
 
-/** 武器单次伤害；不认识/空手都按 4 算。 */
+/** 武器单次伤害；空手/不认识的物品按 1 算。 */
 export function weaponDamage(weapon: string | null | undefined): number {
-  if (weapon == null) return 4;
+  if (weapon == null) return 1;
   const key = weapon.replace(/^minecraft:/, '');
-  return WEAPON_DAMAGE[key] ?? 4;
+  return WEAPON_DAMAGE[key] ?? 1;
+}
+
+/** 实际 DPS = 单次伤害 × 攻击速度；ttk/战力比较必须用这个，不能用单次伤害。 */
+export function weaponDps(weapon: string | null | undefined): number {
+  if (weapon == null) return 4; // 空手 1 伤害 × 4 次/秒
+  const key = weapon.replace(/^minecraft:/, '');
+  return Math.round((WEAPON_DAMAGE[key] ?? 1) * (ATTACK_SPEED[key] ?? 4) * 100) / 100;
+}
+
+/** Java 版生物受击后有 10 tick（0.5s）无敌时间：同一目标每秒最多吃 2 次伤害。 */
+const MOB_HURT_COOLDOWN_SEC = 0.5;
+
+/**
+ * 对生物的有效 DPS：不能只看挥击速度，还要算目标的受击无敌帧。
+ *
+ * 单目标上限 = 单次伤害 / 0.5s；多目标可以轮流打，总上限 = 各目标上限之和。
+ * 所以空手挥 4 次/秒也只有 2 DPS（隔一次被无敌帧吃掉）；石剑 5 伤害 × 1.6
+ * 次/秒 = 8 DPS，低于上限 5/0.5 = 10，不受无敌帧影响。
+ */
+export function effectiveDps(weapon: string | null | undefined, targetCount = 1): number {
+  const count = Math.max(1, Math.floor(targetCount));
+  const perTargetCap = weaponDamage(weapon) / MOB_HURT_COOLDOWN_SEC;
+  return Math.round(Math.min(weaponDps(weapon), perTargetCap * count) * 100) / 100;
 }
 
 /**
@@ -222,12 +367,12 @@ export function weaponDamage(weapon: string | null | undefined): number {
  *
  *   power = 每秒伤害 × 有效血 / 10
  *
- * 有效血 = 血量 / (1 - 护甲减伤)。空手 20 血 ≈ 8；铁剑 + 20 血 ≈ 12；
- * 铁剑 + 铁甲 + 20 血 ≈ 17。它不替代 ttk/ttd（那个才决定打不打），
+ * 有效血 = 血量 / (1 - 护甲减伤)；DPS 用“对单只生物的有效 DPS”（含 0.5s 无敌帧）。
+ * 空手 20 血 ≈ 4；铁剑 20 血 ≈ 19。它不替代 ttk/ttd（那个才决定打不打），
  * 只用于回执里给模型一个"我现在大概多能打"的直观数。
  */
 export function combatPower(self: CombatSelf): number {
-  const dps = weaponDamage(self.weapon);
+  const dps = effectiveDps(self.weapon, 1);
   const reduction = Math.min(0.8, Math.max(0, self.armor ?? 0) * 0.04);
   const effectiveHp = self.health / (1 - reduction);
   return Math.round((dps * effectiveHp) / 10);
@@ -240,7 +385,7 @@ export function combatPower(self: CombatSelf): number {
 export function mobProfilePower(profile: MobProfile): number {
   if (profile.explosive === true) return 100;
   const dps = profile.intervalSec <= 0 ? 0 : profile.damage / profile.intervalSec;
-  return Math.round((dps * profile.hp) / 10 * 10) / 10;
+  return Math.round(((dps * profile.hp) / 10) * 10) / 10;
 }
 
 /** 单只目标的威胁值；用于“先打谁”的排序，与 assessCombat 的 ttk/ttd 无关。 */
@@ -253,6 +398,67 @@ export function mobPower(mob: MobSighting): number {
   });
 }
 
+export interface FleeDirectionOptions {
+  /** 候选方向数（默认 12，30° 一档）。 */
+  directions?: number;
+  /** 候选点离自己的水平距离（默认 12 格）。 */
+  distance?: number;
+  /** 统计候选点周围敌人的半径（默认 10 格）。 */
+  threatRadius?: number;
+  /** 不可走的候选点（例如水域）：返回 true 就跳过这个方向。 */
+  avoid?: (point: { x: number; y: number; z: number }) => boolean;
+}
+
+export interface FleeDirection {
+  /** 水平单位方向。 */
+  dx: number;
+  dz: number;
+  /** 候选目标点（沿用当前高度；实际可走性由寻路负责）。 */
+  to: { x: number; y: number; z: number };
+  /** 候选点 threatRadius 内的敌人数。 */
+  threats: number;
+  /** 候选点到最近敌人的距离；没有敌人时 Infinity。 */
+  nearest: number;
+}
+
+/**
+ * 逃跑方向：朝**敌人最少**的方向跑，不朝怪堆扎。
+ *
+ * 纯几何排序，不考虑地形/水——能不能走过去由 pathfinder 判断（水已经被
+ * 极高代价排除）。排序规则：威胁半径内敌人少者优先；并列时离最近敌人更远者优先。
+ */
+export function rankFleeDirections(
+  self: { x: number; y: number; z: number },
+  hostiles: readonly MobSighting[],
+  options: FleeDirectionOptions = {},
+): FleeDirection[] {
+  const count = Math.max(4, Math.min(24, Math.floor(options.directions ?? 12)));
+  const distance = Math.max(4, Math.floor(options.distance ?? 12));
+  const threatRadius = Math.max(2, Math.floor(options.threatRadius ?? 10));
+  const threats = hostiles.filter((mob) => (mob.kind ?? 'hostile') !== 'food');
+  if (threats.length === 0) return [];
+  const ranked: FleeDirection[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const angle = (Math.PI * 2 * i) / count;
+    const dx = Math.cos(angle);
+    const dz = Math.sin(angle);
+    const px = self.x + dx * distance;
+    const pz = self.z + dz * distance;
+    let nearby = 0;
+    let nearest = Number.POSITIVE_INFINITY;
+    for (const mob of threats) {
+      const d = Math.hypot(mob.position.x - px, mob.position.z - pz);
+      if (d <= threatRadius) nearby += 1;
+      if (d < nearest) nearest = d;
+    }
+    const to = { x: px, y: self.y, z: pz };
+    if (options.avoid?.(to) === true) continue;
+    ranked.push({ dx, dz, to, threats: nearby, nearest });
+  }
+  ranked.sort((a, b) => a.threats - b.threats || b.nearest - a.nearest);
+  return ranked;
+}
+
 /**
  * `mobs` 是 `scanTargets` 的结果（按 kind 区分会还手的怪与食物动物）。
  * 只有食物动物时直接判"打"：它们不还手，打猎不需要战力比较。
@@ -263,7 +469,7 @@ export function assessCombat(self: CombatSelf, mobs: readonly MobSighting[]): Co
     if (mobs.length === 0) {
       return { action: 'ignore', ttk: 0, ttd: Number.POSITIVE_INFINITY, reason: '眼前没有会主动打我的怪' };
     }
-    const ttk = mobs.reduce((sum, mob) => sum + mob.hp, 0) / weaponDamage(self.weapon);
+    const ttk = mobs.reduce((sum, mob) => sum + mob.hp, 0) / effectiveDps(self.weapon, mobs.length);
     return { action: 'engage', ttk, ttd: Number.POSITIVE_INFINITY, reason: `${mobs.length} 只食物动物，不还手` };
   }
 
@@ -274,7 +480,7 @@ export function assessCombat(self: CombatSelf, mobs: readonly MobSighting[]): Co
     return { action: 'flee', ttk: 0, ttd: 0, reason: `自己只有 ${Math.round(self.health)} 血，先撤` };
   }
 
-  const myDps = weaponDamage(self.weapon);
+  const myDps = effectiveDps(self.weapon, hostiles.length);
   const ttk = hostiles.reduce((sum, mob) => sum + mob.hp, 0) / myDps;
   const incomingDps = hostiles.reduce((sum, mob) => sum + (mob.intervalSec <= 0 ? 0 : mob.damage / mob.intervalSec), 0);
   // 原版护甲：每点减 4% 伤害，最多减 80%（满甲有效血 = 5 倍）。

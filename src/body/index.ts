@@ -15,13 +15,25 @@ import { CHAT_REPEAT_WINDOW_MS, classifyChat } from '../core/chat.ts';
 import { createBuildPrimitives } from './build.ts';
 import type { McBuild } from './mcbuild.ts';
 import type { PlaceOps } from './place_bot.ts';
-import { assessCombat, armorPoints, combatPower, isInWaterLike, mobPower, scanTargets } from './combat.ts';
+import {
+  assessCombat,
+  armorPoints,
+  combatPower,
+  isInWaterLike,
+  isSafeFrom,
+  mobPower,
+  rankFleeDirections,
+  scanTargets,
+} from './combat.ts';
 import { isFood } from './food.ts';
+import { isLiquidBlock, pathfinderAvoidNames } from './hazards.ts';
+import { describeFindBlock } from './ores.ts';
 import { makePrimitives } from './primitives.ts';
-import { mlgWithWater, needsMlg } from './mlg.ts';
+import { MLG_FALL_VELOCITY, mlgWithBest, planMlg } from './mlg.ts';
 import type { MovementProfile, Primitive } from './primitives.ts';
 import { renderSnapshot, snapshotFromBot } from './live_state.ts';
-import { COMBAT_REFLEX, EAT_REFLEX, MLG_REFLEX, PICKUP_REFLEX } from './reflexes.ts';
+import { dimensionName } from '../shared/live_state.ts';
+import { COMBAT_REFLEX, EAT_REFLEX, FLEE_REFLEX, MLG_REFLEX, PICKUP_REFLEX } from './reflexes.ts';
 import {
   PICKUP_GIVE_UP_MS,
   PICKUP_HARD_MS,
@@ -44,6 +56,12 @@ const customPvpModule = require('@nxg-org/mineflayer-custom-pvp') as {
 };
 const customPvp = customPvpModule.default ?? (customPvpModule as unknown as (bot: AnyBot) => void);
 const Movements = (require('mineflayer-pathfinder') as { Movements: new (bot: AnyBot) => AnyMovements }).Movements;
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+const goals = (
+  require('mineflayer-pathfinder') as {
+    goals: { GoalNear: new (x: number, y: number, z: number, range?: number) => unknown };
+  }
+).goals;
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -63,8 +81,7 @@ export interface BodyOptions {
   goal: () => string | null;
   /** 当前控制面动作（给快照的 currentAction；不提供就是 null）。 */
   action?: () => string | null;
-  /** 是否开启视觉（截图）。默认关；缺依赖或拍不到图时自动退化为纯文本。 */
-  vision?: boolean;
+  /** 视觉是强制依赖：不再提供关闭开关；缺依赖/资产会直接启动失败。 */
   /** 快照只渲染这些段落（给上下文小的模型做精简）；不给就全渲染。 */
   snapshotSections?: readonly string[];
   /** 自动战斗开关（KillAura 与危险提醒）；默认开。手动 attack 工具不受影响。 */
@@ -86,7 +103,7 @@ export interface BodyOptions {
   createBot?: () => AnyBot;
 }
 
-export type VisionState = 'off' | 'loading' | 'on' | 'failed';
+export type VisionState = 'loading' | 'on' | 'failed';
 
 export interface GameBody extends Body {
   /** 当前的每轮快照文本。 */
@@ -97,6 +114,8 @@ export interface GameBody extends Body {
   captureBase64(): Promise<string | null>;
   /** 最近一张截图的文件名与拍摄时间（给外部管理口看）。 */
   lastScreenshot(): { file: string; takenAt: number } | null;
+  /** 在已加载区块里找最近的指定方块，返回给模型看的回执；不移动。 */
+  locateBlock(name: string, radius: number): string;
   /** 手动扫一次怪（真机每秒自动扫；测试手动触发）。 */
   scan(): void;
   /** 反射执行体：抢到身体之后真正去干活；被更高优先级抢占时 signal 会 abort。 */
@@ -111,13 +130,6 @@ export interface GameBody extends Body {
 /** 反射内部调原语用的上下文：没有检查点。 */
 function reflexContext(signal: AbortSignal): ActionContext {
   return { signal, checkpoint: () => {} };
-}
-
-/** 液体方块：水/岩浆（含流动）。 */
-function isLiquidBlock(block: any): boolean {
-  if (block == null) return false;
-  const name = String(block.name ?? '');
-  return name === 'water' || name === 'flowing_water' || name === 'lava' || name === 'flowing_lava' || block.liquid === true;
 }
 
 /**
@@ -179,33 +191,50 @@ export function createMovements(bot: AnyBot): MovementProfile | null {
     reach.allowSprinting = true;
     reach.allowFreeMotion = false; // 不穿墙；否则不是寻路
     reach.maxDropDown = 3; // 3 格落差不摔伤（第 4 格起才掉血）；掉血时 goTo 还有硬停
-    reach.infiniteLiquidDropdownDistance = true; // 落水不摔伤
+    // 生存契约：自动寻路不进水。代价调到极高，A* 只在别无选择时才考虑水域；
+    // 同时禁止"从高处跳进水里当捷径"。
+    reach.liquidCost = 1_000_000;
+    reach.infiniteLiquidDropdownDistance = false;
 
     // 背包里常见的方块都允许当垫脚石，避免“有方块但 pathfinder 不知道”
     const scaffoldingNames = [
-      'dirt', 'cobblestone', 'stone', 'netherrack', 'deepslate', 'cobbled_deepslate',
-      'andesite', 'diorite', 'granite', 'tuff', 'calcite', 'basalt', 'blackstone',
-      'sand', 'gravel', 'oak_planks', 'spruce_planks', 'birch_planks', 'jungle_planks',
-      'acacia_planks', 'dark_oak_planks', 'mangrove_planks', 'cherry_planks',
-      'crimson_planks', 'warped_planks', 'snow_block', 'clay', 'mossy_cobblestone',
+      'dirt',
+      'cobblestone',
+      'stone',
+      'netherrack',
+      'deepslate',
+      'cobbled_deepslate',
+      'andesite',
+      'diorite',
+      'granite',
+      'tuff',
+      'calcite',
+      'basalt',
+      'blackstone',
+      'sand',
+      'gravel',
+      'oak_planks',
+      'spruce_planks',
+      'birch_planks',
+      'jungle_planks',
+      'acacia_planks',
+      'dark_oak_planks',
+      'mangrove_planks',
+      'cherry_planks',
+      'crimson_planks',
+      'warped_planks',
+      'snow_block',
+      'clay',
+      'mossy_cobblestone',
     ];
     for (const name of scaffoldingNames) {
       const item = bot.registry?.itemsByName?.[name];
       if (item?.id != null) reach.scafoldingBlocks.push(item.id);
     }
 
-    // 除了默认的岩浆/火/蛛网，再避开一切常见伤害方块。
-    for (const name of [
-      'magma_block', 'cactus', 'sweet_berry_bush', 'wither_rose', 'powder_snow',
-      'campfire', 'soul_campfire', 'pointed_dripstone',
-    ]) {
-      const block = bot.registry?.blocksByName?.[name];
-      if (block?.id != null) reach.blocksToAvoid.add(block.id);
-    }
-
-    // **水一律不进**：走得进去就出不来（溺水反射每 5 秒顶一下又落回去）。
-    // 过河靠 placeCost + scafoldingBlocks 搭桥；真没桥可搭才会 NoPath，比掉水里好。
-    for (const name of ['water', 'flowing_water']) {
+    // 有害方块统一从 hazards.ts 取；新增一类只改表，不再改这里。
+    // 水/岩浆/火/岩浆块等都在表里；水走得进去就出不来，过河靠 placeCost 搭桥。
+    for (const name of pathfinderAvoidNames()) {
       const block = bot.registry?.blocksByName?.[name];
       if (block?.id != null) reach.blocksToAvoid.add(block.id);
     }
@@ -213,8 +242,7 @@ export function createMovements(bot: AnyBot): MovementProfile | null {
     // 库的 `dontCreateFlow` 默认开，但只挡紧邻一格；再补一层"隔一格"的间接流动：
     // 水可以先流进旁边那格空气，再灌进刚挖开的洞（历史"斜着挖穿水层"就是这样）。
     const baseSafeToBreak = reach.safeToBreak.bind(reach);
-    reach.safeToBreak = (block: any): boolean =>
-      baseSafeToBreak(block) && !indirectLiquidRisk(bot, block);
+    reach.safeToBreak = (block: any): boolean => baseSafeToBreak(block) && !indirectLiquidRisk(bot, block);
 
     // A* 默认只思考 5 秒；长距离/复杂洞穴里会假性 NoPath。给核心工具足够预算。
     if (bot.pathfinder != null) {
@@ -229,38 +257,124 @@ export function createMovements(bot: AnyBot): MovementProfile | null {
   }
 }
 
+/** 从 pathfinder 的 goal 里取目标坐标；GoalFollow 从实体位置取。 */
+function goalTarget(goal: unknown): { x: number; y: number | null; z: number } | null {
+  if (goal == null || typeof goal !== 'object') return null;
+  const raw = goal as {
+    x?: unknown;
+    y?: unknown;
+    z?: unknown;
+    entity?: { position?: { x?: unknown; y?: unknown; z?: unknown } };
+  };
+  const source = raw.entity?.position ?? raw;
+  const x = Number(source.x);
+  const z = Number(source.z);
+  if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+  const y = Number.isFinite(Number(source.y)) ? Math.floor(Number(source.y)) : null;
+  return { x: Math.floor(x), y, z: Math.floor(z) };
+}
+
+/**
+ * 统一拦截：任何 `pathfinder.goto` 的目标点落在液体里就拒绝。
+ *
+ * 一处收口，模型动作、反射、脚本全部生效——不主动进水域/岩浆。
+ * 高液体代价只影响“路径成本”，管不到“目标点本身在水里”；这里补上。
+ */
+function guardLiquidGoals(bot: AnyBot): void {
+  const pathfinder = (bot as { pathfinder?: { goto?: (...args: any[]) => Promise<void> } }).pathfinder;
+  if (pathfinder == null || typeof pathfinder.goto !== 'function') return;
+  const original = pathfinder.goto.bind(pathfinder);
+  pathfinder.goto = async (...args: any[]): Promise<void> => {
+    const target = goalTarget(args[0]);
+    if (target != null) {
+      const feet = Math.floor(Number(bot.entity?.position?.y ?? target.y ?? 0));
+      const ys = target.y == null ? [feet, feet + 1] : [target.y, target.y + 1];
+      for (const y of ys) {
+        const block = bot.blockAt(new Vec3(target.x, y, target.z), false);
+        if (isLiquidBlock(block)) {
+          throw new Error(`拒绝寻路：目标 (${target.x}, ${y}, ${target.z}) 是液体，不主动进水/岩浆`);
+        }
+      }
+    }
+    return original(...args);
+  };
+}
+
+/**
+ * custom-pvp 视线门修复：插件 rotate() 瞄的是目标 AABB 顶部（position + height）。
+ * 对蜘蛛这类矮目标，机器人眼高 1.62、攻击距离 3 格时，射线经过 AABB 近侧面会从
+ * 身体上方掠过 → wasVisible=false → attemptAttack 直接返回、不发攻击（真机复现：
+ * dist 3.0、inRange true、visible false 持续 20 秒）。
+ * 正确的瞄准点是身体中心（AABB 中心）；客户端射线与服务端攻击视线检查都能命中。
+ * 只改插件瞄准点，不新增战斗路径。
+ */
+function aimPvpAtBodyCenter(bot: AnyBot): void {
+  const pvp = (bot as { swordpvp?: any }).swordpvp;
+  if (pvp == null || typeof pvp.rotate !== 'function') return;
+  pvp.rotate = function rotateAtBodyCenter(this: any): boolean {
+    const options = this.options?.rotateConfig;
+    if (options?.enabled !== true || this.target == null) return false;
+    if (options.lookAtHidden !== true && this.wasVisible !== true) return false;
+    const half = Number(this.target.height ?? 1.8) / 2;
+    const pos = this.target.position.offset(0, half, 0);
+    const look =
+      options.smooth === true && this.bot?.smoothLook?.lookAt != null
+        ? this.bot.smoothLook.lookAt.bind(this.bot.smoothLook)
+        : this.bot.lookAt.bind(this.bot);
+    if (options.mode === 'constant') {
+      look(pos);
+      return true;
+    }
+    if (this.ticksToNextAttack !== -1) return false;
+    switch (options.mode) {
+      case 'legit':
+        look(pos);
+        break;
+      case 'instant':
+        this.bot.lookAt(pos, true);
+        break;
+      case 'silent':
+        this.bot.util?.move?.forceLookAt?.(pos);
+        break;
+      default:
+        return false;
+    }
+    return true;
+  };
+}
+
 /** 把插件、事件、快照、分发接到一个 bot 上（真机与假 bot 共用）。 */
 export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   bot.loadPlugin(pathfinder);
-  // custom-pvp：同时装上 swordpvp（近战）与 bowpvp（远程）。
+  // custom-pvp：同时装上 swordpvp（近战）与 bowpvp（远程）。战斗只走它，不另建路径。
   try {
     bot.loadPlugin(customPvp);
   } catch (error: unknown) {
-    console.warn('[pvp] custom-pvp 加载失败，攻击会退回基础近战：', error instanceof Error ? error.message : String(error));
+    console.warn('[pvp] custom-pvp 加载失败，攻击将直接报错：', error instanceof Error ? error.message : String(error));
   }
+  aimPvpAtBodyCenter(bot);
   bot.loadPlugin(collectBlock);
 
-  const emit = (
-    type: string,
-    kind: Kind,
-    level: Level,
-    text: string,
-    payload: unknown = {},
-    silent = false,
-  ): void => {
+  const emit = (type: string, kind: Kind, level: Level, text: string, payload: unknown = {}, silent = false): void => {
     options.onEvent({ type, kind, level, payload, text, ...(silent ? { silent } : {}), ts: Date.now() });
   };
 
   // Movements 依赖 registry 与插件注入，必须等 spawn 之后才构造；
   // 之前同步构造 100% 失败并被 catch 吞掉。
   let movements: MovementProfile | null = null;
+  let liquidGuardInstalled = false;
   const initMovements = (): void => {
+    // 液体目标拦截与 Movements 无关：先装，保证所有 goto 都被收口。
+    if (!liquidGuardInstalled) {
+      guardLiquidGoals(bot);
+      liquidGuardInstalled = true;
+    }
     if (movements != null) return;
     // 注册表都没有（假 bot / 插件未注入）就不算失败，等下次需要时再试。
     if (bot.registry == null) return;
     movements = createMovements(bot);
     if (movements == null) {
-      emit('system.error', 'World', 2, '两套 Movements 初始化失败：寻路会用默认配置（可能乱挖）');
+      emit('system.error', 'World', 2, 'Movements 初始化失败：寻路会用默认配置（可能乱挖）');
     }
   };
 
@@ -285,10 +399,10 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     captureBase64(): Promise<string | null>;
   }
   let vision: VisionLike | null = null;
-  let visionState: VisionState = options.vision === true ? 'loading' : 'off';
+  let visionState: VisionState = 'loading';
 
   function startVision(): void {
-    if (options.vision !== true || visionState !== 'loading') return;
+    if (visionState !== 'loading') return;
     const dir = `./bots/${options.botName ?? options.username}/screenshots`;
     void import('./vision/vision_interpreter.ts')
       .then(({ VisionInterpreter }) => {
@@ -306,16 +420,26 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
           camera.once?.('failed', () => {
             visionState = 'failed';
             vision = null;
-            console.warn('[vision] 相机初始化失败，截图链退化为纯文本。');
+            emit('system.error', 'World', 3, '视觉初始化失败（视觉是强制依赖）：相机不可用');
           });
         } catch (error: unknown) {
           visionState = 'failed';
-          console.warn('[vision] 初始化失败：', error instanceof Error ? error.message : String(error));
+          emit(
+            'system.error',
+            'World',
+            3,
+            `视觉初始化失败（视觉是强制依赖）：${error instanceof Error ? error.message : String(error)}`,
+          );
         }
       })
       .catch((error: unknown) => {
         visionState = 'failed';
-        console.warn('[vision] 依赖不可用：', error instanceof Error ? error.message : String(error));
+        emit(
+          'system.error',
+          'World',
+          3,
+          `视觉依赖不可用（视觉是强制依赖）：${error instanceof Error ? error.message : String(error)}`,
+        );
       });
   }
 
@@ -332,11 +456,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
           ...(options.build.placeOps == null ? {} : { placeOps: options.build.placeOps }),
         })),
   };
-  const runPrimitive = async (
-    name: string,
-    args: Record<string, unknown>,
-    context: ActionContext,
-  ): Promise<string> => {
+  const runPrimitive = async (name: string, args: Record<string, unknown>, context: ActionContext): Promise<string> => {
     const primitive = primitives[name];
     return primitive == null ? `身体没有这个动作：${name}` : primitive(args, context);
   };
@@ -381,25 +501,76 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     lastHealthEventAt = now;
     emit('self.health', 'World', 2, `血量 ${Math.round(bot.health)}/20，饱食 ${Math.round(bot.food)}/20`);
   });
-  /** 最近一次死亡的位置：重生时一起告诉模型。 */
-  let lastDeath: { x: number; y: number; z: number } | null = null;
+  /**
+   * 服务端公屏文本（minecraft-protocol 转发的一切 chat/systemChat）原样注入。
+   *
+   * 不再从措辞里猜死因：死亡播报只是另一条公屏文本，模型自己读。
+   * 玩家说话仍走 chat/whisper → player.chat（唯一 User 来源），这里只收系统文本，
+   * 否则同一句话会进两次上下文。position 是 mineflayer 的 'chat' / 'system' / 'game_info'。
+   */
+  bot.on('message', (message: unknown, position?: string) => {
+    if (position !== 'system') return;
+    const text = typeof (message as { toString?: () => string })?.toString === 'function' ? String(message) : '';
+    if (text === '') return;
+    emit('chat.system', 'World', 2, `[公屏] ${text}`, { position, text });
+  });
+  /** 最近一次死亡的位置与维度：重生时一起告诉模型。死因不在这里，在上面的公屏文本里。 */
+  let lastDeath: { x: number; y: number; z: number; dimension: string | null } | null = null;
   bot.on('death', () => {
     const pos = bot.entity?.position ?? { x: 0, y: 0, z: 0 };
-    lastDeath = { x: Math.floor(pos.x), y: Math.floor(pos.y), z: Math.floor(pos.z) };
+    lastDeath = {
+      x: Math.floor(pos.x),
+      y: Math.floor(pos.y),
+      z: Math.floor(pos.z),
+      dimension: typeof bot.game?.dimension === 'string' ? bot.game.dimension : null,
+    };
     // 死亡瞬间身体不可用：打断在飞的动作/请求 + 记录，**不唤醒**。
     // 重生（下面那条 L3）才是模型能做事的时候，届时代价与坐标一起给。
-    emit('self.death', 'World', 5, `你死了，掉落物在 (${lastDeath.x},${lastDeath.y},${lastDeath.z})`);
+    emit(
+      'self.death',
+      'World',
+      5,
+      `你死了，掉落物在 (${lastDeath.x},${lastDeath.y},${lastDeath.z})（${dimensionName(lastDeath.dimension)}）`,
+      { x: lastDeath.x, y: lastDeath.y, z: lastDeath.z, dimension: lastDeath.dimension },
+    );
   });
   let firstSpawnSeen = false;
+  let lastSpawnDimension: string | null = null;
   bot.on('spawn', () => {
-    // 首次出生不是"重生"；同一连接里第二次出生起才是。
+    const current = typeof bot.game?.dimension === 'string' ? bot.game.dimension : null;
+    // 首次出生不是"重生"；先记基线，不发事件。
     if (!firstSpawnSeen) {
       firstSpawnSeen = true;
+      lastSpawnDimension = current;
       return;
     }
-    const where = lastDeath == null ? '' : `，上次死亡在 (${lastDeath.x}, ${lastDeath.y}, ${lastDeath.z})，掉落物可能还在那`;
-    lastDeath = null;
-    emit('self.respawn', 'World', 3, `重生了${where}`);
+    // 死亡后重生：优先于维度比较（死亡时 dimension 可能已经切换）。
+    if (lastDeath != null) {
+      const died = lastDeath;
+      lastDeath = null;
+      lastSpawnDimension = current;
+      emit(
+        'self.respawn',
+        'World',
+        3,
+        `重生了，上次死亡在 (${died.x}, ${died.y}, ${died.z})（${dimensionName(died.dimension)}），掉落物可能还在那`,
+        { dimension: current, death: died },
+      );
+      return;
+    }
+    // 传送门切换维度：mineflayer 先更新 game.dimension，再触发 spawn。
+    if (current !== lastSpawnDimension) {
+      const from = lastSpawnDimension;
+      lastSpawnDimension = current;
+      const pos = bot.entity?.position;
+      const at = pos == null ? '' : `，坐标 (${Math.floor(pos.x)}, ${Math.floor(pos.y)}, ${Math.floor(pos.z)})`;
+      emit('self.dimension', 'World', 3, `你到了${dimensionName(current)}（从${dimensionName(from)}）${at}`, {
+        from,
+        to: current,
+      });
+      return;
+    }
+    lastSpawnDimension = current;
   });
   // 被踢/出错时身体已经不可用：打断在飞的动作和请求，但**不唤醒模型**——
   // 重连成功会发 L3，那才是能做事的时候。
@@ -412,7 +583,9 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   });
 
   const combatSelf = (): { health: number; weapon: string | null; armor: number } => {
-    const armorSlots = (bot.inventory?.slots ?? []).slice(5, 9).map((item: { name?: string } | null) => item?.name ?? null);
+    const armorSlots = (bot.inventory?.slots ?? [])
+      .slice(5, 9)
+      .map((item: { name?: string } | null) => item?.name ?? null);
     return {
       health: Number(bot.health ?? 20),
       weapon: (bot.heldItem?.name as string | undefined) ?? null,
@@ -446,11 +619,15 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
    * 同一次危险不需要第二个提醒——身体本来就没动，决定权在模型手里。
    */
   const DANGER_CLEAR_SCANS = 30;
+  /** 逃跑扫描半径：覆盖末影人/恶魂的 64 格仇恨 × 1.25 的安全线。 */
+  const FLEE_SCAN_RADIUS = 96;
   let dangerActive = false;
   let dangerClearScans = 0;
-  /** 进食提醒边缘触发：饿着只提醒一次，不饿了再重置。 */
-  let eatSignaled = false;
-
+  let fleeRunning = false;
+  let lastFleeEmitAt = 0;
+  /** 进食节流：吃一口需要时间，4 秒内不重复发；只要还饿就会继续吃。 */
+  const EAT_COOLDOWN_MS = 4_000;
+  let lastEatAt = 0;
 
   /** 按威胁从高到低列出目标，给模型看的“敌方战力”顺序。 */
   const orderText = (targets: readonly ReturnType<typeof scanTargets>[number][]): string =>
@@ -471,7 +648,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     self: ReturnType<typeof combatSelf>,
     hostiles: ReturnType<typeof scanTargets>,
     plan: ReturnType<typeof assessCombat>,
-    suffix = '身体没动，你定：拉开距离/吃东西/换路。',
+    suffix = '身体正在往怪物最少的方向撤。',
   ): void => {
     if (!combatEnabled || dangerActive) return;
     dangerActive = true;
@@ -483,6 +660,49 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     });
   };
 
+  /** 扫描半径内的所有敌对目标（食物不算）。 */
+  const nearbyHostiles = (): ReturnType<typeof scanTargets> =>
+    scanTargets(bot, FLEE_SCAN_RADIUS).filter((target) => target.kind !== 'food');
+
+  /**
+   * 撤退执行：**一直跑到安全为止**。每轮重新扫描、重算“怪物最少”的方向，
+   * 走一段（6 秒上限）就重评；直到 20 格内没有敌人，或被抢占/停机。
+   */
+  const fleeFromDanger = async (signal: AbortSignal): Promise<void> => {
+    if (bot.pathfinder?.goto == null) return;
+    while (!signal.aborted) {
+      const hostiles = nearbyHostiles();
+      // 安全 = 每只怪都超出它自己的仇恨距离 × 1.25；不是固定的 20 格。
+      if (isSafeFrom(hostiles)) return;
+      const self = bot.entity?.position;
+      if (self == null) return;
+      const ranked = rankFleeDirections({ x: self.x, y: self.y, z: self.z }, hostiles, {
+        // 不往水里跑：候选点的脚/头/脚下是液体就换方向。
+        avoid: (point) => {
+          for (const dy of [0, 1, -1]) {
+            if (
+              isLiquidBlock(bot.blockAt(new Vec3(Math.floor(point.x), Math.floor(point.y) + dy, Math.floor(point.z))))
+            ) {
+              return true;
+            }
+          }
+          return false;
+        },
+      });
+      const choice = ranked[0];
+      if (choice == null) return;
+      try {
+        await Promise.race([
+          bot.pathfinder.goto(new goals.GoalNear(choice.to.x, Math.floor(choice.to.y), choice.to.z, 2)),
+          sleep(6_000),
+        ]);
+      } catch {
+        // 走不通就下一轮重新选方向。
+      }
+      await sleep(150);
+    }
+  };
+
   /** 每秒一次战斗扫描：危险只提醒一次；安全时按同层目标发起 reflex.engage（静默 L5）。 */
   const scanCombat = (): void => {
     if (!combatEnabled || combatReflexRunning) return;
@@ -492,10 +712,18 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     const self = combatSelf();
     const plan = hostiles.length > 0 ? assessCombat(self, hostiles) : null;
 
-    // 打不过：只提醒一次（进入危险才发），身体不动。
+    // 打不过：提醒一次（进入危险才发），并让身体持续撤到安全为止。
     if (plan?.action === 'flee') {
       dangerClearScans = 0;
-      signalDanger(self, hostiles, plan);
+      // 饥饿 ≤6 时根本不能疾跑，跑也跑不掉：先吃（有食物的话），吃完再撤。
+      const food = Number(bot.food ?? 20);
+      const mustEatFirst = food <= 6 && findFood() != null;
+      signalDanger(self, hostiles, plan, mustEatFirst ? '饿得跑不动，先吃再撤。' : '身体正在往怪物最少的方向撤。');
+      // 反射启动前可能有一两秒窗口；2 秒内不重复发，避免把事件队列刷爆。
+      if (!mustEatFirst && !fleeRunning && Date.now() - lastFleeEmitAt > 2_000) {
+        lastFleeEmitAt = Date.now();
+        emit('reflex.flee', 'World', 5, `打不过，开撤：${plan.reason}`, { reflex: FLEE_REFLEX }, true);
+      }
       return;
     }
     // 脱离危险要连续 30 秒（扫描 1 秒一次）都不危险才算数，避免抖动反复唤醒。
@@ -535,24 +763,28 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     return food == null ? null : { slot: food.slot, name: food.name };
   };
 
-  /** 低血且饱食不足以自然回血（或饿到 6 以下）时，发一次静默进食反射。 */
+  /** 低血且饱食不足以自然回血（或饿到 6 以下）时，发静默进食反射。 */
   const scanEat = (): void => {
     const health = Number(bot.health ?? 20);
     const food = Number(bot.food ?? 20);
     // 自然回血要饱食 ≥18：血少且饱食不够时才吃；饿到 6 以下无条件吃。
     const hungry = (health < 14 && food < 18) || food <= 6;
-    if (!hungry) {
-      eatSignaled = false;
-      return;
-    }
-    if (eatSignaled) return;
+    if (!hungry) return;
+    // 节流而不是“只发一次”：吃完一口仍然饿，下一轮继续吃，直到不饿或没食物。
+    if (Date.now() - lastEatAt < EAT_COOLDOWN_MS) return;
     const item = findFood();
     if (item == null) return;
-    eatSignaled = true;
-    emit('reflex.eat', 'World', 5, `进食反射要接管：血 ${Math.round(health)}、饱食 ${Math.round(food)}，背包有 ${item.name}`, {
-      reflex: EAT_REFLEX,
-      food: item.name,
-    });
+    lastEatAt = Date.now();
+    emit(
+      'reflex.eat',
+      'World',
+      5,
+      `进食反射要接管：血 ${Math.round(health)}、饱食 ${Math.round(food)}，背包有 ${item.name}`,
+      {
+        reflex: EAT_REFLEX,
+        food: item.name,
+      },
+    );
   };
 
   /* ── 全局自动拾取：身体空闲 + 附近无威胁时，自己走过去捡掉落物 ── */
@@ -604,15 +836,21 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   const checkFalling = (): void => {
     const entity = bot.entity;
     if (entity == null) return;
-    if (Number(entity.velocity?.y ?? 0) > -0.8 || entity.isInWater === true) {
+    // 廉价快速退出：没在快速下落就别做落点/背包扫描。阈值只有 MLG_FALL_VELOCITY 一处定义。
+    if (Number(entity.velocity?.y ?? 0) > MLG_FALL_VELOCITY) {
+      mlgSignaled = false;
+      return;
+    }
+    // 水、落点、背包的完整判定只在 planMlg 里回答一次。
+    const plan = planMlg(bot);
+    if (plan == null) {
       mlgSignaled = false;
       return;
     }
     if (mlgSignaled) return;
-    if (!needsMlg(bot)) return;
     mlgSignaled = true;
     // L5：打断在飞的动作、不叫醒模型——摔死这件事模型来不及处理。
-    emit('reflex.mlg', 'World', 5, '高空坠落：用水桶落地', { reflex: MLG_REFLEX }, true);
+    emit('reflex.mlg', 'World', 5, `高空坠落：用 ${plan.item} 落地`, { reflex: MLG_REFLEX, item: plan.item }, true);
   };
   bot.on('physicsTick', checkFalling);
 
@@ -649,9 +887,18 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     const context = reflexContext(signal);
     if (name === MLG_REFLEX) {
       try {
-        await mlgWithWater(bot, signal);
+        await mlgWithBest(bot, signal);
       } finally {
         mlgSignaled = false;
+      }
+      return;
+    }
+    if (name === FLEE_REFLEX) {
+      fleeRunning = true;
+      try {
+        await fleeFromDanger(signal);
+      } finally {
+        fleeRunning = false;
       }
       return;
     }
@@ -732,6 +979,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         ? { file: shot.file, takenAt: shot.takenAt }
         : null;
     },
+    locateBlock: (name, radius) => describeFindBlock(bot, name, radius),
     scan,
     reflex,
     whenSpawned: () => (spawned ? Promise.resolve() : new Promise<void>((resolve) => spawnWaiters.push(resolve))),
@@ -838,7 +1086,19 @@ export function createBody(options: BodyOptions): GameBody {
         );
       });
     },
+    // 续做/停机是身体契约的一部分，必须穿透重连代理；
+    // 漏转发会让所有动作在抢占时都变成“不续做”，Stop 的清理也不执行。
+    canResume: (name) => (inner == null || typeof inner.canResume !== 'function' ? false : inner.canResume(name)),
+    resume: async (name, args, context, checkpoint) => {
+      if (inner == null || typeof inner.resume !== 'function') return '身体正在重连，等一下再试';
+      return inner.resume(name, args, context, checkpoint);
+    },
+    stop: async (name, context, checkpoint) => {
+      if (inner == null || typeof inner.stop !== 'function') return '';
+      return inner.stop(name, context, checkpoint);
+    },
     snapshot: () => (inner == null ? '## 世界快照\n（身体正在重连）' : inner.snapshot()),
+    locateBlock: (name, radius) => (inner == null ? '身体正在重连，等一下再查' : inner.locateBlock(name, radius)),
     visionState: () => (inner == null ? 'failed' : inner.visionState()),
     captureBase64: async () => (inner == null ? null : inner.captureBase64()),
     lastScreenshot: () => (inner == null ? null : inner.lastScreenshot()),

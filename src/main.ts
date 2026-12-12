@@ -15,10 +15,12 @@
  *   TRACE=1        把控制面每次转移打到控制台
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
+import { ensureViewerEntityTextures } from './body/vision/assets.ts';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { BUILDING_WORKFLOW, INIT_MESSAGE, SYSTEM_PROMPT } from './prompts.ts';
+import { BUILDING_WORKFLOW, INIT_MESSAGE, NETHER_WORKFLOW, SYSTEM_PROMPT } from './prompts.ts';
 import { startAdmin } from './agent/admin.ts';
 import type { AdminServer } from './agent/admin.ts';
 import { createArchitecture } from './agent/architect.ts';
@@ -56,7 +58,6 @@ function formatToolCall(name: string, args: Record<string, unknown>): string {
   return '[tool] ' + name + (detail === '{}' ? '' : ' ' + detail);
 }
 
-
 const env = process.env;
 const root = process.cwd();
 // 自我修复跑在 worktree 里，但配置/人设留在主仓库：CONFIG_ROOT 指向主仓库。
@@ -91,7 +92,6 @@ if (!Number.isFinite(port) || port <= 0) {
 const username = bot.config.mc?.username ?? env.MC_USERNAME ?? botName;
 const version = bot.config.mc?.version ?? env.MC_VERSION;
 const auth = bot.config.mc?.auth ?? (env.MC_AUTH === 'microsoft' ? 'microsoft' : 'offline');
-const vision = bot.config.vision ?? env.VISION !== '0';
 const combat = bot.config.combat ?? env.COMBAT !== '0';
 // 小模型上下文控制：工具子集 / 精简快照 / 压缩阈值；工具回执始终完整返回。
 // 这些开关只影响"模型看到多少"，不改变控制面。
@@ -107,7 +107,7 @@ const SNAPSHOT_PROFILES: Record<string, readonly string[]> = {
 };
 const snapshotSections =
   env.SNAPSHOT != null
-    ? SNAPSHOT_PROFILES[env.SNAPSHOT] ?? null
+    ? (SNAPSHOT_PROFILES[env.SNAPSHOT] ?? null)
     : env.SNAPSHOT_SECTIONS == null
       ? null
       : env.SNAPSHOT_SECTIONS.split(',')
@@ -143,7 +143,9 @@ const initMessage = resolveInitMessage(bot, configRoot, INIT_MESSAGE, env.INIT_M
 
 // Token 预算：跨进程重启持久化；达到上限写停机标记并退出，supervisor 也会看同一文件。
 // TOKEN_BUDGET=0（或 unlimited/none）表示不限：只统计用量，不做硬停。
-const rawBudgetText = String(env.TOKEN_BUDGET ?? '').trim().toLowerCase();
+const rawBudgetText = String(env.TOKEN_BUDGET ?? '')
+  .trim()
+  .toLowerCase();
 const rawBudget =
   rawBudgetText === 'unlimited' || rawBudgetText === 'none'
     ? 0
@@ -152,13 +154,24 @@ const rawBudget =
       : Number(rawBudgetText);
 const tokenLimit = Number.isFinite(rawBudget) && rawBudget >= 0 ? Math.floor(rawBudget) : DEFAULT_TOKEN_BUDGET;
 
-let prompt = systemPrompt;
+const basePrompt = `${systemPrompt}\n\n${NETHER_WORKFLOW}`;
+let prompt = basePrompt;
+// 公开版用当前目录；自我进化在 worktree 里工作时由上面的私有区覆盖。
+let projectRoot = process.cwd();
 
 // 结构化日志：bots/<name>/logs/agent-YYYYMMDD.log + request-<页>.log
 const logger = createLogger({ dir: `./${bot.dir}/logs` });
-logger
-  .with('boot')
-  .info({ bot: botName, host, port, username, provider: providerId, model: modelId, thinking: thinkingLevel, vision, combat });
+logger.with('boot').info({
+  bot: botName,
+  host,
+  port,
+  username,
+  provider: providerId,
+  model: modelId,
+  thinking: thinkingLevel,
+  vision: true,
+  combat,
+});
 
 const budgetStatePath = resolve('state', 'token-budget.json');
 const budgetStopPath = resolve('state', 'token-budget-exhausted');
@@ -166,8 +179,12 @@ const budget = createTokenBudget({
   statePath: budgetStatePath,
   limit: tokenLimit,
   onUpdate: (state) => {
-    const percent = ((state.used / state.limit) * 100).toFixed(2);
-    console.log(`[budget] ${state.used.toLocaleString()} / ${state.limit.toLocaleString()} tokens（${percent}%）`);
+    // limit=0 = 默认不限：只统计，不显示百分比（除以 0 会变 Infinity）。
+    const percent = state.limit > 0 ? Number(((state.used / state.limit) * 100).toFixed(2)) : null;
+    const limitText = state.limit > 0 ? state.limit.toLocaleString() : '不限';
+    console.log(
+      `[budget] ${state.used.toLocaleString()} / ${limitText} tokens${percent == null ? '' : `（${percent}%）`}`,
+    );
     logger.with('budget').info({ used: state.used, limit: state.limit, percent });
   },
   onExhausted: () => {
@@ -181,14 +198,17 @@ const budget = createTokenBudget({
     setTimeout(() => process.exit(0), 1000);
   },
 });
-if (budget.snapshot().used >= tokenLimit) {
+// limit=0 表示不限：只统计，不能因为 used>=0 就退出（文档契约）。
+if (tokenLimit > 0 && budget.snapshot().used >= tokenLimit) {
   try {
     mkdirSync(dirname(budgetStopPath), { recursive: true });
     writeFileSync(budgetStopPath, `${new Date().toISOString()}\n`);
   } catch {
     // ignore
   }
-  console.error(`[budget] 启动时预算已耗尽：${budget.snapshot().used.toLocaleString()} / ${tokenLimit.toLocaleString()}`);
+  console.error(
+    `[budget] 启动时预算已耗尽：${budget.snapshot().used.toLocaleString()} / ${tokenLimit.toLocaleString()}`,
+  );
   process.exit(0);
 }
 
@@ -294,17 +314,46 @@ const building: BuildingBridge | null =
         cancel: (sessionId) => architecture!.cancel(sessionId),
         list: (query) => {
           const text = query?.toLowerCase();
-          const sessions = architecture!.list().filter((session) =>
-            text == null || `${session.sessionId} ${session.blueprintId} ${session.brief}`.toLowerCase().includes(text),
-          );
+          const sessions = architecture!
+            .list()
+            .filter(
+              (session) =>
+                text == null ||
+                `${session.sessionId} ${session.blueprintId} ${session.brief}`.toLowerCase().includes(text),
+            );
           if (sessions.length === 0) return '（还没有建筑会话）';
-          return sessions.map((session) => {
-            const blueprint = readBlueprint(blueprintsRoot!, session.blueprintId);
-            const detail = blueprint == null ? `${session.blueprintId} 未编译` : describeBlueprint(blueprint);
-            return `${session.sessionId} ${detail} revision ${session.revision} ${session.state}`;
-          }).join('\n');
+          return sessions
+            .map((session) => {
+              const blueprint = readBlueprint(blueprintsRoot!, session.blueprintId);
+              const detail = blueprint == null ? `${session.blueprintId} 未编译` : describeBlueprint(blueprint);
+              return `${session.sessionId} ${detail} revision ${session.revision} ${session.state}`;
+            })
+            .join('\n');
         },
       };
+
+// 视觉是强制依赖：依赖或实体贴图资产缺失时直接启动失败，不再退化为纯文本。
+{
+  const require = createRequire(import.meta.url);
+  const missing = ['prismarine-viewer', 'three', 'node-canvas-webgl'].filter((dep) => {
+    try {
+      require.resolve(dep);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+  if (missing.length > 0) {
+    console.error(`视觉是强制依赖，缺少：${missing.join('、')}。先安装依赖再启动。`);
+    process.exit(1);
+  }
+  const assets = ensureViewerEntityTextures();
+  if (!assets.ok) {
+    console.error(`视觉是强制依赖，实体贴图资产不可用：${assets.error ?? '未知错误'}`);
+    process.exit(1);
+  }
+  if (assets.copied) console.log('[vision] 已从仓库复制实体贴图到 viewer:', assets.target);
+}
 
 const body = createBody({
   host,
@@ -315,13 +364,22 @@ const body = createBody({
   auth,
   goal: () => goal.value,
   action: () => runnerRef?.actionSummary() ?? null,
-  vision,
   combat,
   ...(snapshotSections == null ? {} : { snapshotSections }),
   ...(blueprintsRoot == null || mcBuild == null
     ? {}
     : { build: { blueprintsRoot, mcBuild, mcVersion: () => buildVersion } }),
   onEvent: (event) => {
+    // 结构化事件流：死亡/重生/维度/反射/拾取都带时间戳落盘，供事后还原。
+    logger.with('event').info({
+      type: event.type,
+      kind: event.kind,
+      level: event.level,
+      silent: event.silent === true,
+      text: event.text,
+      payload: event.payload ?? null,
+      eventTs: event.ts,
+    });
     if (notify == null) inbox.push(event);
     else notify(event);
   },
@@ -344,6 +402,7 @@ const baseline: Baseline = await startBaseline({
   storage,
   body,
   systemPrompt: building == null ? prompt : `${prompt}\n\n${BUILDING_WORKFLOW}`,
+  projectRoot,
   goal,
   reflexes: REFLEXES,
   ...(building == null ? {} : { building }),
@@ -418,7 +477,7 @@ console.log(
   `[${botName}] ${username} 已连上 ${host}:${port}，供应商 ${providerId}/${modelId}，会话在 ${dbPath}${verbose ? '（TRACE 已开）' : ''}`,
 );
 logger.with('boot').info({ event: 'vision', state: body.visionState() });
-console.log(`[vision] ${body.visionState()}${body.visionState() === 'off' ? '（VISION=0）' : ''}`);
+console.log(`[vision] ${body.visionState()}`);
 
 const shutdown = async (): Promise<void> => {
   stopMemory();

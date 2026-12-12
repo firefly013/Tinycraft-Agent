@@ -8,7 +8,6 @@ import { runnerTools } from '../src/agent/loop.ts';
 const MINE: ToolDeclaration = {
   name: 'mineBlock',
   description: '挖掉一格方块',
-  mode: 'sync',
   action: true,
   params: {
     x: { type: 'int' },
@@ -45,7 +44,6 @@ test('类型不对：int 不收小数，float 收', () => {
   const count: ToolDeclaration = {
     name: 'n',
     description: '',
-    mode: 'sync',
     action: true,
     params: { n: { type: 'int' } },
   };
@@ -63,11 +61,17 @@ test('注册给模型的工具没有输出长度上限', () => {
 });
 
 test('工具回执同时保留文本与图片', async () => {
-  const [tool] = runnerTools({
-    tool: async () => ({ text: '审稿报告', images: [{ data: 'aW1n', mimeType: 'image/png' }] }),
-  }, [MINE]);
+  const [tool] = runnerTools(
+    {
+      tool: async () => ({ text: '审稿报告', images: [{ data: 'aW1n', mimeType: 'image/png' }] }),
+    },
+    [MINE],
+  );
   const result = await tool!.execute({ x: 1, y: 2, z: 3 }, {} as never, {} as never);
   const output = result.output ?? [];
-  assert.deepEqual(output.map((part) => part.type), ['text', 'image']);
+  assert.deepEqual(
+    output.map((part) => part.type),
+    ['text', 'image'],
+  );
   assert.equal(output[1].type === 'image' ? output[1].data : '', 'aW1n');
 });

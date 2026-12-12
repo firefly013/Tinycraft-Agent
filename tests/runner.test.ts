@@ -10,16 +10,33 @@ import type { ReflexSpec } from '../src/core/reflex.ts';
 import type { ToolDeclaration } from '../src/shared/tools.ts';
 
 const TOOLS: readonly ToolDeclaration[] = [
-  { name: 'mineBlock', description: '挖一格', mode: 'async', action: true, params: { x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } } },
-  { name: 'collectBlock', description: '收矿', mode: 'async', action: true, params: { type: { type: 'string' } } },
-  { name: 'goTo', description: '走过去', mode: 'async', action: true, params: { x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } } },
-  { name: 'attack', description: '打实体', mode: 'async', action: true, params: { entityId: { type: 'int' } } },
+  {
+    name: 'mineBlock',
+    description: '挖一格',
+    action: true,
+    params: { x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } },
+  },
+  { name: 'collectBlock', description: '收矿', action: true, params: { type: { type: 'string' } } },
+  {
+    name: 'goTo',
+    description: '走过去',
+    action: true,
+    params: { x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } },
+  },
+  { name: 'attack', description: '打实体', action: true, params: { entityId: { type: 'int' } } },
 ];
 
 const COMBAT: ReflexSpec = { name: 'combat', priority: 30, interruptible: true, types: ['hostile'] };
 const FALL: ReflexSpec = { name: 'landing_water', priority: 100, interruptible: false, types: ['fall'] };
 
-const event = (type: string, level: 2 | 3 | 4 | 5 = 5): LogEvent => ({ type, kind: 'World', level, payload: {}, text: type, ts: 0 });
+const event = (type: string, level: 2 | 3 | 4 | 5 = 5): LogEvent => ({
+  type,
+  kind: 'World',
+  level,
+  payload: {},
+  text: type,
+  ts: 0,
+});
 
 class FakeBody implements Body {
   calls: Array<{ name: string; args: Record<string, unknown>; checkpoint: unknown }> = [];
@@ -82,12 +99,14 @@ class FakeBody implements Body {
   }
 }
 
-function harness(options: {
-  reflexes?: readonly ReflexSpec[];
-  runReflex?: (name: string, signal: AbortSignal) => Promise<void>;
-  onToolCall?: (name: string, args: Record<string, unknown>) => void;
-  tools?: readonly ToolDeclaration[];
-} = {}): { runner: Runner; body: FakeBody; submits: string[]; writes: string[]; aborts: () => number } {
+function harness(
+  options: {
+    reflexes?: readonly ReflexSpec[];
+    runReflex?: (name: string, signal: AbortSignal) => Promise<void>;
+    onToolCall?: (name: string, args: Record<string, unknown>) => void;
+    tools?: readonly ToolDeclaration[];
+  } = {},
+): { runner: Runner; body: FakeBody; submits: string[]; writes: string[]; aborts: () => number } {
   const body = new FakeBody();
   const submits: string[] = [];
   const writes: string[] = [];
@@ -334,7 +353,7 @@ test('Stop：打断动作，不产生完成事件', async () => {
 test('Stop 是有序停机：先等动作收手，再跑清理钩子，回执里带结果', async () => {
   const declarations: readonly ToolDeclaration[] = [
     ...TOOLS,
-    { name: 'smelt', description: '', mode: 'async', action: true, params: { item: { type: 'string' } } },
+    { name: 'smelt', description: '', action: true, params: { item: { type: 'string' } } },
   ];
   const h = harness({ tools: declarations });
   h.body.stopText = '熔炉已清空（取回 iron_ingot×3、coal×7）';
@@ -344,9 +363,7 @@ test('Stop 是有序停机：先等动作收手，再跑清理钩子，回执里
   const text = await h.runner.stop();
   assert.match(text, /已停止 smelt/);
   assert.match(text, /熔炉已清空/);
-  assert.deepEqual(h.body.stopCalls, [
-    { name: 'smelt', checkpoint: { op: 'smelt', furnace: { x: 1, y: 64, z: 0 } } },
-  ]);
+  assert.deepEqual(h.body.stopCalls, [{ name: 'smelt', checkpoint: { op: 'smelt', furnace: { x: 1, y: 64, z: 0 } } }]);
   assert.equal(h.body.cancels, 1, '清理之前动作必须已经被 abort');
   assert.match(h.runner.describe(), /body=idle/);
   await h.runner.settleDelivery();
@@ -432,9 +449,9 @@ test('L5 事件只写记录、不唤醒', async () => {
 
 test('本地工具走本地、不认领身体；没有本地实现的查询工具直接报错', async () => {
   const declarations: readonly ToolDeclaration[] = [
-    { name: 'Say', description: '', mode: 'sync', action: false, params: { text: { type: 'string' } } },
-    { name: 'Stop', description: '', mode: 'sync', action: false },
-    { name: 'ghost', description: '', mode: 'sync', action: false },
+    { name: 'Say', description: '', action: false, params: { text: { type: 'string' } } },
+    { name: 'Stop', description: '', action: false },
+    { name: 'ghost', description: '', action: false },
   ];
   const body = {
     execute: async (name: string) => ({ text: `身体答：${name}` }),
@@ -461,7 +478,7 @@ test('本地工具走本地、不认领身体；没有本地实现的查询工�
 test('工具结果超长时完整返回，不截头尾', async () => {
   const text = 'a'.repeat(25_001);
   const runner = new Runner({
-    tools: [{ name: 'Read', description: '读全文', mode: 'sync', action: false }],
+    tools: [{ name: 'Read', description: '读全文', action: false }],
     body: { execute: async () => ({ text: 'ok' }) },
     deps: { submit: async () => {}, write: async () => {}, abort: async () => {} },
     localTools: { Read: () => text },

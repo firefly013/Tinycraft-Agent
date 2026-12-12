@@ -108,6 +108,11 @@ test('端到端：一次请求写出请求快照与 provider 终态日志', asyn
   const agent = readFileSync(logger.file, 'utf8');
   assert.match(agent, /"mod":"provider"/);
   assert.match(agent, /"stopReason":"stop"/);
+  // 每轮终态带现场快照：事后还原“它当时看到什么、拿着什么、在哪”。
+  assert.match(agent, /"snapshot":"## 世界快照"/);
+  // 缓存命中/写入要可量化，否则“缓存命中率第一要素”无从验证。
+  assert.match(agent, /"cacheReadTokens":/);
+  assert.match(agent, /"cacheWriteTokens":/);
 });
 
 test('内存采样：定时落一行 memory，停止后不再写', async () => {

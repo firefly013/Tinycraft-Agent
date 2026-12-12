@@ -49,4 +49,9 @@ test('实体模型补丁：zombie 系列复用 player 骨架', async () => {
     models.zombie.geometry.default.bones.map((b: { name: string }) => b.name),
     models.player.geometry.default.bones.map((b: { name: string }) => b.name),
   );
+  // viewer 缺失的常见实体要有兜底模型，否则每个掉落物/下落方块都会抛错刷屏。
+  for (const name of ['item', 'falling_block', 'axolotl', 'glow_squid']) {
+    assert.ok(patched.includes(name), `${name} 没补上兜底模型`);
+    assert.ok(models[name] != null, `${name} 模型仍缺失`);
+  }
 });

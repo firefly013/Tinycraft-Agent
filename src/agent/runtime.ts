@@ -17,7 +17,7 @@ import type {
   ToolRegistration,
 } from '@earendil-works/pi-durable';
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
-import { systemSection, tailHook } from './loop.ts';
+import { rulesSection, systemSection, tailHook } from './loop.ts';
 
 export interface RuntimeOptions {
   models: Models;
@@ -26,6 +26,12 @@ export interface RuntimeOptions {
   thinkingLevel?: ModelThinkingLevel;
   storage: Storage;
   systemPrompt: () => string;
+  /**
+   * 项目规范：作为 system section 每轮重新读（动态注入，不落 session）。
+   * 放在 system 段而不是 tail：这样前缀缓存能覆盖“系统提示词 + 规范 + 历史”，
+   * 只在最后的世界快照处断开。
+   */
+  rules?: () => string;
   /** 每轮尾巴（世界快照 / 目标）。不给就没有动态尾巴。 */
   tail?: () => string;
   /** 每轮现拍一张（base64 JPEG）；拍不到返回 null 就只给文本。 */
@@ -65,7 +71,10 @@ export function retryPolicyForProvider(provider: string): ConversationRetryPolic
  * `outputLimits` 决定（这里不裁剪）。
  */
 export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime> {
-  const sections: PromptSection[] = [systemSection(options.systemPrompt)];
+  const sections: PromptSection[] = [
+    systemSection(options.systemPrompt),
+    ...(options.rules == null ? [] : [rulesSection(options.rules)]),
+  ];
   const hooks: HookRegistration[] = [
     ...(options.tail == null ? [] : [tailHook(options.tail, options.image)]),
     ...(options.hooks ?? []),

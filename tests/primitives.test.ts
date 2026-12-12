@@ -25,14 +25,18 @@ function baseBot(overrides: Record<string, unknown> = {}): Record<string, any> {
   };
 }
 
-test('选武器：挑伤害最高的剑，别的都不算', () => {
+test('选武器：按 DPS 挑剑/斧/镐，不如空手的不选', () => {
   assert.equal(pickWeapon([]), null);
-  assert.equal(pickWeapon([{ name: 'dirt' }, { name: 'iron_pickaxe' }]), null);
+  assert.equal(pickWeapon([{ name: 'dirt' }]), null);
+  // 木/石镐 DPS 都低于空手 4.0，不换。
+  assert.equal(pickWeapon([{ name: 'wooden_pickaxe' }]), null);
+  assert.equal(pickWeapon([{ name: 'stone_pickaxe' }]), null);
+  // 铁镐 4.8 > 空手 4.0，值得换。
+  assert.equal(pickWeapon([{ name: 'dirt' }, { name: 'iron_pickaxe' }]), 'iron_pickaxe');
+  // 剑的 DPS 高于同档斧（石剑 8.0 > 石斧 7.2）。
+  assert.equal(pickWeapon([{ name: 'stone_axe' }, { name: 'stone_sword' }]), 'stone_sword');
   assert.equal(pickWeapon([{ name: 'wooden_sword' }, { name: 'iron_sword' }]), 'iron_sword');
-  assert.equal(
-    pickWeapon([{ name: 'minecraft:diamond_sword' }, { name: 'netherite_sword' }]),
-    'netherite_sword',
-  );
+  assert.equal(pickWeapon([{ name: 'minecraft:diamond_sword' }, { name: 'netherite_sword' }]), 'netherite_sword');
 });
 
 test('合成：附近有工作台就直接用', async () => {
@@ -98,9 +102,34 @@ test('合成：缺木板/木棍时先在工具层补材料（4B 模型不会自�
   const items: Record<number, { name: string }> = {};
   for (const [id, name] of Object.entries(itemNames)) items[Number(id)] = { name };
   const recipes: Record<number, any[]> = {
-    2: [{ delta: [{ id: 1, count: -1 }, { id: 2, count: 4 }], result: { id: 2, count: 4 } }],
-    3: [{ delta: [{ id: 2, count: -2 }, { id: 3, count: 4 }], result: { id: 3, count: 4 } }],
-    4: [{ delta: [{ id: 2, count: -3 }, { id: 3, count: -2 }, { id: 4, count: 1 }], result: { id: 4, count: 1 } }],
+    2: [
+      {
+        delta: [
+          { id: 1, count: -1 },
+          { id: 2, count: 4 },
+        ],
+        result: { id: 2, count: 4 },
+      },
+    ],
+    3: [
+      {
+        delta: [
+          { id: 2, count: -2 },
+          { id: 3, count: 4 },
+        ],
+        result: { id: 3, count: 4 },
+      },
+    ],
+    4: [
+      {
+        delta: [
+          { id: 2, count: -3 },
+          { id: 3, count: -2 },
+          { id: 4, count: 1 },
+        ],
+        result: { id: 4, count: 1 },
+      },
+    ],
   };
   const craft = async (recipe: any, times: number): Promise<void> => {
     for (const delta of recipe.delta as Array<{ id: number; count: number }>) {
@@ -114,7 +143,11 @@ test('合成：缺木板/木棍时先在工具层补材料（4B 模型不会自�
     }
   };
   const bot = baseBot({
-    registry: { items, itemsByName: { oak_log: { id: 1 }, oak_planks: { id: 2 }, stick: { id: 3 }, wooden_pickaxe: { id: 4 } }, blocksByName: {} },
+    registry: {
+      items,
+      itemsByName: { oak_log: { id: 1 }, oak_planks: { id: 2 }, stick: { id: 3 }, wooden_pickaxe: { id: 4 } },
+      blocksByName: {},
+    },
     inventory: { items: () => inventory, slots: [] },
     recipesFor: (id: number) => recipes[id] ?? [],
     craft,
@@ -132,9 +165,34 @@ test('合成：recipesFor 因材料不足返回空时，用 recipesAll 规划并
   const items: Record<number, { name: string }> = {};
   for (const [id, name] of Object.entries(itemNames)) items[Number(id)] = { name };
   const recipes: Record<number, any[]> = {
-    2: [{ delta: [{ id: 1, count: -1 }, { id: 2, count: 4 }], result: { id: 2, count: 4 } }],
-    3: [{ delta: [{ id: 2, count: -2 }, { id: 3, count: 4 }], result: { id: 3, count: 4 } }],
-    4: [{ delta: [{ id: 2, count: -3 }, { id: 3, count: -2 }, { id: 4, count: 1 }], result: { id: 4, count: 1 } }],
+    2: [
+      {
+        delta: [
+          { id: 1, count: -1 },
+          { id: 2, count: 4 },
+        ],
+        result: { id: 2, count: 4 },
+      },
+    ],
+    3: [
+      {
+        delta: [
+          { id: 2, count: -2 },
+          { id: 3, count: 4 },
+        ],
+        result: { id: 3, count: 4 },
+      },
+    ],
+    4: [
+      {
+        delta: [
+          { id: 2, count: -3 },
+          { id: 3, count: -2 },
+          { id: 4, count: 1 },
+        ],
+        result: { id: 4, count: 1 },
+      },
+    ],
   };
   const craft = async (recipe: any, times: number): Promise<void> => {
     for (const delta of recipe.delta as Array<{ id: number; count: number }>) {
@@ -151,7 +209,9 @@ test('合成：recipesFor 因材料不足返回空时，用 recipesAll 规划并
   const countOf = (name: string): number =>
     inventory.filter((entry) => entry.name === name).reduce((sum, entry) => sum + entry.count, 0);
   const materialOk = (recipe: any): boolean =>
-    (recipe.delta as Array<{ id: number; count: number }>).every((delta) => countOf(itemNames[delta.id]!) + delta.count >= 0);
+    (recipe.delta as Array<{ id: number; count: number }>).every(
+      (delta) => countOf(itemNames[delta.id]!) + delta.count >= 0,
+    );
   const bot = baseBot({
     registry: {
       items,
@@ -434,7 +494,11 @@ test('furnace smelt：从检查点回来，按观测补料并继续', async () =
     furnace: { x: 1, y: 64, z: 0 },
   });
   assert.match(text ?? '', /烧出 3 个 iron_ingot/);
-  assert.deepEqual(calls.filter((c) => c === 'fuel'), [], '燃料槽还有就不重复投');
+  assert.deepEqual(
+    calls.filter((c) => c === 'fuel'),
+    [],
+    '燃料槽还有就不重复投',
+  );
   assert.ok(calls.includes('input:3'), '原料槽空了才补');
   assert.ok(calls.includes('take'));
 });
@@ -634,20 +698,26 @@ test('挖方块：超时也停手，不只是不再等', async () => {
   assert.equal(stopped, true, '超时必须 abort 底层操作');
 });
 
-test('custom-pvp：攻击走 swordpvp，并停掉插件', async () => {
+test('攻击怪物：也走 custom-pvp，不另造近战路径', async () => {
+  let pvpCalls = 0;
   let stopCalls = 0;
-  let attackCalls = 0;
-  const target: any = { id: 7, name: 'zombie', isValid: true, health: 10, position: { x: 1, y: 64, z: 0 } };
+  const swings: number[] = [];
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 1, position: { x: 1, y: 64, z: 0 } };
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
     entities: { 7: target },
-    inventory: { items: () => [{ name: 'stone_sword', type: 272, slot: 36 }], slots: [] },
-    heldItem: { name: 'stone_sword', type: 272, slot: 36 },
-    pathfinder: { setMovements: () => {}, stop: () => {} },
+    inventory: { items: () => [{ name: 'stone_sword', slot: 36 }], slots: [] },
+    heldItem: { name: 'stone_sword', slot: 36 },
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    lookAt: async () => {},
+    attack: async (entity: any) => {
+      swings.push(entity.id);
+    },
+    on: () => {},
+    removeListener: () => {},
     swordpvp: {
-      weaponOfChoice: 'sword',
       attack: async () => {
-        attackCalls += 1;
+        pvpCalls += 1;
         target.health = 0;
       },
       stop: () => {
@@ -658,10 +728,47 @@ test('custom-pvp：攻击走 swordpvp，并停掉插件', async () => {
   });
   const prims = makePrimitives(bot);
   const text = await prims.attack?.({ entityId: 7 }, context().ctx);
-  assert.equal(attackCalls, 1);
+  assert.equal(pvpCalls, 1, '怪物也必须走 custom-pvp');
+  assert.equal(swings.length, 0, '不应再有自建近战路径');
   assert.match(text ?? '', /custom-pvp/);
   assert.match(text ?? '', /打死了 zombie/);
-  assert.ok(stopCalls >= 1, '结束后必须 stopPvp');
+  assert.ok(stopCalls >= 1, '结束后要停插件');
+});
+
+test('攻击玩家：保留 custom-pvp 路径', async () => {
+  let pvpCalls = 0;
+  const target: any = {
+    id: 7,
+    name: 'Steve',
+    type: 'player',
+    isValid: true,
+    health: 20,
+    position: { x: 1, y: 64, z: 0 },
+  };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [{ name: 'iron_sword', slot: 36 }], slots: [] },
+    heldItem: { name: 'iron_sword', slot: 36 },
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    lookAt: async () => {},
+    attack: async () => {},
+    on: () => {},
+    removeListener: () => {},
+    swordpvp: {
+      attack: async () => {
+        pvpCalls += 1;
+        target.health = 0;
+      },
+      stop: () => {},
+    },
+    bowpvp: { stop: () => {} },
+  });
+  const prims = makePrimitives(bot);
+  const text = await prims.attack?.({ entityId: 7 }, context().ctx);
+  assert.equal(pvpCalls, 1);
+  assert.match(text ?? '', /custom-pvp/);
+  assert.match(text ?? '', /打死了 Steve/);
 });
 
 test('placeBlock：续做时目标已经放好，回执是确认而不是失败', async () => {
@@ -718,9 +825,9 @@ test('mineBlock：挖开会把水引到头上时拒绝', async () => {
       const x = Math.floor(pos.x);
       const y = Math.floor(pos.y);
       const z = Math.floor(pos.z);
-      if (x === 0 && y === 66 && z === 0) return stone;                 // 目标
+      if (x === 0 && y === 66 && z === 0) return stone; // 目标
       if (x === 0 && y === 67 && z === 0) return { name: 'water', boundingBox: 'empty' }; // 上方水源
-      if (y <= 63) return { name: 'stone', boundingBox: 'block' };       // 地面
+      if (y <= 63) return { name: 'stone', boundingBox: 'block' }; // 地面
       return { name: 'air', boundingBox: 'empty' };
     },
   });
@@ -739,9 +846,9 @@ test('mineBlock：挖开会把岩浆引到脚下时拒绝', async () => {
       const x = Math.floor(pos.x);
       const y = Math.floor(pos.y);
       const z = Math.floor(pos.z);
-      if (x === 1 && y === 64 && z === 0) return stone;                 // 目标
+      if (x === 1 && y === 64 && z === 0) return stone; // 目标
       if (x === 2 && y === 64 && z === 0) return { name: 'lava', boundingBox: 'empty' }; // 侧面岩浆
-      if (y <= 63) return { name: 'stone', boundingBox: 'block' };       // 地面
+      if (y <= 63) return { name: 'stone', boundingBox: 'block' }; // 地面
       return { name: 'air', boundingBox: 'empty' };
     },
   });
@@ -848,7 +955,10 @@ test('placeHere：跳起来在脚下垫方块', async () => {
   });
   const prims = makePrimitives(bot);
   const text = await prims.placeHere?.({ type: 'dirt' }, context().ctx);
-  assert.deepEqual(calls.filter((c) => c === 'place'), ['place']);
+  assert.deepEqual(
+    calls.filter((c) => c === 'place'),
+    ['place'],
+  );
   assert.match(text ?? '', /垫了 1 格/);
 });
 
@@ -858,9 +968,15 @@ test('container：inspect 读内容，take/put 调用 withdraw/deposit', async (
   let deposited = 0;
   const window = {
     containerItems: () => [{ name: 'iron_ingot', count: 5, type: 1 }],
-    withdraw: async () => { withdrawn += 1; },
-    deposit: async () => { deposited += 1; },
-    close: () => { closed += 1; },
+    withdraw: async () => {
+      withdrawn += 1;
+    },
+    deposit: async () => {
+      deposited += 1;
+    },
+    close: () => {
+      closed += 1;
+    },
   };
   const bot = baseBot({
     blockAt: () => ({ name: 'chest', position: { x: 1, y: 64, z: 0 } }),
@@ -900,7 +1016,9 @@ test('goTo：使用最大自由度 movements，不退回“只走路”配置', 
   const bot: Record<string, any> = baseBot({
     entity: { position },
     pathfinder: {
-      setMovements: (value: unknown) => { used = value; },
+      setMovements: (value: unknown) => {
+        used = value;
+      },
       goto: async (goal: any) => {
         position.x = goal.x;
         position.y = goal.y;
@@ -923,7 +1041,9 @@ test('goTo：失败时把 pathfinder 错误原样交给模型', async () => {
     entity: { position: { x: 0, y: 64, z: 0 } },
     pathfinder: {
       setMovements: () => {},
-      goto: async () => { throw new Error('NoPath'); },
+      goto: async () => {
+        throw new Error('NoPath');
+      },
       stop: () => {},
     },
   });
@@ -1031,9 +1151,7 @@ test('收集 scope=loaded：扫所有已加载区块，不受 radius 限制', as
     },
     findBlocks: () => [],
     blockAt: (pos: { x: number; y: number; z: number }) =>
-      pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z
-        ? { name: 'oak_log', position: logPos }
-        : null,
+      pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z ? { name: 'oak_log', position: logPos } : null,
     inventory: { items: () => items, slots: [] },
     pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
@@ -1067,13 +1185,41 @@ test('合成：物品名写错（复数）时给出候选，而不是只说没�
 });
 
 test('合成：失败回执说清缺什么料/要不要工作台', async () => {
-  const items: Record<number, { name: string }> = { 1: { name: 'oak_log' }, 2: { name: 'oak_planks' }, 3: { name: 'stick' }, 4: { name: 'wooden_pickaxe' } };
+  const items: Record<number, { name: string }> = {
+    1: { name: 'oak_log' },
+    2: { name: 'oak_planks' },
+    3: { name: 'stick' },
+    4: { name: 'wooden_pickaxe' },
+  };
   const recipes: Record<number, any[]> = {
-    2: [{ requiresTable: false, delta: [{ id: 1, count: -1 }, { id: 2, count: 4 }], result: { id: 2, count: 4 } }],
-    4: [{ requiresTable: true, delta: [{ id: 2, count: -3 }, { id: 3, count: -2 }, { id: 4, count: 1 }], result: { id: 4, count: 1 } }],
+    2: [
+      {
+        requiresTable: false,
+        delta: [
+          { id: 1, count: -1 },
+          { id: 2, count: 4 },
+        ],
+        result: { id: 2, count: 4 },
+      },
+    ],
+    4: [
+      {
+        requiresTable: true,
+        delta: [
+          { id: 2, count: -3 },
+          { id: 3, count: -2 },
+          { id: 4, count: 1 },
+        ],
+        result: { id: 4, count: 1 },
+      },
+    ],
   };
   const bot = baseBot({
-    registry: { items, itemsByName: { oak_log: { id: 1 }, oak_planks: { id: 2 }, stick: { id: 3 }, wooden_pickaxe: { id: 4 } }, blocksByName: {} },
+    registry: {
+      items,
+      itemsByName: { oak_log: { id: 1 }, oak_planks: { id: 2 }, stick: { id: 3 }, wooden_pickaxe: { id: 4 } },
+      blocksByName: {},
+    },
     inventory: { items: () => [], slots: [] },
     recipesFor: () => [],
     recipesAll: (id: number) => recipes[id] ?? [],
@@ -1095,8 +1241,12 @@ test('背包 equip：没给槽位/物品名要说清楚，不默默清空主手'
   const bot = baseBot({
     inventory: { items: () => items, slots },
     heldItem: { name: 'cobblestone', slot: 0 },
-    unequip: async (part: string) => { unequipped.push(part); },
-    equip: async (item: any, part: string) => { equipped.push({ name: item.name, part }); },
+    unequip: async (part: string) => {
+      unequipped.push(part);
+    },
+    equip: async (item: any, part: string) => {
+      equipped.push({ name: item.name, part });
+    },
   });
   const prims = makePrimitives(bot);
   const { ctx } = context();

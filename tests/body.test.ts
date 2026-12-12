@@ -66,7 +66,11 @@ function makeRawBot(): Raw {
           // 走到掉落物旁边就算捡起来了（假 bot 只在测试里模拟这一步）。
           for (const [key, entity] of Object.entries(bot.entities as Record<string, any>)) {
             if (entity.name !== 'item' || entity.position == null) continue;
-            const d = Math.hypot(entity.position.x - near.x, entity.position.y - Number(near.y ?? 0), entity.position.z - (near.z ?? 0));
+            const d = Math.hypot(
+              entity.position.x - near.x,
+              entity.position.y - Number(near.y ?? 0),
+              entity.position.z - (near.z ?? 0),
+            );
             if (d <= 1.5) delete (bot.entities as Record<string, unknown>)[key];
           }
         }
@@ -95,9 +99,22 @@ function makeRawBot(): Raw {
       if (name === 'cow' || name === 'pig' || name === 'sheep' || name === 'chicken' || name === 'rabbit') {
         nextDropId += 1;
         const position = makePos(entity.position?.x ?? 0, entity.position?.y ?? 64, entity.position?.z ?? 0);
-        (bot.entities as Record<string, unknown>)[String(nextDropId)] = { id: nextDropId, name: 'item', displayName: 'beef', position };
+        (bot.entities as Record<string, unknown>)[String(nextDropId)] = {
+          id: nextDropId,
+          name: 'item',
+          displayName: 'beef',
+          position,
+        };
       }
     },
+    // 假 custom-pvp：战斗的唯一路径是插件，这里把攻击转给假的 bot.attack。
+    swordpvp: {
+      attack: async (entity: { id: number; name?: string; position?: { x: number; y: number; z: number } }) => {
+        await bot.attack(entity);
+      },
+      stop: () => {},
+    },
+    bowpvp: { stop: () => {} },
     lookAt: async () => {},
     blockAt: (position: { x: number; y: number; z: number }) => ({ name: 'iron_ore', position }),
     consume: async () => {
@@ -144,7 +161,7 @@ function wired(extra: Partial<BodyOptions> = {}): { raw: Raw; body: GameBody; ev
 test('接线：三个插件装上（pathfinder / custom-pvp / collectblock），事件按等级翻译', () => {
   const { raw, body, events } = wired();
   assert.equal(raw.plugins.length, 3, 'pathfinder、custom-pvp、collectblock 都要装');
-  assert.equal(body.visionState(), 'off', '测试默认不开视觉');
+  assert.equal(body.visionState(), 'loading', '视觉是强制依赖，出生前等待相机');
 
   raw.fire('chat', 'Steve', '在吗');
   raw.fire('chat', 'Bot', '我自己说的话');
@@ -169,6 +186,94 @@ test('接线：三个插件装上（pathfinder / custom-pvp / collectblock），
   assert.match(events[3]?.text ?? '', /重生了，上次死亡在 \(0, 64, 0\)/, '重生叫醒时带上死亡坐标');
 });
 
+test('公屏系统文本：原样注入上下文，玩家消息不重复进', () => {
+  const { raw, events } = wired();
+  events.length = 0;
+  raw.fire('message', 'Bot was blown up by Creeper', 'system');
+  raw.fire('message', 'Successfully filled 15 block(s)', 'system');
+  raw.fire('message', 'Steve 在吗', 'chat');
+  assert.deepEqual(
+    events.map((event) => [event.type, event.level]),
+    [
+      ['chat.system', 2],
+      ['chat.system', 2],
+    ],
+  );
+  assert.match(events[0]?.text ?? '', /^\[公屏\] Bot was blown up by Creeper$/);
+  const payload = events[0]?.payload as { position?: string; text?: string } | undefined;
+  assert.equal(payload?.position, 'system');
+  assert.equal(payload?.text, 'Bot was blown up by Creeper');
+});
+
+test('死亡不再从措辞猜死因：death/respawn 不携带 cause，原文仍在公屏事件里', () => {
+  const { raw, events } = wired();
+  events.length = 0;
+  raw.fire('message', 'Bot was blown up by Creeper', 'system');
+  raw.fire('death');
+  raw.fire('spawn'); // 第一次 spawn 基线
+  raw.fire('spawn');
+  const death = events.find((event) => event.type === 'self.death');
+  const respawn = events.find((event) => event.type === 'self.respawn');
+  assert.ok(death != null);
+  assert.ok(respawn != null);
+  assert.doesNotMatch(death.text, /原因/);
+  assert.doesNotMatch(respawn.text, /原因/);
+  assert.equal((death.payload as { cause?: string }).cause, undefined);
+  assert.equal((respawn.payload as { death: { cause?: string } }).death.cause, undefined);
+  assert.ok(events.some((event) => event.type === 'chat.system' && event.text.includes('blown up by Creeper')));
+});
+
+test('寻路统一拦截：目标点是液体就拒绝，非液体照常走', async () => {
+  const { raw } = wired();
+  raw.fire('spawn'); // 触发 initMovements → 安装液体目标拦截
+  const baseAt = raw.bot.blockAt;
+  raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => {
+    if (pos.x === 5 && pos.z === 5 && (pos.y === 64 || pos.y === 65)) {
+      return { name: 'water', position: pos, boundingBox: 'empty' };
+    }
+    return baseAt(pos);
+  };
+
+  await assert.rejects(raw.bot.pathfinder.goto({ x: 5, y: 64, z: 5 }), /液体/);
+  // GoalFollow 没有坐标，但实体在水里也要拦。
+  await assert.rejects(raw.bot.pathfinder.goto({ entity: { position: { x: 5, y: 64, z: 5 } } }), /液体/);
+  await raw.bot.pathfinder.goto({ x: 8, y: 64, z: 8 });
+  assert.ok(
+    raw.moves.some((move) => move.x === 8),
+    '非液体目标应该照常寻路',
+  );
+});
+
+test('维度切换：self.dimension 与死亡重生分开', () => {
+  const { raw, events } = wired();
+  events.length = 0;
+  raw.fire('spawn'); // 首次出生只记基线
+  assert.equal(events.length, 0);
+
+  raw.bot.game.dimension = 'minecraft:the_nether';
+  raw.fire('spawn');
+  assert.deepEqual(
+    events.map((event) => event.type),
+    ['self.dimension'],
+  );
+  assert.equal(events[0]?.level, 3);
+  assert.match(events[0]?.text ?? '', /下界/);
+
+  events.length = 0;
+  raw.fire('spawn'); // 同维度、无死亡：不发
+  assert.equal(events.length, 0);
+
+  raw.fire('death'); // 死在下界
+  raw.bot.game.dimension = 'minecraft:overworld';
+  raw.fire('spawn'); // 重生回主世界
+  assert.deepEqual(
+    events.map((event) => event.type),
+    ['self.death', 'self.respawn'],
+  );
+  assert.match(events[1]?.text ?? '', /上次死亡在 .*（下界）/);
+  assert.doesNotMatch(events[1]?.text ?? '', /当前在/);
+});
+
 test('视觉：spawn 之前不初始化相机（不再构造时读 bot.entity）', () => {
   const raw = makeRawBot();
   const body = wireBody(raw.bot, {
@@ -176,7 +281,6 @@ test('视觉：spawn 之前不初始化相机（不再构造时读 bot.entity）
     port: 25565,
     username: 'Bot',
     goal: () => '砍三棵树',
-    vision: true,
     onEvent: () => {},
   });
   assert.equal(body.visionState(), 'loading', '出生前只等待，不碰 bot.entity');
@@ -196,7 +300,10 @@ test('出生前扫描：entity 尚未出现时不崩溃，也不发自动事件'
   });
 
   assert.doesNotThrow(() => body.scan());
-  assert.deepEqual(events.filter((event) => event.type === 'reflex.engage' || event.type === 'danger.nearby'), []);
+  assert.deepEqual(
+    events.filter((event) => event.type === 'reflex.engage' || event.type === 'danger.nearby'),
+    [],
+  );
   body.close();
 });
 
@@ -264,7 +371,7 @@ test('扫描：只是扫描不发事件，真该动手时才发 L5，且 3 秒�
   assert.equal(events.filter((event) => event.type === 'reflex.engage').length, 1, '节流：不重复喊');
 });
 
-test('低血遇到怪：只发 L3 危险提醒，不强制逃跑、不抢身体', () => {
+test('低血遇到怪：L3 危险提醒 + 静默触发撤退反射，不战斗', () => {
   const { raw, body, events } = wired();
   raw.bot.health = 4; // 低血 → 打不过
   events.length = 0;
@@ -273,8 +380,12 @@ test('低血遇到怪：只发 L3 危险提醒，不强制逃跑、不抢身体'
 
   const danger = events.filter((event) => event.type === 'danger.nearby');
   assert.equal(danger.length, 1, '应该发一条危险提醒');
-  assert.equal(danger[0]?.level, 3, '危险提醒是 L3：空闲叫醒，忙就整流，不抢身体');
-  assert.match(danger[0]?.text ?? '', /身体没动/);
+  assert.equal(danger[0]?.level, 3, '危险提醒是 L3：空闲叫醒，忙就整流');
+  assert.match(danger[0]?.text ?? '', /怪物最少的方向/);
+  const flee = events.filter((event) => event.type === 'reflex.flee');
+  assert.equal(flee.length, 1, '应该触发撤退反射');
+  assert.equal(flee[0]?.silent, true, '撤退反射对模型静默');
+  assert.deepEqual(flee[0]?.payload, { reflex: 'flee' });
   assert.equal(events.filter((event) => event.type === 'reflex.engage').length, 0, '不该触发战斗反射');
 });
 
@@ -368,6 +479,18 @@ test('进食反射：血少且饱食不够 → 发 L5；执行体真的去吃；
   assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 1, '节流：不重复喊');
 });
 
+test('不能吃的东西：consume 直接拒绝，不会等到超时', async () => {
+  const { raw, body } = wired();
+  raw.bot.inventory.slots[40] = { name: 'brown_mushroom', count: 1, slot: 40 };
+  const result = await body.execute(
+    'inventory',
+    { op: 'consume', slot: 40 },
+    { signal: new AbortController().signal, checkpoint: () => {} },
+  );
+  assert.match(result.text, /不能直接吃/);
+  assert.equal(raw.bot.consumed, 0, '没有真的去调用 consume');
+});
+
 test('吃饱了不发进食事件', () => {
   const { raw, body, events } = wired();
   raw.bot.health = 10;
@@ -418,7 +541,7 @@ test('危险提醒：进入时提醒一次；抖一下不算脱离，持续脱�
   assert.equal(events.filter((event) => event.type === 'danger.nearby').length, 2, '真脱离后再进入才再提醒');
 });
 
-test('进食提醒：边缘触发，吃了/不饿之后才允许再提醒', () => {
+test('进食提醒：4 秒节流；只要还饿就继续吃', async () => {
   const { raw, body, events } = wired();
   raw.bot.health = 10;
   raw.bot.food = 10;
@@ -427,13 +550,15 @@ test('进食提醒：边缘触发，吃了/不饿之后才允许再提醒', () =
   body.scan();
   assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 1);
   body.scan();
-  assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 1, '饿着不重复喊');
+  assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 1, '冷却内不重复喊');
 
-  raw.bot.food = 20; // 不饿了 → 重置
+  await new Promise((resolve) => setTimeout(resolve, 4_100));
   body.scan();
-  raw.bot.food = 10;
+  assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 2, '仍然饿，冷却后继续吃');
+
+  raw.bot.food = 20; // 不饿了
   body.scan();
-  assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 2, '再次饿才再提醒');
+  assert.equal(events.filter((event) => event.type === 'reflex.eat').length, 2, '不饿就不吃');
 });
 
 test('血量事件节流：短时间内多次变化只写一条', () => {
@@ -443,6 +568,27 @@ test('血量事件节流：短时间内多次变化只写一条', () => {
   raw.fire('health');
   raw.fire('health');
   assert.equal(events.filter((event) => event.type === 'self.health').length, 1);
+});
+
+test('重连代理：canResume/resume/stop 必须转发给内层身体', async () => {
+  const raw = makeRawBot();
+  const body = createBody({
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => null,
+    onEvent: () => {},
+    createBot: () => raw.bot as never,
+  });
+  raw.fire('spawn');
+  await body.whenSpawned();
+
+  assert.equal(body.canResume?.('goTo'), true);
+  assert.equal(body.canResume?.('placeBlock'), true);
+  assert.equal(body.canResume?.('Finish'), false);
+  assert.equal(typeof body.resume, 'function');
+  assert.equal(typeof body.stop, 'function');
+  body.close();
 });
 
 test('断线：在飞的动作被拒绝，身体锁不会卡住', async () => {
@@ -568,7 +714,6 @@ test('落地水：下坠 + 水桶 → 发 reflex.mlg（L5、静默），落地�
   body.close();
 });
 
-
 test('寻路：两格内的间接流动也会拒绝挖掘', () => {
   const require = createRequire(import.meta.url);
   const mcData = require('minecraft-data')('1.21.4');
@@ -577,7 +722,9 @@ test('寻路：两格内的间接流动也会拒绝挖掘', () => {
   const airId = mcData.blocksByName.air.id;
   const world = new Map<string, string>();
   const key = (x: number, y: number, z: number): string => `${x},${y},${z}`;
-  const set = (x: number, y: number, z: number, name: string): void => { world.set(key(x, y, z), name); };
+  const set = (x: number, y: number, z: number, name: string): void => {
+    world.set(key(x, y, z), name);
+  };
   set(0, 64, 0, 'stone'); // 要挖的方块
   set(1, 64, 0, 'air'); // 中间格：可流通
   set(1, 63, 0, 'stone'); // 中间格的底（有支撑，水才会水平流）
@@ -623,7 +770,9 @@ test('建筑：MC 版本读同一个动态来源，握手后无需重建身体',
       mcBuild: {
         dir: '/mc-build',
         run: async () => ({ code: 0, stdout: '', stderr: '' }),
-        build: async () => { throw new Error('not used'); },
+        build: async () => {
+          throw new Error('not used');
+        },
         emit: async () => ({
           ok: true,
           plan: {
@@ -631,7 +780,17 @@ test('建筑：MC 版本读同一个动态来源，握手后无需重建身体',
             origin: { x: 0, y: 64, z: 0 },
             commands: [],
             blocks: [],
-            stats: { cells: 0, nonAir: 0, states: 0, fills: 0, setblocks: 0, entities: 0, commands: 0, maxCommandLength: 0, tooLong: 0 },
+            stats: {
+              cells: 0,
+              nonAir: 0,
+              states: 0,
+              fills: 0,
+              setblocks: 0,
+              entities: 0,
+              commands: 0,
+              maxCommandLength: 0,
+              tooLong: 0,
+            },
             forceload: { x1: 0, z1: 0, x2: 0, z2: 0 },
             tooLong: [],
           },

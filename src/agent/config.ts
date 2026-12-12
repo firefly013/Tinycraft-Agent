@@ -44,7 +44,6 @@ export interface BotConfig {
     version?: string;
     auth?: 'offline' | 'microsoft';
   };
-  vision?: boolean;
   /** 自动战斗（KillAura/危险提醒）；默认 true。手动 attack 工具不受影响。 */
   combat?: boolean;
   /** 在游戏聊天框里逐条打印模型工具调用；默认 false（环境变量 TOOL_CHAT=1 可开）。 */

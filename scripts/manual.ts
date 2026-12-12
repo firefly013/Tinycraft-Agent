@@ -25,6 +25,7 @@ const NON_BODY_TOOLS = new Set([
   'Finish',
   'Stop',
   'UpdateGoal',
+  'findBlock',
   'DesignBuild',
   'ReviewBuild',
   'SendToSubagent',

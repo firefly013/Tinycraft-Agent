@@ -81,19 +81,20 @@ function effectsOf(bot: Record<string, unknown>, entity: Record<string, unknown>
     // 优先用实体自带的 name（本版本/未来版本可能有），否则查 mcData 注册表。
     // 注册表按 id 索引，但每个条目自己也带 id——对不上就线性找一遍，
     // 免得因为 id 基准（0 基 vs 1 基）不一致而默默报错名字。
-    let entry = id != null ? (registry.effects?.[String(id)] as { id?: unknown; displayName?: unknown; name?: unknown } | undefined) : undefined;
+    let entry =
+      id != null
+        ? (registry.effects?.[String(id)] as { id?: unknown; displayName?: unknown; name?: unknown } | undefined)
+        : undefined;
     if (entry != null && typeof entry.id === 'number' && entry.id !== id) {
       entry = Object.values(registry.effects ?? {}).find(
         (value) => (value as { id?: unknown } | null)?.id === id,
       ) as typeof entry;
     }
-    const name =
-      str(e.name) ?? str(entry?.displayName) ?? str(entry?.name) ?? (id != null ? `effect#${id}` : null);
+    const name = str(e.name) ?? str(entry?.displayName) ?? str(entry?.name) ?? (id != null ? `effect#${id}` : null);
     if (name == null) continue;
     const amplifier = num(e.amplifier);
     // 协议里 amplifier 0 = I 级，所以罗马数字下标就是 amplifier 本身。
-    const level =
-      amplifier != null && amplifier >= 0 ? ` ${ROMAN[Math.min(amplifier, ROMAN.length - 1)]}` : '';
+    const level = amplifier != null && amplifier >= 0 ? ` ${ROMAN[Math.min(amplifier, ROMAN.length - 1)]}` : '';
     const ticks = num(e.duration);
     out.push(`${name}${level}${ticks != null ? ` ${Math.round(ticks / 20)}s` : ''}`);
   }
@@ -203,23 +204,15 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     };
 
     const slots: unknown[] = Array.isArray(bot.inventory?.slots) ? bot.inventory.slots : [];
-    /**
-     * 背包里显示用的物品名。
-     *
-     * 名称相同、靠附加数据区分的东西（药水、附魔书、附魔装备、药箭、迷之炖菜、
-     * 山羊角、烟花、地图、装填的弩）都用同一套后缀显示；读不到附加数据就退回裸名。
-     */
-    const itemLabel = (_item: unknown, fallback: string): string => fallback;
     const slotName = (i: number): string | null => {
       const s = slots[i] as { name?: unknown; count?: unknown } | undefined;
       const n = str(s?.name);
       if (n == null) return null;
       const c = num(s?.count) ?? 1;
-      return `${itemLabel(s, n)}x${c}`;
+      return `${n}x${c}`;
     };
     const heldItem = bot.heldItem as
-      | { name?: unknown; count?: unknown; durabilityUsed?: unknown; maxDurability?: unknown }
-      | undefined;
+      { name?: unknown; count?: unknown; durabilityUsed?: unknown; maxDurability?: unknown } | undefined;
     const usedDurability = num(heldItem?.durabilityUsed);
     // **上限要能自证。** 真机（overnight_b 2026-10-18 13:00）报 `used=95 max=1`：
     // mineflayer 在 Fabric/模组注册表下给出的 `maxDurability` 可能不是耐久上限
@@ -230,13 +223,9 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     const inventorySynced = ctx.inventorySynced !== false;
     empty.held = {
       synced: inventorySynced,
-      mainHand: heldItem
-        ? `${itemLabel(heldItem, str(heldItem.name) ?? 'unknown')}x${num(heldItem.count) ?? 1}`
-        : null,
+      mainHand: heldItem ? `${str(heldItem.name) ?? 'unknown'}x${num(heldItem.count) ?? 1}` : null,
       offHand: slotName(45),
-      armor: [slotName(8), slotName(7), slotName(6), slotName(5)].filter(
-        (s): s is string => s != null && s !== 'null',
-      ),
+      armor: [slotName(8), slotName(7), slotName(6), slotName(5)].filter((s): s is string => s != null && s !== 'null'),
       mainHandDurability: durabilityFraction(usedDurability, maxDurability),
       mainHandDurabilityUsed: usedDurability,
       mainHandDurabilityMax: maxDurability,
@@ -492,10 +481,7 @@ function entityTag(e: Record<string, unknown>): string | undefined {
 }
 
 /** 采样感知半径内的实体（排除自己），按距离排序；单条坏数据跳过。 */
-function sampleEntities(
-  bot: Record<string, unknown>,
-  feet: { x: number; y: number; z: number },
-): LiveEntity[] {
+function sampleEntities(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): LiveEntity[] {
   const out: LiveEntity[] = [];
   try {
     const entities = (bot as { entities?: Record<string, unknown> }).entities ?? {};
@@ -524,10 +510,7 @@ function sampleEntities(
         'unknown';
       // 只有表里认识的怪才有威胁值；食物动物、玩家、掉落物、不认识的中立怪没有。
       const profile = MOB_PROFILES[name];
-      const power =
-        profile != null && profile.food !== true
-          ? mobProfilePower(profile)
-          : undefined;
+      const power = profile != null && profile.food !== true ? mobProfilePower(profile) : undefined;
       out.push({
         id: Number(e.id),
         name,
@@ -555,10 +538,7 @@ function sampleEntities(
  *
  * 只读 `KEY_BLOCK_SET` 里的名字；空间剪枝只跳过必然在球外的格，返回内容与顺序不变。
  */
-function sampleBlocks(
-  bot: Record<string, unknown>,
-  feet: { x: number; y: number; z: number },
-): LiveBlock[] {
+function sampleBlocks(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): LiveBlock[] {
   const out: LiveBlock[] = [];
   try {
     const blockAt = (bot as { blockAt?: (p: unknown) => unknown }).blockAt;
@@ -604,9 +584,7 @@ function sampleBlocks(
 function screenshotOf(vision: unknown): LiveScreenshot {
   try {
     const v = vision as
-      | { lastScreenshot?: unknown; lastFrameView?: unknown; lastFrameColor?: unknown }
-      | null
-      | undefined;
+      { lastScreenshot?: unknown; lastFrameView?: unknown; lastFrameColor?: unknown } | null | undefined;
     const last = v?.lastScreenshot as { file?: unknown; takenAt?: unknown } | null | undefined;
     if (last != null && typeof last.file === 'string' && typeof last.takenAt === 'number') {
       // **这一帧自己的朝向**（拍摄时记录的）—— 不给"当前朝向"。
@@ -622,9 +600,7 @@ function screenshotOf(vision: unknown): LiveScreenshot {
       // 判据是**尾部/覆盖率**（彩色像素占比），不是平均 —— 平均会被大面积的灰墙拉低
       // （真机 overnight_b：灰墙 + 大片铁矿，平均 2.72 但明显有颜色）。
       const colorRaw = v?.lastFrameColor as
-        | { mean?: unknown; p95?: unknown; colouredFraction?: unknown; grayscale?: unknown }
-        | null
-        | undefined;
+        { mean?: unknown; p95?: unknown; colouredFraction?: unknown; grayscale?: unknown } | null | undefined;
       const colorNum = (value: unknown): number | null =>
         typeof value === 'number' && Number.isFinite(value) ? value : null;
       const colorMean = colorNum(colorRaw?.mean);
@@ -646,7 +622,7 @@ function screenshotOf(vision: unknown): LiveScreenshot {
         color: colorInfo,
       };
     }
-    if (v == null) return { ref: null, unavailableReason: 'vision disabled' };
+    if (v == null) return { ref: null, unavailableReason: '视觉不可用（强制依赖）' };
     return { ref: null, unavailableReason: 'no screenshot taken yet' };
   } catch {
     return { ref: null, unavailableReason: 'vision unreadable' };

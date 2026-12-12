@@ -11,9 +11,10 @@
  *   <root>/<id>/*.png          六视图预览（由 mc-build 产出）
  *   <root>/<id>/ascii.txt      ASCII 侧影（给看不了图的调用方）
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { readMeta } from './meta.ts';
 
 export interface BlueprintSize {
   x: number;
@@ -111,15 +112,11 @@ export function writeMeta(dir: string, meta: BlueprintMeta): void {
 /** 读一个蓝图；目录不存在或 meta 坏了都返回 null（调用方负责报错措辞）。 */
 export function readBlueprint(root: string, id: string): Blueprint | null {
   const dir = blueprintDir(root, id);
-  const path = join(dir, 'meta.json');
-  if (!existsSync(path)) return null;
-  try {
-    const meta = JSON.parse(readFileSync(path, 'utf8')) as BlueprintMeta;
-    if (typeof meta.id !== 'string' || meta.id !== id) return null;
-    return { ...meta, dir };
-  } catch {
-    return null;
-  }
+  const meta = readMeta<BlueprintMeta>(join(dir, 'meta.json'), (value): value is BlueprintMeta => {
+    const candidate = value as { id?: unknown } | null;
+    return candidate?.id === id;
+  });
+  return meta == null ? null : { ...meta, dir };
 }
 
 /** 局部更新并落盘；返回更新后的蓝图，找不到就 null。 */
@@ -142,7 +139,8 @@ export function listBlueprints(root: string, query: BlueprintQuery = {}): Bluepr
     if (blueprint == null) continue;
     if (query.reusable != null && blueprint.reusable !== query.reusable) continue;
     if (query.tag != null && !blueprint.tags.includes(query.tag)) continue;
-    if (query.maxSize != null && Math.max(blueprint.size.x, blueprint.size.y, blueprint.size.z) > query.maxSize) continue;
+    if (query.maxSize != null && Math.max(blueprint.size.x, blueprint.size.y, blueprint.size.z) > query.maxSize)
+      continue;
     if (query.text != null) {
       const haystack = `${blueprint.id} ${blueprint.brief} ${blueprint.tags.join(' ')}`.toLowerCase();
       if (!haystack.includes(query.text.toLowerCase())) continue;

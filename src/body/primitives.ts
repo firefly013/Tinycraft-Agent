@@ -10,9 +10,14 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
 import { withAbort, type ActionContext } from '../shared/body.ts';
-import { weaponDamage } from './combat.ts';
+import { weaponDps } from './combat.ts';
 import { closeContainer, findCraftingTable } from './crafting.ts';
+import { isFood } from './food.ts';
+import { findFortress, stopFindFortress, type FortressCheckpoint } from './fortress.ts';
+import { liquidKind } from './hazards.ts';
 import { nearestBlocks, nearestBlocksLoaded } from './ores.ts';
+import { buildNetherPortal, stopNetherPortal, type PortalCheckpoint } from './portal.ts';
+import { stopTradeWithPiglin, tradeWithPiglin, type TradeCheckpoint } from './trade.ts';
 import { markDiscarded, pickupDrops } from './pickup.ts';
 
 // CJS 互操作：pathfinder 的 `module.exports = {…}` 无法被 Node ESM 静态识别，
@@ -49,11 +54,7 @@ export interface Primitive {
    *
    * 和 stop 对称：编排层在身体锁还在动作身上时调用，`checkpoint` 是抢占时存下的值。
    */
-  resume?: (
-    args: Record<string, unknown>,
-    context: ActionContext,
-    checkpoint: unknown,
-  ) => Promise<string>;
+  resume?: (args: Record<string, unknown>, context: ActionContext, checkpoint: unknown) => Promise<string>;
 }
 
 /** 最大自由度的 pathfinder 配置。GoTo 是核心移动工具，不能因为“不想乱挖”而 NoPath。 */
@@ -62,7 +63,6 @@ export interface MovementProfile {
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
-
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -126,17 +126,24 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-/** 从背包里挑伤害最高的剑；没有剑返回 null。 */
+/** 战斗调试：COMBAT_DEBUG=1 时把攻击路径、挥击与命中打到 stdout（smoke 日志可见）。 */
+const combatDebug = (...args: unknown[]): void => {
+  if (process.env.COMBAT_DEBUG === '1') console.log('[combat]', ...args);
+};
+
+/**
+ * 从背包里挑持续输出（DPS）最高的近战物品：剑/斧/镐/锹/三叉戟。
+ * 不如空手（空手 4.0 DPS）的工具不选——木/石镐挥得慢，反而不如空手快打。
+ */
 export function pickWeapon(items: readonly { name: string }[]): string | null {
   let best: string | null = null;
-  let bestDamage = 0;
+  let bestDps = weaponDps(null);
   for (const item of items) {
     const key = item.name.replace(/^minecraft:/, '');
-    if (!key.endsWith('_sword')) continue;
-    const damage = weaponDamage(key);
-    if (damage > bestDamage) {
+    const dps = weaponDps(key);
+    if (dps > bestDps) {
       best = item.name;
-      bestDamage = damage;
+      bestDps = dps;
     }
   }
   return best;
@@ -157,16 +164,6 @@ function stopPvp(bot: any): void {
 }
 
 /** 看实体（拿不到位置就跳过）。 */
-function lookAtEntity(bot: any, entity: any): void {
-  try {
-    const position = entity?.position;
-    if (position == null) return;
-    void bot.lookAt(position.offset(0, 1.5, 0), true)?.catch?.(() => undefined);
-  } catch {
-    // 视觉是锦上添花：看不了也照常打。
-  }
-}
-
 /** 燃料：煤/木炭按 8 个算，木板/原木按 1.5 个算。 */
 const FUEL_YIELD: Readonly<Record<string, number>> = { coal: 8, charcoal: 8 };
 
@@ -283,7 +280,12 @@ async function descendShaft(
     if (liquidKind(below) != null) {
       return { ok: false, message: `脚下是 ${below.name}（y=${feetY - 1}）` };
     }
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    for (const [dx, dz] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ]) {
       const side = bot.blockAt(new Vec3(colX + dx, feetY - 1, colZ + dz));
       if (side != null && liquidKind(side) != null) {
         return { ok: false, message: `旁边有 ${side.name}（y=${feetY - 1}）` };
@@ -291,7 +293,13 @@ async function descendShaft(
     }
     if (below.name !== 'air' && below.name !== 'cave_air') {
       await ensureHarvestTool(bot, below);
-      await bounded(bot.dig(below), context, () => bot.stopDigging?.(), 10_000, `挖 (${colX},${feetY - 1},${colZ}) 超时`);
+      await bounded(
+        bot.dig(below),
+        context,
+        () => bot.stopDigging?.(),
+        10_000,
+        `挖 (${colX},${feetY - 1},${colZ}) 超时`,
+      );
       steps += 1;
     }
     for (let i = 0; i < 15; i += 1) {
@@ -305,23 +313,24 @@ async function descendShaft(
   return { ok: false, message: `挖到 y=${Math.floor(bot.entity.position.y)}，还没到 ${targetY}` };
 }
 
-/** 方块是不是液体：water/flowing_water 或 lava/flowing_lava。 */
-function liquidKind(block: any): 'water' | 'lava' | null {
-  const name = String(block?.name ?? '');
-  if (name === 'water' || name === 'flowing_water') return 'water';
-  if (name === 'lava' || name === 'flowing_lava') return 'lava';
-  return null;
-}
-
 /** 这个方块挖不动的原因；null = 可以挖。液体在数据里 diggable 是错的，单独判。 */
 function digRefusal(block: any): string | null {
   const liquid = liquidKind(block);
   if (liquid != null) return `${liquid === 'lava' ? '岩浆' : '水'}是液体，挖不了`;
   const name = String(block?.name ?? '').replace('minecraft:', '');
   const UNBREAKABLE = new Set([
-    'bedrock', 'barrier', 'end_portal', 'end_portal_frame', 'nether_portal',
-    'command_block', 'chain_command_block', 'repeating_command_block',
-    'jigsaw', 'structure_block', 'light', 'moving_piston',
+    'bedrock',
+    'barrier',
+    'end_portal',
+    'end_portal_frame',
+    'nether_portal',
+    'command_block',
+    'chain_command_block',
+    'repeating_command_block',
+    'jigsaw',
+    'structure_block',
+    'light',
+    'moving_piston',
   ]);
   if (UNBREAKABLE.has(name)) return `${name} 不可破坏`;
   if (block?.diggable === false) return `${name} 挖不动（需要工具或根本不可破坏）`;
@@ -374,7 +383,14 @@ function digLiquidRisk(
     seen.add(key);
     queue.push(cell);
   };
-  for (const [dx, dy, dz] of [[0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]) {
+  for (const [dx, dy, dz] of [
+    [0, 1, 0],
+    [0, -1, 0],
+    [1, 0, 0],
+    [-1, 0, 0],
+    [0, 0, 1],
+    [0, 0, -1],
+  ]) {
     const x = tx + dx;
     const y = ty + dy;
     const z = tz + dz;
@@ -397,13 +413,17 @@ function digLiquidRisk(
       push({ x: cell.x, y: cell.y - 1, z: cell.z, kind: cell.kind });
     }
     // 水平扩散：目标格或空气，且下方有支撑（否则应该继续往下落）
-    for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+    for (const [dx, dz] of [
+      [1, 0],
+      [-1, 0],
+      [0, 1],
+      [0, -1],
+    ]) {
       const nx = cell.x + dx;
       const nz = cell.z + dz;
       if (!isPassable(nx, cell.y, nz)) continue;
       const below = bot.blockAt(new Vec3(nx, cell.y - 1, nz));
-      const supported =
-        below != null && (String(below.boundingBox ?? '') === 'block' || liquidKind(below) != null);
+      const supported = below != null && (String(below.boundingBox ?? '') === 'block' || liquidKind(below) != null);
       if (!supported) continue;
       push({ x: nx, y: cell.y, z: nz, kind: cell.kind });
     }
@@ -412,7 +432,11 @@ function digLiquidRisk(
 }
 
 /** 找附近"往下这段没有水"的柱子（只看脚下 24 格，扫太深会拖垮 blockAt）。 */
-function findDryColumn(bot: any, origin: { x: number; y: number; z: number }, maxRadius = 16): { x: number; z: number } | null {
+function findDryColumn(
+  bot: any,
+  origin: { x: number; y: number; z: number },
+  maxRadius = 16,
+): { x: number; z: number } | null {
   const ox = Math.floor(origin.x);
   const oz = Math.floor(origin.z);
   const yTop = Math.floor(origin.y) - 2;
@@ -590,7 +614,10 @@ async function ensureHarvestTool(bot: any, block: any): Promise<void> {
 }
 
 /** 挖自己的落脚点会连人一起掉下去（旧项目下界岩下面就是岩浆）。 */
-function isFootingBlock(position: { x: number; y: number; z: number } | null | undefined, target: { x: number; y: number; z: number }): boolean {
+function isFootingBlock(
+  position: { x: number; y: number; z: number } | null | undefined,
+  target: { x: number; y: number; z: number },
+): boolean {
   const fx = Math.floor(Number(position?.x));
   const fy = Math.floor(Number(position?.y));
   const fz = Math.floor(Number(position?.z));
@@ -610,8 +637,8 @@ function planDig(bot: any, block: any, force: boolean): { ok: boolean; note: str
   };
 }
 
-/** 按名字/类型找攻击目标（旧 attack 的 target/type 语义）。 */
-function resolveAttackTarget(
+/** 按名字/类型找实体目标（attack 与 useEntity 共用；不筛敌对）。 */
+function resolveEntityTarget(
   bot: any,
   target: string,
   type: string | undefined,
@@ -672,7 +699,14 @@ const CONTAINER_BLOCK_NAMES = [
   'damaged_anvil',
   'shulker_box',
 ];
-const FURNACE_BLOCK_NAMES = new Set(['furnace', 'lit_furnace', 'blast_furnace', 'lit_blast_furnace', 'smoker', 'lit_smoker']);
+const FURNACE_BLOCK_NAMES = new Set([
+  'furnace',
+  'lit_furnace',
+  'blast_furnace',
+  'lit_blast_furnace',
+  'smoker',
+  'lit_smoker',
+]);
 
 /** 熔炉三个槽的显示名。槽是**按名字**读写的，不是按索引——所以熔炉不归 container 管。 */
 const FURNACE_SLOT_LABELS: Record<string, string> = { input: '原料槽', fuel: '燃料槽', output: '产物槽' };
@@ -713,7 +747,12 @@ async function placeBlockAdjacent(bot: any, itemName: string, context: ActionCon
   if (item == null) return null;
   const base = bot.entity?.position?.floored?.();
   if (base == null) return null;
-  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+  for (const [dx, dz] of [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const) {
     const ground = bot.blockAt(new Vec3(base.x + dx, base.y - 1, base.z + dz));
     const above = bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
     if (ground == null || ground.name === 'air' || above == null || above.name !== 'air') continue;
@@ -727,7 +766,12 @@ async function placeBlockAdjacent(bot: any, itemName: string, context: ActionCon
     }
   }
   // 四面都被占（矿洞/树冠里很常见）：挖掉脚边一块墙，腾出位置再放。
-  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+  for (const [dx, dz] of [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const) {
     const cell = bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
     const ground = bot.blockAt(new Vec3(base.x + dx, base.y - 1, base.z + dz));
     if (cell == null || ground == null) continue;
@@ -747,11 +791,7 @@ async function placeBlockAdjacent(bot: any, itemName: string, context: ActionCon
 }
 
 /** 找熔炉；附近没有但背包里有，就自己放一个（小模型不会算"该放在哪一格"）。 */
-async function findOrPlaceFurnace(
-  bot: any,
-  coords: unknown,
-  context: ActionContext,
-): Promise<any | string> {
+async function findOrPlaceFurnace(bot: any, coords: unknown, context: ActionContext): Promise<any | string> {
   const found = findFurnaceBlock(bot, coords);
   if (typeof found !== 'string') return found;
   if (parseCoords(coords) != null) return found;
@@ -776,7 +816,9 @@ function parseItemSpec(raw: unknown): Array<{ name: string; count: number | null
     .filter((part) => part !== '')
     .map((part) => {
       const [nameRaw, countRaw] = part.split(':');
-      const name = String(nameRaw ?? '').replace(/^minecraft:/, '').trim();
+      const name = String(nameRaw ?? '')
+        .replace(/^minecraft:/, '')
+        .trim();
       const count = countRaw == null || countRaw.trim() === '' ? null : Math.max(1, Math.floor(Number(countRaw)));
       return { name, count: Number.isFinite(count) ? count : null };
     })
@@ -833,7 +875,11 @@ function formatContainerItems(items: readonly any[]): string {
 }
 
 /** 从已打开的容器里取出匹配的物品；`spec` 为空表示全拿走。 */
-async function withdrawMatching(win: any, spec: Array<{ name: string; count: number | null }>, context: ActionContext): Promise<string[]> {
+async function withdrawMatching(
+  win: any,
+  spec: Array<{ name: string; count: number | null }>,
+  context: ActionContext,
+): Promise<string[]> {
   const done: string[] = [];
   const wanted = spec.length > 0 ? spec : null;
   for (const item of containerItems(win)) {
@@ -849,7 +895,12 @@ async function withdrawMatching(win: any, spec: Array<{ name: string; count: num
 }
 
 /** 把背包里匹配的物品放进已打开的容器；`spec` 为空就什么都不做。 */
-async function depositMatching(win: any, bot: any, spec: Array<{ name: string; count: number | null }>, context: ActionContext): Promise<string[]> {
+async function depositMatching(
+  win: any,
+  bot: any,
+  spec: Array<{ name: string; count: number | null }>,
+  context: ActionContext,
+): Promise<string[]> {
   const done: string[] = [];
   if (spec.length === 0) return done;
   for (const entry of spec) {
@@ -887,7 +938,10 @@ async function smeltInFurnace(
   // 被打断后回来续做：检查点里有熔炉坐标就回现场；没有就重新找。
   const resume = resumeFrom as { furnace?: { x: number; y: number; z: number } } | null | undefined;
   const resumeAt = resume?.furnace ?? null;
-  const block = resumeAt != null ? await walkBackToFurnace(bot, resumeAt, context) : await findOrPlaceFurnace(bot, args.coords, context);
+  const block =
+    resumeAt != null
+      ? await walkBackToFurnace(bot, resumeAt, context)
+      : await findOrPlaceFurnace(bot, args.coords, context);
   if (typeof block === 'string') return block;
   const where =
     block.position == null
@@ -947,8 +1001,7 @@ async function walkBackToFurnace(
   const block = bot.blockAt(new Vec3(at.x, at.y, at.z));
   const usable = block != null && FURNACE_BLOCK_NAMES.has(String(block.name ?? ''));
   const position = bot.entity?.position;
-  const distance =
-    position == null ? 0 : Math.hypot(position.x - at.x, position.y - at.y, position.z - at.z);
+  const distance = position == null ? 0 : Math.hypot(position.x - at.x, position.y - at.y, position.z - at.z);
   if (usable && distance <= 3) return block;
   if (typeof bot.pathfinder?.goto !== 'function') return '回不到熔炉：没有寻路';
   try {
@@ -1025,7 +1078,8 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     const name = String(args.type).replace(/^minecraft:/, '');
     const want = Math.min(64, Math.max(1, Number(args.count ?? 1)));
     const scope = String(args.scope ?? 'near');
-    if (scope !== 'near' && scope !== 'loaded') return 'collectBlock 的 scope 只能是 near（默认，按半径扫）或 loaded（扫所有已加载区块）';
+    if (scope !== 'near' && scope !== 'loaded')
+      return 'collectBlock 的 scope 只能是 near（默认，按半径扫）或 loaded（扫所有已加载区块）';
     const loadedScope = scope === 'loaded';
     const radius = Math.max(8, Math.min(128, Math.floor(Number(args.radius ?? 32) || 32)));
     const prior = Math.max(0, Math.floor(Number(priorInput) || 0));
@@ -1137,8 +1191,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     const item = bot.inventory.items().find((entry: any) => entry.name === name);
     if (item == null) return `背包里没有 ${name}`;
     const air = (block: any): boolean =>
-      block != null &&
-      (block.boundingBox === 'empty' || ['air', 'cave_air', 'void_air'].includes(String(block.name)));
+      block != null && (block.boundingBox === 'empty' || ['air', 'cave_air', 'void_air'].includes(String(block.name)));
     const waitFor = async (check: () => boolean, timeoutMs: number): Promise<boolean> => {
       const started = Date.now();
       while (Date.now() - started < timeoutMs) {
@@ -1437,7 +1490,8 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const eye = bot.entity?.position;
       if (eye != null) {
         const reach = Math.hypot(position.x + 0.5 - eye.x, position.y + 0.5 - eye.y, position.z + 0.5 - eye.z);
-        if (reach > 4.5) return `离 (${position.x},${position.y},${position.z}) 有 ${reach.toFixed(1)} 格，太远够不着；先 goTo 过去`;
+        if (reach > 4.5)
+          return `离 (${position.x},${position.y},${position.z}) 有 ${reach.toFixed(1)} 格，太远够不着；先 goTo 过去`;
       }
 
       // 液体保护：只看"挖开之后液体会不会流到 Bot 身上"，不管 Bot 现在是否已经在液体里。
@@ -1458,13 +1512,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
       try {
         await bot.lookAt(position.offset(0.5, 0.5, 0.5), true);
-        await bounded(
-          bot.dig(block),
-          context,
-          () => bot.stopDigging?.(),
-          timeoutMs,
-          `挖 ${timeoutSeconds} 秒还没挖开`,
-        );
+        await bounded(bot.dig(block), context, () => bot.stopDigging?.(), timeoutMs, `挖 ${timeoutSeconds} 秒还没挖开`);
       } catch (error: unknown) {
         if (context.signal.aborted) return `挖 ${block.name} 被中断了`;
         return `没挖动 ${block.name}（${position.x},${position.y},${position.z}）：${errorText(error)}`;
@@ -1489,9 +1537,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         target.boundingBox === 'empty' ||
         ['air', 'cave_air', 'void_air', 'water', 'lava', 'short_grass', 'tall_grass'].includes(targetName);
       if (!replaceable) return `${where} 已经有 ${targetName}，不能再放 ${name}`;
-      const item = bot.inventory
-        .items()
-        .find((entry: any) => entry.name === name || entry.name === key);
+      const item = bot.inventory.items().find((entry: any) => entry.name === name || entry.name === key);
       if (item == null) return `背包里没有 ${name}`;
 
       // 找可依附的面：优先脚下，其次四周，最后头顶。只对“实心方块”放。
@@ -1606,8 +1652,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (item == null) {
         // 小模型常把名字写成复数/近似词：给一个候选，别让它在一个错名字上反复撞。
         const stem = name.replace(/s$/, '');
-        const candidates = Object.keys(bot.registry?.itemsByName ?? {})
-          .filter((candidate) => stem.length >= 3 && candidate.includes(stem));
+        const candidates = Object.keys(bot.registry?.itemsByName ?? {}).filter(
+          (candidate) => stem.length >= 3 && candidate.includes(stem),
+        );
         return `没有叫 ${name} 的物品${candidates.length > 0 ? `；是不是 ${candidates.join(' / ')}？` : ''}`;
       }
       const before = countInventory(bot, name);
@@ -1726,8 +1773,10 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       // take 不给 slot 时取产物槽（最常见的诉求）；put 必须点名 input/fuel。
       // 参数校验放在找方块之前：参数错了就不该去开窗口。
       const slot = String(args.slot ?? (op === 'take' ? 'output' : ''));
-      if (op === 'put' && slot !== 'input' && slot !== 'fuel') return 'put 需要 slot：input（原料槽）或 fuel（燃料槽）；产物槽只能取';
-      if (op === 'take' && slot !== 'input' && slot !== 'fuel' && slot !== 'output') return 'take 的 slot 只能是 input / fuel / output';
+      if (op === 'put' && slot !== 'input' && slot !== 'fuel')
+        return 'put 需要 slot：input（原料槽）或 fuel（燃料槽）；产物槽只能取';
+      if (op === 'take' && slot !== 'input' && slot !== 'fuel' && slot !== 'output')
+        return 'take 的 slot 只能是 input / fuel / output';
       const block = await findOrPlaceFurnace(bot, args.coords, context);
       if (typeof block === 'string') return block;
       const where =
@@ -1801,7 +1850,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         target = bot.entities[rawId] ?? null;
         lockedText = target == null ? `看不到实体 #${rawId}` : `锁定实体 #${rawId} ${target.name ?? ''}`;
       } else if (typeof args.target === 'string' && args.target.trim() !== '') {
-        const resolved = resolveAttackTarget(bot, args.target, typeof args.type === 'string' ? args.type : undefined);
+        const resolved = resolveEntityTarget(bot, args.target, typeof args.type === 'string' ? args.type : undefined);
         target = resolved.entity;
         lockedText = resolved.message;
       } else {
@@ -1814,32 +1863,46 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const movementSet = deps.movements?.() ?? null;
       if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
 
-      // 先换最好的剑：空手砍怪等于给怪送时间。
+      // 先换持续输出最高的近战物品（剑/斧/镐；不如空手的不换）。
+      combatDebug('target', name, 'type', target.type ?? '?', 'held', bot.heldItem?.name ?? '空手');
       const best = pickWeapon(bot.inventory.items());
       if (best != null && bot.heldItem?.name !== best) {
         const item = bot.inventory.items().find((entry: any) => entry.name === best);
         if (item != null) await bot.equip(item, 'hand').catch(() => undefined);
       }
+      combatDebug('weapon', best ?? '空手', 'held', bot.heldItem?.name ?? '空手');
 
-      // custom-pvp 全套：swordpvp 近战 + bowpvp 远程都已加载；攻击入口走 swordpvp。
+      // 战斗只走 custom-pvp：不另造近战路径。插件不可用就如实报错。
       const pvp = (bot as any).swordpvp;
-      let pvpStarted = false;
-      if (pvp?.attack != null) {
-        try {
-          if (bot.heldItem?.name) pvp.weaponOfChoice = bot.heldItem.name;
-          await pvp.attack(target);
-          pvpStarted = true;
-        } catch (error: unknown) {
-          // 插件起不来就退回基础近战，不让一次攻击直接失败。
-          pvpStarted = false;
+      let hits = 0;
+      const onHurt = (entity: any): void => {
+        if (entity?.id === target.id) hits += 1;
+      };
+      if (typeof (bot as any).on === 'function') (bot as any).on('entityHurt', onHurt);
+      try {
+        if (pvp?.attack == null) return `${lockedText}；custom-pvp 不可用，没有其他战斗路径`;
+        combatDebug('pvp.attack start');
+        await pvp.attack(target);
+        combatDebug('pvp.attack ok');
+        if (typeof pvp.on === 'function') {
+          pvp.on('startedAttacking', () => combatDebug('pvp startedAttacking'));
+          pvp.on('attackedTarget', (_target: any, reason: string) => {
+            hits += 1;
+            combatDebug('pvp attackedTarget', reason, 'tick', bot.time?.age ?? '?');
+          });
         }
+      } catch (error: unknown) {
+        combatDebug('pvp.attack threw:', errorText(error));
+        return `${lockedText}；custom-pvp 启动失败：${errorText(error)}`;
       }
 
+      const startedAt = Date.now();
       try {
-        const deadline = Date.now() + 90_000;
+        const deadline = startedAt + 90_000;
         let goneStreak = 0;
         let teleports = 0;
         let killed = false;
+        let lastTickLog = 0;
         while (Date.now() < deadline && !context.signal.aborted) {
           const current = (bot.entities as any)[targetKey];
           const health = Number(current?.health);
@@ -1857,29 +1920,73 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           } else {
             if (goneStreak > 0) teleports += 1;
             goneStreak = 0;
-            if (!pvpStarted) {
-              // 没有 custom-pvp 的基础近战路径。
-              if (bot.entity.position.distanceTo(current.position) > 3) {
-                await abortable(bot.pathfinder.goto(new goals.GoalFollow(current, 2)), context, () =>
-                  bot.pathfinder.stop(),
-                ).catch(() => undefined);
-              }
-              lookAtEntity(bot, current);
-              await bot.attack(current).catch(() => undefined);
+            const now = Date.now();
+            if (now - lastTickLog >= 1_000) {
+              lastTickLog = now;
+              const self = bot.entity.position;
+              const dist = Math.hypot(
+                self.x - current.position.x,
+                self.y - current.position.y,
+                self.z - current.position.z,
+              );
+              combatDebug(
+                'pvp tick',
+                'health',
+                Number.isFinite(health) ? health : '?',
+                'hits',
+                hits,
+                'dist',
+                dist.toFixed(2),
+                'inRange',
+                pvp.wasInRange,
+                'visible',
+                pvp.wasVisible,
+                'next',
+                pvp.ticksToNextAttack,
+              );
             }
           }
-          await sleep(pvpStarted ? 500 : 600);
+          await sleep(100);
         }
         if (context.signal.aborted) return `打 ${name}#${targetKey} 被打断`;
-        if (!killed) return `打了 ${name}#${targetKey} 90 秒，它还活着`;
+        if (!killed) return `打了 ${name}#${targetKey} 90 秒，它还活着（custom-pvp，命中 ${hits} 次）`;
         const picked = await pickupDrops(bot, context);
-        const via = pvpStarted ? 'custom-pvp' : '基础近战';
         const teleportNote = teleports > 0 ? `（它中途瞬移了 ${teleports} 次）` : '';
-        return `${lockedText}；用 ${via} 打死了 ${name}#${targetKey}${teleportNote}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
+        return `${lockedText}；用 custom-pvp 打死了 ${name}#${targetKey}（命中 ${hits} 次）${teleportNote}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
       } finally {
+        if (typeof (bot as any).removeListener === 'function') (bot as any).removeListener('entityHurt', onHurt);
         // 无论完成、超时还是被抢占，都要把 pvp 的追击/自动攻击停掉。
         stopPvp(bot);
       }
+    },
+
+    useEntity: async (args, context) => {
+      const rawId = Number(args.entityId);
+      let target: any | null = null;
+      let lockedText = '';
+      if (Number.isFinite(rawId)) {
+        target = bot.entities[rawId] ?? null;
+        lockedText = target == null ? `看不到实体 #${rawId}` : `锁定实体 #${rawId} ${target.name ?? ''}`;
+      } else if (typeof args.target === 'string' && args.target.trim() !== '') {
+        const resolved = resolveEntityTarget(bot, args.target, typeof args.type === 'string' ? args.type : undefined);
+        target = resolved.entity;
+        lockedText = resolved.message;
+      } else {
+        return 'useEntity 需要 entityId，或者 target（实体名字/类型）';
+      }
+      if (target == null) return lockedText;
+      if (target === bot.entity) return '不能对自己用 useEntity';
+      const self = bot.entity?.position;
+      if (self != null && target.position?.distanceTo != null && self.distanceTo(target.position) > 4.5) {
+        return `${lockedText}；太远了够不着，先 goTo 到它旁边（4 格内）`;
+      }
+      try {
+        await abortable(bot.activateEntity(target), context);
+      } catch (error: unknown) {
+        if (context.signal.aborted) return `${lockedText}；右键被打断了`;
+        return `${lockedText}；右键失败：${errorText(error)}`;
+      }
+      return `${lockedText}；右键了 ${target.name ?? '实体'}${target.id == null ? '' : `#${target.id}`}（手上 ${bot.heldItem?.name ?? '空手'}）`;
     },
 
     inventory: async (args, context) => {
@@ -1895,9 +2002,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       let slot = Number(args.slot);
       let item = Number.isFinite(slot) ? bot.inventory.slots[slot] : null;
       const wantedName =
-        typeof (args.item ?? args.name) === 'string'
-          ? String(args.item ?? args.name).replace(/^minecraft:/, '')
-          : '';
+        typeof (args.item ?? args.name) === 'string' ? String(args.item ?? args.name).replace(/^minecraft:/, '') : '';
       if (item == null && wantedName !== '') {
         item = bot.inventory.items().find((entry: any) => entry?.name === wantedName) ?? null;
         slot = Number(item?.slot);
@@ -1907,7 +2012,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         // 让它用最省事的写法拿到正确结果。
         const worn: string[] = [];
         for (const suffix of ['_helmet', '_chestplate', '_leggings', '_boots']) {
-          const gear = bot.inventory.items().find((entry: any) => typeof entry?.name === 'string' && entry.name.endsWith(suffix));
+          const gear = bot.inventory
+            .items()
+            .find((entry: any) => typeof entry?.name === 'string' && entry.name.endsWith(suffix));
           if (gear == null) continue;
           try {
             await bot.equip(gear, bodyPartForItem(String(gear.name)));
@@ -1930,10 +2037,29 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           }
           await bot.equip(item, part);
           const where =
-            part === 'head' ? '头上' : part === 'torso' ? '身上' : part === 'legs' ? '腿上' : part === 'feet' ? '脚上' : part === 'off-hand' ? '副手' : '手上';
+            part === 'head'
+              ? '头上'
+              : part === 'torso'
+                ? '身上'
+                : part === 'legs'
+                  ? '腿上'
+                  : part === 'feet'
+                    ? '脚上'
+                    : part === 'off-hand'
+                      ? '副手'
+                      : '手上';
           return `把 [${slot}] ${item.name} 装备到了${where}`;
         }
         if (op === 'consume') {
+          // 不能吃的东西直接拒绝：对非食物调用 bot.consume() 会一直等到超时。
+          if (!isFood(item.name)) {
+            const edible = (bot.inventory.items() as Array<{ name?: string }>)
+              .filter((entry) => isFood(String(entry?.name ?? '')))
+              .map((entry) => String(entry?.name));
+            return `[${slot}] ${item.name} 不能直接吃${
+              edible.length === 0 ? '；背包里也没有能直接吃的食物' : `；能直接吃的是：${edible.join('、')}`
+            }`;
+          }
           await bot.equip(item, 'hand');
           await abortable(bot.consume(), context);
           return `吃/喝了 [${slot}] ${item.name}`;
@@ -1964,6 +2090,10 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         return `${op} [${item.slot}] ${item.name} 失败：${errorText(error)}`;
       }
     },
+
+    BuildNetherPortal: async (args, context) => buildNetherPortal(bot, context, Number(args.radius ?? 8)),
+    FindFortress: async (args, context) => findFortress(bot, context, args),
+    TradeWithPiglin: async (args, context) => tradeWithPiglin(bot, context, args),
   };
   // 有序停机的清理钩子：只有"会把东西留在外部世界"的动作需要它。
   prims.furnace.stop = (context, checkpoint) => cleanFurnaceOnStop(bot, context, checkpoint);
@@ -2008,5 +2138,15 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     }
     return prims.placeBlock(args, context);
   };
+  // 三个脚本的断点续做与有序停机：现场在世界里，resume 先读世界再继续。
+  prims.BuildNetherPortal.resume = (args, context, checkpoint) =>
+    buildNetherPortal(bot, context, Number(args.radius ?? 8), checkpoint as PortalCheckpoint);
+  prims.BuildNetherPortal.stop = (_context, checkpoint) => stopNetherPortal(bot, checkpoint as PortalCheckpoint);
+  prims.FindFortress.resume = (args, context, checkpoint) =>
+    findFortress(bot, context, args, checkpoint as FortressCheckpoint);
+  prims.FindFortress.stop = (_context, checkpoint) => stopFindFortress(bot, checkpoint as FortressCheckpoint);
+  prims.TradeWithPiglin.resume = (args, context, checkpoint) =>
+    tradeWithPiglin(bot, context, args, checkpoint as TradeCheckpoint);
+  prims.TradeWithPiglin.stop = (_context, checkpoint) => stopTradeWithPiglin(bot, checkpoint as TradeCheckpoint);
   return prims;
 }

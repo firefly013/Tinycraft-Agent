@@ -22,6 +22,7 @@ import type { Logger } from './log.ts';
 import { runnerTools } from './loop.ts';
 import { Runner } from './runner.ts';
 import { openRuntime } from './runtime.ts';
+import { projectRulesMessage } from './project_rules.ts';
 
 const MAX_CHAT_CHARS = 256;
 
@@ -45,6 +46,8 @@ export interface GoalStore {
 
 export interface BodyWithReflex extends Body {
   snapshot(): string;
+  /** 查询已加载区块里的最近方块；不占身体。 */
+  locateBlock?: (name: string, radius: number) => string;
   /** 每轮现拍一张（base64 JPEG）；返回 null 就只给文本。 */
   captureBase64?: () => Promise<string | null>;
   /** 反射执行体；不给就只跑模型在环（v0）。 */
@@ -82,6 +85,8 @@ export interface BaselineOptions {
   /** 身体。必须能出每轮快照；有反射的话顺便提供执行体。 */
   body: BodyWithReflex;
   systemPrompt: string;
+  /** 项目规范根目录；给了就每轮重新读取 AGENTS.md/CLAUDE.md 并附在请求末尾。 */
+  projectRoot?: string;
   goal: GoalStore;
   /** 把一句话发到游戏公聊（模型正文自动公聊用）。 */
   say: (text: string) => void;
@@ -193,7 +198,9 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
       if (message.stopReason === 'error' || message.errorMessage != null) return undefined;
       const text = Array.isArray(message.content)
         ? message.content
-            .filter((part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string')
+            .filter(
+              (part): part is { type: 'text'; text: string } => part?.type === 'text' && typeof part.text === 'string',
+            )
             .map((part) => part.text)
             .join('\n')
         : typeof message.content === 'string'
@@ -231,6 +238,9 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.thinkingLevel == null ? {} : { thinkingLevel: options.thinkingLevel }),
     storage: options.storage,
     systemPrompt: () => options.systemPrompt,
+    // 规范文件每轮重新读：人改了文件，下一轮请求立刻生效。
+    // 放在 system 段（缓存前缀）而不是 tail；tail 只留每轮必变的世界快照。
+    rules: options.projectRoot == null ? undefined : () => projectRulesMessage(options.projectRoot ?? ''),
     tail: () => options.body.snapshot(),
     ...(options.body.captureBase64 == null ? {} : { image: options.body.captureBase64 }),
     tools,
@@ -245,6 +255,13 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
         ? []
         : loggingHooks({
             logger: options.logger,
+            state: () => {
+              try {
+                return { snapshot: options.body.snapshot() };
+              } catch {
+                return {};
+              }
+            },
             requestLog: createRequestLog({
               dir: options.logger.dir,
               tools: () => [
@@ -260,8 +277,7 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
   if (saved != null && saved.goal != null) options.goal.value = saved.goal;
 
   const bodyReflex = options.body.reflex;
-  const runReflex =
-    bodyReflex == null ? undefined : (name: string, signal: AbortSignal) => bodyReflex(name, signal);
+  const runReflex = bodyReflex == null ? undefined : (name: string, signal: AbortSignal) => bodyReflex(name, signal);
 
   runner = new Runner({
     tools: declared,
@@ -305,6 +321,15 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
             ListBlueprints: (args: Record<string, unknown>) =>
               options.building!.list(args.query == null ? undefined : String(args.query)),
           }),
+      findBlock: (args: Record<string, unknown>) => {
+        const name = String(args.name ?? '')
+          .replace(/^minecraft:/, '')
+          .trim();
+        if (name === '') return 'findBlock 需要方块 id，例如 nether_bricks / spawner';
+        const raw = args.radius == null ? 64 : Math.floor(Number(args.radius));
+        const radius = Number.isFinite(raw) ? Math.max(8, Math.min(128, raw)) : 64;
+        return options.body.locateBlock?.(name, radius) ?? '身体还没准备好，等一下再查';
+      },
       Finish: () => ({ text: '本轮结束：没有动作。等下一次事件或定时唤醒再继续。', terminate: true }),
       Stop: () => runner?.stop() ?? '还没准备好',
       UpdateGoal: async (args) => {

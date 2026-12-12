@@ -49,7 +49,8 @@ export function describeError(error: unknown): string {
 
 /** 保留原值；只有不能 JSON 序列化时才退成明确文本。 */
 function serializable(value: unknown): unknown {
-  if (value == null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string') return value;
+  if (value == null || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'string')
+    return value;
   try {
     JSON.stringify(value);
     return value;
@@ -196,6 +197,11 @@ export function createRequestLog(options: RequestLogOptions): RequestLog {
 export interface LoggingHooksOptions {
   logger: Logger;
   requestLog: RequestLog;
+  /**
+   * 每轮请求终态附带的现场快照（身体/位置/背包/环境）。
+   * 事后还原“它当时看到什么、拿着什么、在哪”靠这一条，不靠猜。
+   */
+  state?: () => Record<string, unknown>;
 }
 
 /** provider 终态与上下文压缩的日志 hooks；不改变请求内容。 */
@@ -210,12 +216,16 @@ export function loggingHooks(options: LoggingHooksOptions): HookRegistration[] {
       },
       afterResponse: (message) => {
         const failed = message.stopReason === 'error' || message.errorMessage != null;
+        const state = options.state?.() ?? {};
         const data: Record<string, unknown> = {
+          ...state,
           provider: message.provider,
           model: message.model,
           stopReason: message.stopReason,
           inputTokens: message.usage?.input ?? null,
           outputTokens: message.usage?.output ?? null,
+          cacheReadTokens: message.usage?.cacheRead ?? null,
+          cacheWriteTokens: message.usage?.cacheWrite ?? null,
           totalTokens: message.usage?.totalTokens ?? null,
           error: message.errorMessage ?? null,
           content: Array.isArray(message.content) ? message.content.map((part) => part.type) : typeof message.content,

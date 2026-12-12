@@ -5,8 +5,9 @@
  * revision 和最近一次交付。元数据用临时文件 + rename 原子写入。
  */
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readMeta } from './meta.ts';
 
 /**
  * 会话生命周期：运行中 → 待审 / 失败 / 取消；待审可被打回（回到运行中）或被接受。
@@ -80,12 +81,10 @@ export function createBuildSession(root: string, input: { blueprintId: string; b
 
 /** 读会话 meta；目录不存在或 meta 损坏都返回 null。 */
 export function readBuildSession(root: string, sessionId: string): BuildSessionMeta | null {
-  try {
-    const meta = JSON.parse(readFileSync(metaPath(root, sessionId), 'utf8')) as BuildSessionMeta;
-    return meta.sessionId === sessionId && typeof meta.blueprintId === 'string' ? meta : null;
-  } catch {
-    return null;
-  }
+  return readMeta<BuildSessionMeta>(metaPath(root, sessionId), (value): value is BuildSessionMeta => {
+    const candidate = value as { sessionId?: unknown; blueprintId?: unknown } | null;
+    return candidate?.sessionId === sessionId && typeof candidate.blueprintId === 'string';
+  });
 }
 
 /** 原子写 meta（临时文件 + rename），并刷新 `updatedAt`。 */

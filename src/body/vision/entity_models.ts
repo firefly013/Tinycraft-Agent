@@ -12,6 +12,17 @@ const require = createRequire(import.meta.url);
 /** 需要换成 player 骨架的实体：它们本来就是玩家模型。 */
 const COMPATIBLE_GEOMETRY = ['zombie', 'husk', 'drowned', 'zombie_villager'];
 
+/**
+ * viewer 的 entities.json 缺这些常见实体，`new Entity()` 会抛错并 console.log，
+ * 屏幕上退回品红方块、日志被刷屏。借一个形状相近的现有模型补上。
+ */
+const FALLBACK_MODELS: Readonly<Record<string, string>> = {
+  axolotl: 'tropical_fish',
+  glow_squid: 'squid',
+  item: 'egg',
+  falling_block: 'slime',
+};
+
 /** 把已知坏掉的实体模型换成 player 骨架；返回被替换的名字。 */
 export function patchViewerEntityModels(): string[] {
   try {
@@ -23,6 +34,13 @@ export function patchViewerEntityModels(): string[] {
       const model = models[name];
       if (model == null || model.geometry === player) continue;
       model.geometry = JSON.parse(JSON.stringify(player));
+      patched.push(name);
+    }
+    for (const [name, base] of Object.entries(FALLBACK_MODELS)) {
+      if (models[name] != null) continue;
+      const source = models[base];
+      if (source == null) continue;
+      models[name] = JSON.parse(JSON.stringify(source));
       patched.push(name);
     }
     return patched;

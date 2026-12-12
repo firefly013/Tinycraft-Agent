@@ -112,9 +112,9 @@ test('尾巴带图：有截图时作为 image part 附在请求里', async () =>
       return fauxAssistantMessage('收到');
     },
   ]);
-  await (await runtime.conversation.submit({ type: 'input', content: '你好' }, BACKGROUND_CONTEXT)).wait(
-    BACKGROUND_CONTEXT,
-  );
+  await (
+    await runtime.conversation.submit({ type: 'input', content: '你好' }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
 
   assert.ok(Array.isArray(last.content), '有图时 content 应该是消息数组');
   const image = last.content.find((part: { type: string }) => part.type === 'image');
@@ -157,7 +157,9 @@ test('L2 写入：不唤醒模型，但下一次请求看得到', async () => {
   const deps = createIntakeDeps(runtime.conversation);
 
   faux.setResponses([fauxAssistantMessage('第一轮完成')]);
-  await (await runtime.conversation.submit({ type: 'input', content: '开始' }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  await (
+    await runtime.conversation.submit({ type: 'input', content: '开始' }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
   assert.equal(faux.state.callCount, 1);
 
   await deps.write([], '背包里多了 3 个圆石');
@@ -169,7 +171,9 @@ test('L2 写入：不唤醒模型，但下一次请求看得到', async () => {
       return fauxAssistantMessage('收到');
     },
   ]);
-  await (await runtime.conversation.submit({ type: 'input', content: '继续' }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  await (
+    await runtime.conversation.submit({ type: 'input', content: '继续' }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
   assert.equal(faux.state.callCount, 2);
   await runtime.close();
 });
@@ -194,7 +198,6 @@ test('端到端：模型调工具 → 控制面 → 身体 → 结果回模型 �
     {
       name: 'mineBlock',
       description: '挖一格方块',
-      mode: 'sync',
       action: true,
       params: { x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } },
     },
@@ -220,10 +223,7 @@ test('端到端：模型调工具 → 控制面 → 身体 → 结果回模型 �
   faux.setResponses([
     fauxAssistantMessage([fauxToolCall('mineBlock', { x: 1, y: 2, z: 3 })], { stopReason: 'toolUse' }),
     (context) => {
-      assert.ok(
-        JSON.stringify(context.messages).includes('挖掉了 (1,2,3)'),
-        '工具结果应回到模型上下文',
-      );
+      assert.ok(JSON.stringify(context.messages).includes('挖掉了 (1,2,3)'), '工具结果应回到模型上下文');
       return fauxAssistantMessage('挖完了，还挖吗？');
     },
   ]);

@@ -5,6 +5,18 @@
  * （此时 block 没有 position），所以这里只按名字扫，坐标拿到后再补名字。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { compassOf } from '../shared/live_state.ts';
+
+const COMPASS_ZH: Readonly<Record<string, string>> = {
+  N: '北',
+  NE: '东北',
+  E: '东',
+  SE: '东南',
+  S: '南',
+  SW: '西南',
+  W: '西',
+  NW: '西北',
+};
 
 /** 方块 id 别名：同一类矿的深板岩变体。 */
 const ORE_ALIASES: Readonly<Record<string, readonly string[]>> = {
@@ -31,7 +43,9 @@ export function nearestBlocks(bot: any, name: string, count: number, radius = 32
   const ids = blockIds(bot, name);
   if (ids.length === 0) return [];
   const positions = bot.findBlocks({ matching: ids, maxDistance: radius, count });
-  return positions.map((pos: { x: number; y: number; z: number }) => bot.blockAt(pos)).filter((block: any) => block != null);
+  return positions
+    .map((pos: { x: number; y: number; z: number }) => bot.blockAt(pos))
+    .filter((block: any) => block != null);
 }
 
 /**
@@ -112,4 +126,45 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number): any[
     .slice(0, count)
     .map((item) => bot.blockAt(item.position))
     .filter((block: any) => block != null);
+}
+
+/** 这个方块名是否在注册表/别名表里；未知名字要和“没找到”分开报。 */
+export function blockKnown(bot: any, name: string): boolean {
+  const key = String(name ?? '')
+    .replace(/^minecraft:/, '')
+    .trim();
+  if (key === '') return false;
+  const names = ORE_ALIASES[key] ?? [key];
+  return names.some((item) => bot.registry?.blocksByName?.[item]?.id != null);
+}
+
+/** 已加载区块里最近的 1 个目标方块；没有就 null。 */
+export function findNearestBlock(bot: any, name: string, radius = 64): any | null {
+  const key = String(name ?? '')
+    .replace(/^minecraft:/, '')
+    .trim();
+  if (!blockKnown(bot, key)) return null;
+  return nearestBlocks(bot, key, 1, Math.max(1, Math.floor(radius)))[0] ?? null;
+}
+
+/** 给模型看的查询回执：坐标/距离/方向；不移动。 */
+export function describeFindBlock(bot: any, name: string, radius = 64): string {
+  const key = String(name ?? '')
+    .replace(/^minecraft:/, '')
+    .trim();
+  if (key === '') return 'findBlock 需要方块 id，例如 nether_bricks / spawner';
+  if (!blockKnown(bot, key)) return `没有叫 ${key} 的方块（检查名字，例如 nether_bricks / spawner）`;
+  const r = Math.max(1, Math.floor(radius));
+  const block = findNearestBlock(bot, key, r);
+  if (block == null) return `半径 ${r} 内已加载区块没有 ${key}；先 goTo 换一块区域再查`;
+  const pos = bot.entity?.position;
+  if (pos == null)
+    return `找到了 ${key} 在 (${block.position.x}, ${block.position.y}, ${block.position.z})，但还没有自己的位置`;
+  const dx = block.position.x + 0.5 - pos.x;
+  const dy = block.position.y + 0.5 - pos.y;
+  const dz = block.position.z + 0.5 - pos.z;
+  const distance = Math.hypot(dx, dy, dz);
+  const vertical = dy > 2 ? '，在上方' : dy < -2 ? '，在下方' : '';
+  const direction = COMPASS_ZH[compassOf(dx, dz)] ?? compassOf(dx, dz);
+  return `最近 ${key}：(${block.position.x}, ${block.position.y}, ${block.position.z})，距离 ${distance.toFixed(1)} 格，方向 ${direction}${vertical}`;
 }

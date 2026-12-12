@@ -5,12 +5,8 @@
  *   调用立刻 accepted 并**结束本轮 run**（`terminate`），完成/失败以 L3 Tool
  *   事件回来再叫醒模型。没有 terminate 的话，框架会在回执之后再问模型一次，
  *   模型只能在一个信息为零的回合里轮询或重发——这是撞锁的来源。
- * `mode` 只保留给历史声明/查询工具，动作路径不再区分 sync/async。
- *
- * 续做策略是声明上的数据；控制面只存不透明检查点，不认识工具。
+ * 续做策略由身体侧的 resume 钩子决定；控制面只存不透明检查点，不认识工具。
  */
-
-export type ToolMode = 'sync' | 'async';
 
 /** 一次工具调用的结果：给模型看的文本 + 是否就此结束本轮。 */
 export interface ToolOutcome {
@@ -26,8 +22,6 @@ export interface ToolOutcome {
   terminate?: boolean;
 }
 
-/** 续做方式由身体侧登记 `resume` 钩子决定，声明里不再写策略。 */
-
 export interface ToolParam {
   type: 'string' | 'int' | 'float' | 'boolean';
   description?: string;
@@ -37,7 +31,6 @@ export interface ToolParam {
 export interface ToolDeclaration {
   name: string;
   description: string;
-  mode: ToolMode;
   /** 动作类要占身体通道；查询类不占。 */
   action: boolean;
   params?: Record<string, ToolParam>;
@@ -48,9 +41,7 @@ export interface ValidationIssue {
   message: string;
 }
 
-export type Validation =
-  | { ok: true; args: Record<string, unknown> }
-  | { ok: false; issues: ValidationIssue[] };
+export type Validation = { ok: true; args: Record<string, unknown> } | { ok: false; issues: ValidationIssue[] };
 
 /**
  * 只校验输入，不裁决意图。

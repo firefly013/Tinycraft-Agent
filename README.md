@@ -4,7 +4,7 @@
 
 **一个极简、可观察的 Minecraft Agent**
 
-*一个动作一轮 · 身体与大脑分离 · 工具即边界*
+_一个动作一轮 · 身体与大脑分离 · 工具即边界_
 
 <a href="https://github.com/firefly013/Tinycraft-Agent/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/firefly013/Tinycraft-Agent?style=flat-square&logo=github"></a>
 <a href="https://github.com/firefly013/Tinycraft-Agent/network/members"><img alt="GitHub forks" src="https://img.shields.io/github/forks/firefly013/Tinycraft-Agent?style=flat-square&logo=github"></a>
@@ -43,9 +43,9 @@ Tinycraft-Agent 把自由度收得很小：**工具面最小、控制流显式�
 
 一个跑在真实 Minecraft Java 服务器上的最小 agent：
 
-- **工具面最小**：11 个动作原语 + 3 个流程工具；配置了 `mc-build` 后再多 8 个建筑工具。模型能做的事，就是它看到的。
+- **工具面最小**：15 个动作原语 + 4 个本地/查询工具；配置了 `mc-build` 后再多 8 个建筑工具。模型能做的事，就是它看到的。
 - **控制面显式**：谁在动身体、结果是否过期、被打断的动作怎么续做，全部落在一台纯函数状态机里，而不是散落在 prompt 和 `try/catch` 中。
-- **反射与模型解耦**：落地水、自动战斗、低血进食、空闲拾取由身体自己处理，不唤醒模型（但会在上下文里留一条记录），也不靠模型"记得"。
+- **反射与模型解耦**：落地水、自动战斗、打不过时的逃跑、低血进食、空闲拾取由身体自己处理，不唤醒模型（但会在上下文里留一条记录），也不靠模型"记得"。
 - **会盖房子**：主模型派单、完整审稿、打回或接受；子模型按持久 Session ID 持续修改，身体负责施工。
 - **一切可观察**：每次控制面转移、每次请求、每条工具回执都有结构化日志与轨迹。
 
@@ -63,20 +63,20 @@ Tinycraft-Agent 把自由度收得很小：**工具面最小、控制流显式�
 
 四层各管一件事：
 
-| 层 | 位置 | 职责 | 关键点 |
-|---|---|---|---|
-| 大脑 | `src/agent` | 供应商装配、Runner、会话 | 一次只发一个动作；模型只看到快照和工具 |
-| 控制面 | `src/core` | 谁可以动身体 | `epoch` / `body` / `pendingResume`，纯函数、无 I/O |
-| 身体 | `src/body` | mineflayer 会话、工具原语、反射、快照 | 工具只校验输入，不裁决意图 |
-| 世界 | Minecraft | Java 服务器 | 通过 mineflayer 协议连接，离线/正版均可 |
+| 层     | 位置        | 职责                                  | 关键点                                             |
+| ------ | ----------- | ------------------------------------- | -------------------------------------------------- |
+| 大脑   | `src/agent` | 供应商装配、Runner、会话              | 一次只发一个动作；模型只看到快照和工具             |
+| 控制面 | `src/core`  | 谁可以动身体                          | `epoch` / `body` / `pendingResume`，纯函数、无 I/O |
+| 身体   | `src/body`  | mineflayer 会话、工具原语、反射、快照 | 工具只校验输入，不裁决意图                         |
+| 世界   | Minecraft   | Java 服务器                           | 通过 mineflayer 协议连接，离线/正版均可            |
 
 ### 控制面：三条转移
 
 ```ts
 interface ControlState {
-  epoch: number;                        // 回执是否过期
-  body: BodyLock | null;                // 谁在动身体（模型动作带 resumable）
-  pendingResume: PendingResume | null;  // 被打断的动作 + 检查点
+  epoch: number; // 回执是否过期
+  body: BodyLock | null; // 谁在动身体（模型动作带 resumable）
+  pendingResume: PendingResume | null; // 被打断的动作 + 检查点
 }
 ```
 
@@ -86,50 +86,56 @@ interface ControlState {
 
 ### 反射：不唤醒模型的自动层
 
-| 反射 | 优先级 | 行为 |
-|---|---|---|
-| 落地水 | 40（不可打断） | 下落超过 3.6 格且背包有水桶时自动放水 |
-| 自动战斗 | 30 | 同层目标；可被更高优先级打断 |
-| 低血进食 | 20 | 血量低且背包有食物时自动吃 |
-| 空闲拾取 | 10 | 只在身体空闲时工作，模型一发动作就让位 |
+| 反射     | 优先级         | 行为                                                                           |
+| -------- | -------------- | ------------------------------------------------------------------------------ |
+| 落地垫   | 40（不可打断） | 下落超过 3.6 格时按背包选水/细雪/蛛网/船/干草等；水在下界自动禁用              |
+| 逃跑     | 35             | 判打不过时按“怪物最少、避开液体”的方向持续撤，直到每只怪都超出其跟随距离 ×1.25 |
+| 自动战斗 | 30             | 同层目标；可被更高优先级打断                                                   |
+| 低血进食 | 20             | 血量低且背包有食物时自动吃（4 秒节流，吃完继续；饥饿 ≤6 时先吃再跑）           |
+| 空闲拾取 | 10             | 只在身体空闲时工作，模型一发动作就让位                                         |
 
 反射触发是 **L5 静默事件**：不唤醒模型，但会作为一条记录写进上下文，下一次请求能看到。
 
 ## 工具面
 
-11 个动作工具 + 3 个流程工具：
+15 个动作工具 + 4 个本地/查询工具：
 
-| 工具 | 作用 | 续做 |
-|---|---|:--:|
-| `goTo` | 走到坐标（可挖、可垫、可上下竖井） | 支持 |
-| `mineBlock` | 挖指定坐标，带液体/不可破坏保护 | 支持 |
-| `collectBlock` | 收集指定方块 N 个 | 检查点 |
-| `placeBlock` | 在坐标放方块 | 支持 |
-| `placeHere` | 跳起垫高 | 检查点 |
-| `container` | 打开箱子/熔炉，取放物品 | — |
-| `useBlock` | 右键工作台/熔炉/床等 | 支持 |
-| `craft` | 按配方合成 | — |
-| `furnace` | 熔炼/取出 | 检查点 |
-| `attack` | 攻击实体 | 支持 |
-| `inventory` | 装备/丢弃/吃 | — |
-| `Stop` | 有序停机：先让动作收尾再停 | — |
-| `UpdateGoal` | 更新当前目标 | — |
-| `Finish` | 本轮没有动作 | — |
+| 工具                | 作用                                              |   续做   |
+| ------------------- | ------------------------------------------------- | :------: |
+| `goTo`              | 走到坐标（可挖、可垫、可上下竖井）                |   支持   |
+| `mineBlock`         | 挖指定坐标，带液体/不可破坏保护                   |   支持   |
+| `collectBlock`      | 收集指定方块 N 个                                 |  检查点  |
+| `placeBlock`        | 在坐标放方块                                      |   支持   |
+| `placeHere`         | 跳起垫高                                          |  检查点  |
+| `container`         | 打开箱子/熔炉，取放物品                           |    —     |
+| `useBlock`          | 右键工作台/熔炉/床等                              |   支持   |
+| `craft`             | 按配方合成                                        |    —     |
+| `furnace`           | 熔炼/取出                                         |  检查点  |
+| `attack`            | 攻击实体                                          |   支持   |
+| `useEntity`         | 右键实体（上船/矿车等）；交易用 `TradeWithPiglin` |    —     |
+| `inventory`         | 装备/丢弃/吃                                      |    —     |
+| `findBlock`         | 查询已加载区块最近的方块（坐标/距离/方向）        |    —     |
+| `BuildNetherPortal` | 自动选址、浇筑、点亮并进入下界（单用途脚本）      | 断点续做 |
+| `FindFortress`      | 下界直线搜索要塞/刷怪笼/烈焰人并报告              | 断点续做 |
+| `TradeWithPiglin`   | 重复以物易物直到目标物品或金锭耗尽                | 断点续做 |
+| `Stop`              | 有序停机：先让动作收尾再停                        |    —     |
+| `UpdateGoal`        | 更新当前目标                                      |    —     |
+| `Finish`            | 本轮没有动作                                      |    —     |
 
 执行契约：占身体的工具立刻返回 `accepted`；完成/失败通过事件回报。
 
 ### 建筑（可选，需要外部 `mc-build`）
 
-| 工具 | 作用 |
-|---|---|
-| `DesignBuild` | 派一个子模型设计建筑，返回稳定 `sessionId` |
-| `ReviewBuild` | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG；可追加任意 `preview` 参数看细节 |
-| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision |
-| `AcceptBuild` | 接受当前 revision |
-| `BuildAt` | 把蓝图建到指定原点；有 op 自动用 `/fill`，没 op 逐块放置，`mode` 可强制 |
-| `UndoBuild` | 按施工前的现场快照还原 |
-| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记 |
-| `CancelDesign` | 取消一个正在跑的子模型会话，不影响身体 |
+| 工具             | 作用                                                                                     |
+| ---------------- | ---------------------------------------------------------------------------------------- |
+| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                               |
+| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG；可追加任意 `preview` 参数看细节 |
+| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                              |
+| `AcceptBuild`    | 接受当前 revision                                                                        |
+| `BuildAt`        | 把蓝图建到指定原点；有 op 自动用 `/fill`，没 op 逐块放置，`mode` 可强制                  |
+| `UndoBuild`      | 按施工前的现场快照还原                                                                   |
+| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记                                               |
+| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                   |
 
 设计任务不占身体、可以并发，`Stop` 不会停它们。每个子模型会话写入 SQLite，交付后关闭运行时；主模型可按 Session ID 重新唤醒。完整流程见 [建筑](#建筑)。
 
@@ -137,7 +143,7 @@ interface ControlState {
 
 ![子模型设计的小屋](https://cdn.jsdelivr.net/gh/firefly013/Tinycraft-Agent@main/assets/building.png)
 
-*上面这座 7×8×7、154 格的小屋，是子模型自己写脚本、编译、看图、改到 SELFCHECK 通过后交出来的；图是 `mc-build` 的 `main` 视角，顶部是渲染器的自检栏。*
+_上面这座 7×8×7、154 格的小屋，是子模型自己写脚本、编译、看图、改到 SELFCHECK 通过后交出来的；图是 `mc-build` 的 `main` 视角，顶部是渲染器的自检栏。_
 
 主模型负责派单、审稿和施工，子模型负责设计：
 
@@ -159,6 +165,16 @@ interface ControlState {
 
 启用：克隆 [mc-build](https://github.com/firefly013/mc-build)，设 `MC_BUILD_DIR=/path/to/mc-build`
 （或写进 `bot.json` 的 `build.mcBuildDir`）。没配置时这 8 个工具不会出现在工具表里。
+
+## 下界
+
+Roadmap 的下界链路是一条可复现的端到端能力：备料 → `BuildNetherPortal` → `FindFortress` → 烈焰棒/烈焰粉 → `TradeWithPiglin` → 末影之眼 → 返回主世界。
+
+- 三个脚本是明确授权的单用途例外：`BuildNetherPortal`（建门/点亮/进入）、`FindFortress`（直线搜索/报告）、`TradeWithPiglin`（重复交易/拾取）。它们不互相吞并，也不顺手挖矿/打怪。
+- 建门优先用 10 块黑曜石直接摆框（另需打火石 + 6 个土/圆石做顶层脚手架）；没有黑曜石时用 10 个岩浆桶 + 1 个水桶 + 打火石 + ≥80 个土/圆石搭槽位模具浇筑。工具自动选址/点亮/进门，不负责找岩浆或合成桶。
+- 找要塞用 `FindFortress`；现代 1.16+ 是 432×432 区域抽样，没有方向捷径。它停在 16 格外报告，模型决定是否进入。
+- 交易只验收猪灵以物易物（末影珍珠 2.13%/次，2–4 个/次）；`TradeWithPiglin` 会先确保穿金装备，不攻击猪灵、不开旁边的容器。
+- 死亡后重生事件会带死亡维度；是否回收掉落物由模型决定。下界水会蒸发，落地水反射自动禁用；床在下界会爆炸。
 
 ## 安全边界
 
@@ -204,11 +220,7 @@ server-port=25565
 difficulty=peaceful
 ```
 
-视觉依赖 `canvas` / `gl` 的原生二进制；装不上或不需要时：
-
-```bash
-VISION=0 BOT=alice npm start
-```
+视觉是**强制依赖**：`prismarine-viewer` / `three` / `node-canvas-webgl` 与实体贴图资产缺一不可；缺失时启动直接失败，不再提供关闭开关。
 
 ## 配置
 
@@ -220,7 +232,6 @@ VISION=0 BOT=alice npm start
   "model": "deepseek-flash",
   "thinking": "off",
   "mc": { "host": "127.0.0.1", "port": 25565, "username": "Alice", "auth": "offline" },
-  "vision": true,
   "combat": true,
   "toolChat": true,
   "build": { "mcBuildDir": "C:/path/to/mc-build" }
@@ -231,24 +242,23 @@ VISION=0 BOT=alice npm start
 
 常用环境变量（完整列表见 `src/main.ts`）：
 
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `MC_HOST` | `127.0.0.1` | 服务器地址 |
-| `MC_PORT` | 必填 | 服务器端口 |
-| `MC_VERSION` | 自动 | 例如 `1.21.4` |
-| `MC_USERNAME` | `BaselineBot` | 游戏内名字 |
-| `BOT` | 同 `MC_USERNAME` | 使用哪个 `bots/<name>/` |
-| `MODEL_PROVIDER` / `MODEL_ID` | `deepseek` / `deepseek-flash` | 默认模型 |
-| `THINKING` | `off` | `off` / `low` / `high` / `max` |
-| `DEEPSEEK_API_KEY` | — | DeepSeek API key |
-| `VISION` | 开 | `0` 关闭截图 |
-| `COMBAT` | 开 | `0` 关闭自动战斗 |
-| `ADMIN_PORT` | 关 | 本机 HTTP 管理口（只绑 `127.0.0.1`） |
-| `TRACE` | 关 | `1` 打印控制面每次转移 |
-| `TOKEN_BUDGET` | `30000000` | 单会话 token 上限，`0` = 不限 |
-| `MC_BUILD_DIR` | — | `mc-build` 仓库路径；配了才启用建筑工具 |
-| `TOOLS` | 全部 | 只把列出的工具交给模型 |
-| `SNAPSHOT` | 全量 | `small` = 精简快照 |
+| 变量                          | 默认                          | 说明                                                 |
+| ----------------------------- | ----------------------------- | ---------------------------------------------------- |
+| `MC_HOST`                     | `127.0.0.1`                   | 服务器地址                                           |
+| `MC_PORT`                     | 必填                          | 服务器端口                                           |
+| `MC_VERSION`                  | 自动                          | 例如 `1.21.4`                                        |
+| `MC_USERNAME`                 | `BaselineBot`                 | 游戏内名字                                           |
+| `BOT`                         | 同 `MC_USERNAME`              | 使用哪个 `bots/<name>/`                              |
+| `MODEL_PROVIDER` / `MODEL_ID` | `deepseek` / `deepseek-flash` | 默认模型                                             |
+| `THINKING`                    | `off`                         | `off` / `low` / `high` / `max`                       |
+| `DEEPSEEK_API_KEY`            | —                             | DeepSeek API key                                     |
+| `COMBAT`                      | 开                            | `0` 关闭自动战斗                                     |
+| `ADMIN_PORT`                  | 关                            | 本机 HTTP 管理口（只绑 `127.0.0.1`）                 |
+| `TRACE`                       | 关                            | `1` 打印控制面每次转移                               |
+| `TOKEN_BUDGET`                | `0`                           | 单会话 token 上限；默认 `0` = 不限（只统计、不硬停） |
+| `MC_BUILD_DIR`                | —                             | `mc-build` 仓库路径；配了才启用建筑工具              |
+| `TOOLS`                       | 全部                          | 只把列出的工具交给模型                               |
+| `SNAPSHOT`                    | 全量                          | `small` = 精简快照                                   |
 
 工具回执、文件读取、shell 输出、日志字段、感知明细和施工报告都完整返回，不做长度截断；Minecraft 聊天只做 256 字符无损分块。
 
@@ -266,6 +276,8 @@ src/core/         事件分级、控制面、反射仲裁、轨迹（不认识�
 src/shared/       工具声明、参数校验、LiveState 结构与渲染
 src/agent/        pi-durable 装配、Runner、会话与日志
 src/body/         工具对应的身体实现、mineflayer 原语、反射、每轮快照
+src/body/portal.ts / fortress.ts / trade.ts  下界三个单用途脚本
+src/body/hazards.ts / landing.ts             有害方块表、落地垫表
 src/body/vision/  截图管线（prismarine-viewer + GL）
 src/prompts.ts    系统提示词与全部工具说明
 providers/        供应商配置（一个供应商一个 JSON）
@@ -278,10 +290,15 @@ tests/            测试（node --test 直接跑 TypeScript）
 
 ```bash
 npm run check   # tsc --noEmit + node --test
-npm run smoke   # 连接真实服务器跑一轮，验证端到端
+npm run smoke   # 假 body + 假模型：控制面「accepted → 抢占 → 检查点续做 → 完成」链路，不连服务器
 npm run smoke:build   # 建筑端到端：编译 → 命令施工 → 撤销 → 真实放置（需要 mc-build 与 op 用户名）
 npm run smoke:design  # 架构师端到端：真实模型 + 真实 mc-build，不连服务器
+npm run smoke:portal  # 真机：给材料，跑一次 BuildNetherPortal，断言点亮并进入下界
+npm run smoke:mlg     # 真机：逐项给落地垫物品，从高台落下，记录是否放成/是否活下来
+SMOKE_FRESH=1 npm run smoke:nether  # 固定种子、空背包、无作弊，真实模型跑完整下界链路（长跑，不进 CI）
 ```
+
+`smoke:portal` / `smoke:mlg` / `smoke:nether` 需要服务器开 RCON：`RCON_PORT`（默认 25575）、`RCON_PASSWORD`（默认 `tinycraft`）。`smoke:nether` 还要求一个全新世界（固定 `level-seed`、`allow-cheats=false`、玩家不是 op、`keepInventory=false`、`difficulty=easy/normal`、`allow-nether=true`）；`SMOKE_FRESH=1` 会先删掉该 bot 的会话库，避免继承上一轮的目标与历史。
 
 测试覆盖控制面纯函数、工具参数校验、反射仲裁、快照渲染和每个原语的错误分支。没有 mock 整个世界的"集成测试"——那类测试在这里只会骗自己。
 
@@ -302,7 +319,7 @@ npm run smoke:design  # 架构师端到端：真实模型 + 真实 mc-build，�
 - [x] 控制面 / 反射 / 检查点续做
 - [x] 挖掘安全边界：液体、不可破坏方块、间接流动
 - [x] 建筑：子模型设计蓝图，身体逐块施工（可撤销）
-- [ ] 下界：传送门浇筑、烈焰棒、猪灵交易
+- [x] 下界：传送门浇筑、烈焰棒、猪灵交易
 - [ ] 末地：要塞定位、末影龙
 - [ ] 录一段完整通关视频
 

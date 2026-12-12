@@ -10,7 +10,8 @@ import { dirname } from 'node:path';
 import { GenerationTask, hook } from '@earendil-works/pi-durable';
 import type { HookRegistration } from '@earendil-works/pi-durable';
 
-export const DEFAULT_TOKEN_BUDGET = 30_000_000;
+/** 默认不设预算：0 = 只统计、不硬停（用户明确要求默认无预算）。 */
+export const DEFAULT_TOKEN_BUDGET = 0;
 
 export interface TokenBudgetState {
   used: number;
@@ -79,9 +80,10 @@ export function createTokenBudget(options: TokenBudgetOptions): TokenBudget {
   // limit = 0 表示不限：只统计用量，不做硬停。
   const limit = options.limit == null ? DEFAULT_TOKEN_BUDGET : Math.max(0, Math.floor(options.limit));
   const previous = readState(options.statePath);
-  const state: TokenBudgetState = previous == null
-    ? { used: 0, limit, updatedAt: Date.now(), exhausted: false }
-    : { ...previous, limit, updatedAt: Date.now() };
+  const state: TokenBudgetState =
+    previous == null
+      ? { used: 0, limit, updatedAt: Date.now(), exhausted: false }
+      : { ...previous, limit, updatedAt: Date.now() };
   state.exhausted = limit > 0 && state.used >= state.limit;
   writeState(options.statePath, state);
 
