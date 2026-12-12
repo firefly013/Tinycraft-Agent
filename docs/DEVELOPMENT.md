@@ -36,7 +36,8 @@ npm install-scripts approve canvas gl protobufjs @google/genai
   - `OPENCODE_API_KEY`、`MODEL_PROVIDER=opencode-go`、`MODEL_ID=deepseek-v4.1-flash`
   - `MC_HOST` / `MC_PORT` / `MC_USERNAME`
 - `providers/<id>.json`：一个供应商一个文件，`module` 指向 `pi-ai` 的 provider 或仓库内代码。
-- `bots/<name>/bot.json`（gitignore）：这个 Bot 引用哪个 provider/model、MC 连接、vision/combat 等。
+- `bots/<name>/bot.json`（不进主分支）：这个 Bot 引用哪个 provider/model、MC 连接、vision/combat 等。
+  运行数据（`bots/`、`state/`）用 `scripts/sync-data.sh` 同步到私有仓 `data` 分支，只保留最新一份。
 
 运行：`npm start`。真机冒烟需要开放局域网端口的 Minecraft 世界。
 
