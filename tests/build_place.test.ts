@@ -66,7 +66,15 @@ function makeOps(initial: Record<string, string>, inventory: Record<string, numb
     },
     stop: () => {},
   };
-  return { ops, cells, calls, fail: () => (failPlace = true), failNext: (count: number) => { failNext = count; } };
+  return {
+    ops,
+    cells,
+    calls,
+    fail: () => (failPlace = true),
+    failNext: (count: number) => {
+      failNext = count;
+    },
+  };
 }
 
 function setup(plan: EmitPlan, world: Record<string, string>, inventory: Record<string, number> = { stone: 99 }) {
@@ -98,7 +106,7 @@ function setup(plan: EmitPlan, world: Record<string, string>, inventory: Record<
     fake,
     checkpoints,
     build: (args: Record<string, unknown> = {}) =>
-      primitives.BuildAt({ blueprint: 'tower', x: 0, y: 0, z: 0, ...args }, context),
+      primitives.BuildAt({ blueprint: 'tower', x: 0, y: 0, z: 0, mode: 'place', ...args }, context),
     resume: (checkpoint: unknown) =>
       primitives.BuildAt.resume!({ blueprint: 'tower', x: 0, y: 0, z: 0 }, context, checkpoint),
     undo: (args: Record<string, unknown> = {}) => primitives.UndoBuild({ blueprint: 'tower', ...args }, context),
@@ -181,11 +189,18 @@ test('真实执行器：失败明细超过 8 条时全部返回', async () => {
 
 test('真实执行器：续做从检查点的步骤继续，不重放前面的', async () => {
   const blocks = Array.from({ length: 3 }, (_, i) => ({ x: i, y: 1, z: 0, state: 'minecraft:stone' }));
-  const world: Record<string, string> = { '0,0,0': 'minecraft:stone', '1,0,0': 'minecraft:stone', '2,0,0': 'minecraft:stone' };
+  const world: Record<string, string> = {
+    '0,0,0': 'minecraft:stone',
+    '1,0,0': 'minecraft:stone',
+    '2,0,0': 'minecraft:stone',
+  };
   const env = setup(planOfBlocks(blocks), world);
   const text = await env.resume({ mode: 'place', index: 2 });
   assert.match(text, /放置 1/);
-  assert.deepEqual(env.fake.calls.filter((call) => call.startsWith('place')), ['place 2,1,0']);
+  assert.deepEqual(
+    env.fake.calls.filter((call) => call.startsWith('place')),
+    ['place 2,1,0'],
+  );
   env.cleanup();
 });
 

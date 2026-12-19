@@ -4,6 +4,8 @@
  * 用法：node scripts/monitor.ts --port 39002 [--interval 2000] [--stuck 600]
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { actionTiming, nextLogStart } from './poll.ts';
+import type { CurrentAction } from '../src/agent/runner.ts';
 
 const args = process.argv.slice(2);
 /** 读 `--name value` 参数；缺失用 fallback。 */
@@ -22,7 +24,7 @@ const logFile = `${logDir}/monitor.log`;
 interface Status {
   uptimeSec: number;
   describe: string;
-  action: string | null;
+  action: CurrentAction | null;
   vision: string;
   budget: { used: number; limit: number } | null;
 }
@@ -77,9 +79,7 @@ const parseLine = (raw: string): string | null => {
   }
 };
 
-let lastSeen = '';
-let lastAction = 'idle';
-let lastActionAt = Date.now();
+let lastLine: number | null = null;
 let lastStopAt = 0;
 let polls = 0;
 let stops = 0;
@@ -93,36 +93,49 @@ const tick = async (): Promise<void> => {
     return;
   }
   polls += 1;
-  const action = status.action ?? 'idle';
-  if (action !== lastAction) {
-    lastAction = action;
-    lastActionAt = Date.now();
-  }
-  const held = Math.round((Date.now() - lastActionAt) / 1000);
+  // 时长由服务器侧 startedAt 直算；旧实现拿展示全串做变化检测，串里「已经 X.X 秒」
+  // 每 100ms 在变 → held 恒≈0 → 卡死检测永不触发。结构化后这条链路消失。
+  const timing = actionTiming(status.action, Date.now());
   const budget =
-    status.budget == null ? 'budget=?' : `used=${status.budget.used.toLocaleString('en-US')}/${status.budget.limit.toLocaleString('en-US')}`;
-  out(`[${stamp()}] ${status.describe}${status.action == null ? '' : ` | ${status.action} (${held}s)`} | ${budget} | up=${status.uptimeSec}s`);
+    status.budget == null
+      ? 'budget=?'
+      : `used=${status.budget.used.toLocaleString('en-US')}/${status.budget.limit.toLocaleString('en-US')}`;
+  const actionPart =
+    status.action == null
+      ? ''
+      : ` | ${timing.name}（${status.action.by === 'reflex' ? '反射' : '工具'}，${timing.heldSec}s）`;
+  out(`[${stamp()}] ${status.describe}${actionPart} | ${budget} | up=${status.uptimeSec}s`);
 
-  const logs = await getJson<{ lines: string[] }>('/logs?tail=200');
+  const logs = await getJson<{ lines: string[]; startLine: number }>('/logs?tail=200');
   if (logs != null) {
-    const lines = logs.lines ?? [];
-    const start = lastSeen === '' ? Math.max(0, lines.length - 3) : Math.max(0, lines.indexOf(lastSeen) + 1);
-    for (let index = start; index < lines.length; index += 1) {
-      const raw = lines[index] ?? '';
-      lastSeen = raw;
-      const text = parseLine(raw);
-      if (text != null) out(text);
+    if (!Number.isFinite(logs.startLine)) {
+      // 错误不悄悄溜走：老版本 agent 没有 startLine，跳过并明说，不装作正常。
+      out(`[${stamp()}] ⚠ /logs 未带 startLine（agent 版本不匹配？），本轮日志跳过`);
+    } else {
+      const lines = logs.lines ?? [];
+      // 增量定位按绝对行号（L6）：旧实现 indexOf 整行内容，重复行会重放/跳过。
+      const start = nextLogStart(lastLine, { lines, startLine: logs.startLine });
+      for (let index = start; index < lines.length; index += 1) {
+        lastLine = logs.startLine + index;
+        const text = parseLine(lines[index] ?? '');
+        if (text != null) out(text);
+      }
     }
   }
 
   // 外部控制器兜底：动作持续超过阈值还在跑 → Stop（动作自己的硬上限是 8 分钟）。
-  if (status.action != null && held > stuckSec && Date.now() - lastStopAt > 60_000) {
+  if (timing.busy && timing.heldSec > stuckSec && Date.now() - lastStopAt > 60_000) {
     lastStopAt = Date.now();
     stops += 1;
-    out(`[${stamp()}] ⚠ 动作卡了 ${held}s：POST /stop`);
+    out(`[${stamp()}] ⚠ 动作卡了 ${timing.heldSec}s：POST /stop`);
     await post('/stop');
   }
-  if (!budgetWarned && status.budget != null && status.budget.limit > 0 && status.budget.used / status.budget.limit > 0.9) {
+  if (
+    !budgetWarned &&
+    status.budget != null &&
+    status.budget.limit > 0 &&
+    status.budget.used / status.budget.limit > 0.9
+  ) {
     budgetWarned = true;
     out(`[${stamp()}] ⚠ token 预算已用 ${((status.budget.used / status.budget.limit) * 100).toFixed(1)}%`);
   }

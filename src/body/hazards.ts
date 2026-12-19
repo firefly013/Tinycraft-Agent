@@ -6,6 +6,8 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
+import { stripNamespace } from './items.ts';
+
 export type LiquidKind = 'water' | 'lava';
 
 export interface HazardSpec {
@@ -34,15 +36,8 @@ export const HAZARDS: Readonly<Record<string, HazardSpec>> = Object.freeze({
   pointed_dripstone: { avoidPath: true, label: '滴水石锥' },
 });
 
-/** 去掉命名空间；未知名字返回空串。 */
-export function hazardName(value: unknown): string {
-  if (typeof value === 'string') return value.replace(/^minecraft:/, '');
-  const name = (value as { name?: unknown } | null)?.name;
-  return typeof name === 'string' ? name.replace(/^minecraft:/, '') : '';
-}
-
 export function hazardOf(value: unknown): HazardSpec | null {
-  return HAZARDS[hazardName(value)] ?? null;
+  return HAZARDS[stripNamespace(value)] ?? null;
 }
 
 /** 只有会流动的水/岩浆算液体；其他有害方块不算。 */
@@ -51,8 +46,8 @@ export function liquidKind(value: unknown): LiquidKind | null {
   if (spec?.liquid != null) return spec.liquid;
   // 注册表里没列出的模组液体：保留旧的 block.liquid 兜底，但认不出种类。
   const block = value as { liquid?: unknown; name?: unknown } | null;
-  if (block?.liquid === true && typeof block.name === 'string') {
-    const name = block.name.replace(/^minecraft:/, '');
+  if (block?.liquid === true) {
+    const name = stripNamespace(block.name);
     if (name.includes('water')) return 'water';
     if (name.includes('lava')) return 'lava';
   }
@@ -75,6 +70,6 @@ export function pathfinderAvoidNames(): readonly string[] {
  * 细雪、船等非水垫具不受影响，调用方只在水桶选择时用这个判断。
  */
 export function waterEvaporatesIn(dimension: unknown): boolean {
-  const text = typeof dimension === 'string' ? dimension.replace(/^minecraft:/, '') : '';
+  const text = stripNamespace(dimension);
   return text === 'the_nether' || text === 'nether';
 }

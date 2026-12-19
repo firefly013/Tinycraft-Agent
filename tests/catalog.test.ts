@@ -3,10 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CATALOG, TOOL_BY_NAME } from '../src/body/catalog.ts';
 import { TOOL_TEXT } from '../src/prompts.ts';
+import { checkArgs } from '../src/shared/tools.ts';
 
-test('工具面是 27 个，名字唯一', () => {
-  assert.equal(CATALOG.length, 27);
-  assert.equal(new Set(CATALOG.map((tool) => tool.name)).size, 27);
+test('工具面是 29 个，名字唯一', () => {
+  assert.equal(CATALOG.length, 29);
+  assert.equal(new Set(CATALOG.map((tool) => tool.name)).size, 29);
   assert.ok(TOOL_BY_NAME.has('ReviewBuild'));
   assert.ok(TOOL_BY_NAME.has('SendToSubagent'));
   assert.ok(TOOL_BY_NAME.has('AcceptBuild'));
@@ -30,14 +31,100 @@ test('工具说明全部来自 src/prompts.ts（改文案只改那一个文件�
 
 test('身体原语与大脑工具分得开', () => {
   const bodyTools = CATALOG.filter((tool) => tool.action);
-  assert.equal(bodyTools.length, 17);
+  assert.equal(bodyTools.length, 19);
   const localTools = CATALOG.filter((tool) => !tool.action);
   assert.equal(localTools.length, 10);
   // 占身体的动作与本地查询分得开。
   assert.equal(TOOL_BY_NAME.get('inventory')?.action, true);
   assert.equal(TOOL_BY_NAME.get('mineBlock')?.action, true);
+  assert.equal(TOOL_BY_NAME.get('moveItem')?.action, true);
+  assert.equal(TOOL_BY_NAME.get('inspectItem')?.action, true);
   assert.equal(TOOL_BY_NAME.get('BuildAt')?.action, true);
   assert.equal(TOOL_BY_NAME.get('DesignBuild')?.action, false);
+});
+
+test('prompts 与 catalog 的参数集合完全一致（文案承诺的参数，schema 必须放行）', () => {
+  for (const tool of CATALOG) {
+    const textKeys = Object.keys(TOOL_TEXT[tool.name]?.params ?? {}).sort();
+    const catalogKeys = Object.keys(tool.params ?? {})
+      .filter((key) => key !== 'descriptions')
+      .sort();
+    assert.deepEqual(
+      textKeys,
+      catalogKeys,
+      `${tool.name} 参数漂移：文案 ${textKeys.join(',')} ≠ schema ${catalogKeys.join(',')}`,
+    );
+  }
+});
+
+test('槽位/物品物理工具的参数契约：只有槽位地址形态，旧按名参数已删除', () => {
+  const paramSets: ReadonlyArray<readonly [string, readonly string[]]> = [
+    ['inventory', ['count', 'descriptions', 'op', 'slot']],
+    ['container', ['coords', 'descriptions', 'op']],
+    ['furnace', ['coords', 'descriptions', 'fuel', 'input', 'op', 'to']],
+    ['moveItem', ['coords', 'count', 'descriptions', 'from', 'op', 'to']],
+    ['inspectItem', ['coords', 'descriptions', 'slot']],
+  ];
+  for (const [name, expected] of paramSets) {
+    const tool = TOOL_BY_NAME.get(name);
+    assert.ok(tool != null, `${name} 不存在`);
+    assert.deepEqual(
+      Object.keys(tool.params ?? {}).sort(),
+      [...expected].sort(),
+      `${name} 参数集合漂移：期望 ${expected.join(',')}，实际 ${Object.keys(tool.params ?? {}).join(',')}`,
+    );
+  }
+  // placeBlock/placeHere：slot 是必填的字符串槽位地址。
+  for (const name of ['placeBlock', 'placeHere']) {
+    const slot = TOOL_BY_NAME.get(name)?.params?.slot;
+    assert.ok(slot != null, `${name} 缺 slot 参数`);
+    assert.equal(slot.type, 'string');
+    assert.equal(slot.optional, undefined, `${name} 的 slot 必须必填`);
+  }
+});
+
+test('checkArgs 拒绝旧按名参数：container 的 items/type、furnace 的 items/slot', () => {
+  const rejects = (name: string, args: Record<string, unknown>, oldParams: readonly string[]): void => {
+    const tool = TOOL_BY_NAME.get(name);
+    assert.ok(tool != null);
+    const result = checkArgs(tool, args);
+    assert.equal(result.ok, false, `${name} 应拒绝 ${oldParams.join('/')}`);
+    const issues = result.ok === false ? result.issues : [];
+    for (const key of oldParams) {
+      assert.ok(
+        issues.some((issue) => issue.path === key && issue.message === '没有这个参数'),
+        `${name} 没有拒绝旧参数 ${key}`,
+      );
+    }
+  };
+  rejects('container', { op: 'loot', items: 'iron_ingot:5', type: 'minecraft:chest', descriptions: '测试' }, [
+    'items',
+    'type',
+  ]);
+  rejects('furnace', { op: 'smelt', items: 'coal:1', slot: 'fuel', descriptions: '测试' }, ['items', 'slot']);
+});
+
+test('槽位/物品物理工具全部占身体：action 必为 true', () => {
+  for (const name of ['moveItem', 'inventory', 'container', 'furnace', 'placeBlock', 'placeHere', 'inspectItem']) {
+    assert.equal(TOOL_BY_NAME.get(name)?.action, true, `${name} 必须 action: true`);
+  }
+});
+
+test('inventory 回归：item 参数已删除，slot 为必填的字符串槽位地址', () => {
+  const inventory = TOOL_BY_NAME.get('inventory');
+  assert.ok(inventory != null);
+  // 按名调用：item 不再是参数，且缺必填 slot——schema 必须拒绝。
+  const byName = checkArgs(inventory, { op: 'equip', item: 'diamond_sword', descriptions: '测试' });
+  assert.equal(byName.ok, false);
+  const issues = byName.ok === false ? byName.issues : [];
+  assert.ok(issues.some((issue) => issue.path === 'item' && issue.message === '没有这个参数'));
+  assert.ok(issues.some((issue) => issue.path === 'slot' && issue.message === '缺少必填参数'));
+  // slot 为字符串地址可通过。
+  const bySlot = checkArgs(inventory, { op: 'equip', slot: 'inv:28', descriptions: '测试' });
+  assert.ok(bySlot.ok === true, JSON.stringify(bySlot.ok === false ? bySlot.issues : bySlot));
+  // 旧的整数槽位号不再被接受。
+  const numeric = checkArgs(inventory, { op: 'discard', slot: 28, count: 1, descriptions: '测试' });
+  assert.equal(numeric.ok, false);
 });
 
 test('每个工具都有必填的 descriptions（解释这次调用干什么）', () => {

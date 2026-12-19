@@ -72,7 +72,16 @@ export interface BuildPlanOptions {
 }
 
 const AIR = new Set(['minecraft:air', 'air', 'minecraft:cave_air', 'minecraft:void_air']);
-const LIQUID = new Set(['minecraft:water', 'water', 'minecraft:lava', 'lava']);
+const LIQUID = new Set([
+  'minecraft:water',
+  'water',
+  'minecraft:flowing_water',
+  'flowing_water',
+  'minecraft:lava',
+  'lava',
+  'minecraft:flowing_lava',
+  'flowing_lava',
+]);
 
 /** 状态串是不是空气（含 cave_air / void_air，带不带命名空间都认）。 */
 export function isAirState(state: string): boolean {
@@ -108,9 +117,9 @@ export function satisfiesState(actual: string, target: string): boolean {
 
 /** 墙面/挂墙变体：物品和方块不同名，这里只列真实会遇到的。 */
 const ITEM_ALIASES: Readonly<Record<string, string>> = {
-  'redstone_wall_torch': 'redstone_torch',
-  'soul_wall_torch': 'soul_torch',
-  'wall_torch': 'torch',
+  redstone_wall_torch: 'redstone_torch',
+  soul_wall_torch: 'soul_torch',
+  wall_torch: 'torch',
 };
 
 /** 方块状态串 → 物品 id（去掉命名空间与属性）。 */
@@ -161,13 +170,19 @@ export function planBuild(blocks: readonly EmitBlock[], options: BuildPlanOption
       continue;
     }
     if (!AIR.has(current.state) && !diggable(current)) {
-      skipped.push({ x: block.x, y: block.y, z: block.z, state: block.state, reason: `现有方块不可挖：${current.state}` });
+      skipped.push({
+        x: block.x,
+        y: block.y,
+        z: block.z,
+        state: block.state,
+        reason: `现有方块不可挖：${current.state}`,
+      });
       continue;
     }
 
-    const faceIndex = NEIGHBORS.map((delta) => options.world.at(block.x + delta.x, block.y + delta.y, block.z + delta.z)).findIndex(
-      (cell) => cell != null && cell.solid,
-    );
+    const faceIndex = NEIGHBORS.map((delta) =>
+      options.world.at(block.x + delta.x, block.y + delta.y, block.z + delta.z),
+    ).findIndex((cell) => cell != null && cell.solid);
     if (faceIndex < 0) {
       skipped.push({ x: block.x, y: block.y, z: block.z, state: block.state, reason: '没有可依附的实心面' });
       continue;

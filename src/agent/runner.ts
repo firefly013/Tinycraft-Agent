@@ -6,7 +6,7 @@
  * 动作工具统一契约（旧项目的标准）：
  *   调用 → 控制面 claim → 立刻返回 accepted（后台跑）
  *        → 完成/失败 → 一条 L3 Tool 事件送回模型
- * 同一动作重复下发 → accepted“已经在做”，不重复执行、不排队；
+ * 同一动作重复下发 → “已在跑（N 秒）”，不重复执行、不排队；
  * 别的动作占着身体 → 直接回 busy（不排队，排队会制造第二遍执行）。
  *
  * 被反射抢占：
@@ -41,6 +41,14 @@ const delay = (ms: number): Promise<void> =>
 /** 单次动作执行的硬上限。旧项目是 8.5 分钟；先对齐到 8 分钟。 */
 export const ACTION_HARD_TIMEOUT_MS = 8 * 60_000;
 
+/** 当前动作（结构化）：真源是 state.body；actionSummary() 只是它的快照展示投影。 */
+export interface CurrentAction {
+  name: string;
+  by: 'model' | 'reflex';
+  /** 毫秒时间戳（Date.now 口径）；消费方用它直算动作时长。 */
+  startedAt: number;
+}
+
 export interface RunnerOptions {
   tools: readonly ToolDeclaration[];
   body: Body;
@@ -51,8 +59,21 @@ export interface RunnerOptions {
   runReflex?: (name: string, signal: AbortSignal) => Promise<void>;
   /** 每次模型工具调用开始时回调（用于在聊天框里逐条打印）。 */
   onToolCall?: (name: string, args: Record<string, unknown>) => void;
+  /**
+   * 反射武装了但这次没跑（已在跑 / 让给更高优先级）：观测出口，装配层接落日志。
+   * 这是反射触发频率的观测盲区——enter 事件有、控制面 trace 没有，不落就永远说不清
+   * "这个反射是没人武装，还是武装了总被占着"。
+   */
+  onReflexBlocked?: (spec: ReflexSpec, reason: string) => void;
+  /**
+   * 事件落盘观测出口：每条进入装配线的事件都过一次（notify 是单点）。
+   * tool.done、design.* 都从这里走——它们不经过身体的 onEvent，曾经绕过落盘（B7/B8）。
+   */
+  onEventLog?: (event: LogEvent) => void;
   /** 不占身体、也不进身体的动作：Finish / Stop / UpdateGoal；可以返回 terminate 来结束本轮。 */
-  localTools?: Readonly<Record<string, (args: Record<string, unknown>) => string | ToolOutcome | Promise<string | ToolOutcome>>>;
+  localTools?: Readonly<
+    Record<string, (args: Record<string, unknown>) => string | ToolOutcome | Promise<string | ToolOutcome>>
+  >;
   /** 每条控制面转移的回调（TRACE=1 时接到日志）。 */
   onTrace?: (note: TraceNote) => void;
   now?: () => number;
@@ -89,6 +110,8 @@ export class Runner {
   private readonly reflexes: readonly ReflexSpec[];
   private readonly runReflexImpl: ((name: string, signal: AbortSignal) => Promise<void>) | null;
   private readonly onToolCall: ((name: string, args: Record<string, unknown>) => void) | null;
+  private readonly onEventLog: ((event: LogEvent) => void) | null;
+  private readonly onReflexBlocked: ((spec: ReflexSpec, reason: string) => void) | null;
   private readonly localTools: Readonly<
     Record<string, (args: Record<string, unknown>) => string | ToolOutcome | Promise<string | ToolOutcome>>
   >;
@@ -112,6 +135,8 @@ export class Runner {
     this.reflexes = options.reflexes ?? [];
     this.runReflexImpl = options.runReflex ?? null;
     this.onToolCall = options.onToolCall ?? null;
+    this.onEventLog = options.onEventLog ?? null;
+    this.onReflexBlocked = options.onReflexBlocked ?? null;
     this.localTools = options.localTools ?? {};
     this.onTrace = options.onTrace ?? null;
     this.nowMs = options.now ?? Date.now;
@@ -135,7 +160,7 @@ export class Runner {
     // descriptions 是“这次调用要干什么”的解释：有就必须是真话，空字符串不接受。
     const intent = checked.args.descriptions;
     if (intent !== undefined && (typeof intent !== 'string' || intent.trim() === '')) {
-      return { text: '参数不对：descriptions 不能为空，用一句话说明这次调用是为了干什么。' };
+      return { text: '参数不对：descriptions 不能为空。' };
     }
 
     // 本地工具（Finish / Stop / UpdateGoal）不占身体：同步立即返回，结果模型现在就要用。
@@ -156,7 +181,8 @@ export class Runner {
     if (holder != null && holder.by === 'model' && holder.name === name) {
       const seconds = Math.max(0, Math.round((this.nowMs() - holder.startedAt) / 1000));
       return {
-        text: `accepted：${name} 已经在跑（已经 ${seconds} 秒），不重复执行；完成会用 Tool 事件回报。`,
+        // 与“Accepted”可区分：重复下发不是新接受；秒数是唯一增量信息（没被重启）。
+        text: `已在跑（${seconds} 秒）`,
         terminate: true,
       };
     }
@@ -207,8 +233,10 @@ export class Runner {
     call.settled = this.runAndDeliver(call);
     // **terminate**：命令已下达、身体在跑，模型该睡——完成事件会再叫醒它。
     // 不 terminate 的话框架会立刻再问一次，模型只能在一个信息为零的回合里轮询。
+    // 回执只承载“被接受”这一个事实：工具名模型刚发过、callId 无人消费、
+    // 后台机制 SYSTEM_PROMPT 已写——复述=0 信息量，每轮白烧上下文。
     return {
-      text: `accepted：${name}（${call.callId} 已在后台开始；完成后会用 Tool 事件回报）`,
+      text: 'Accepted',
       terminate: true,
     };
   }
@@ -218,8 +246,13 @@ export class Runner {
     return (await this.tool(name, args)).text;
   }
 
-  /** 一条事件进来：先给反射层（它可能抢占），再投递（L5 写记录、不唤醒）。 */
+  /** 一条事件进来：先落日志（单点），再给反射层（它可能抢占），最后投递（L5 写记录、不唤醒）。 */
   notify(event: LogEvent): void {
+    try {
+      this.onEventLog?.(event);
+    } catch {
+      // 落盘失败不能打死事件链：日志是观测，不是投递的一部分。
+    }
     // 身体没了：正在跑的动作和反射都必须停，锁不能留着。
     if (event.type === 'system.disconnected') {
       this.cancelActive();
@@ -230,7 +263,16 @@ export class Runner {
     if (event.type === 'system.reconnected') {
       // 重连事件本身照常进投递；动作状态由后续工具调用重新认领。
     }
-    const verdict = selectReflex(this.reflexes, event.type, this.activeReflex());
+    const verdict = selectReflex(this.reflexes, event, this.activeReflex());
+    // 武装了但跑不了：落观测（例行 ignore 不落——那是投递的事，不是观测的事）。
+    // 观测钩子不能打死事件链。
+    if (verdict.kind === 'blocked') {
+      try {
+        this.onReflexBlocked?.(verdict.spec, verdict.reason);
+      } catch {
+        // 吞掉：观测失败不影响投递。
+      }
+    }
     // 停机清理期间不放反射进来：清理要独占身体，抢进来就是两只手抢同一副身体。
     if (verdict.kind === 'run' && !this.stopping) this.startReflex(verdict.spec);
     // 静默事件不唤醒模型，但会写进上下文：模型下一轮能看到反射做过什么。
@@ -302,11 +344,14 @@ export class Runner {
       const text = await stop.call(
         this.body,
         call.tool,
-        { signal: controller.signal, checkpoint: () => {} },
+        // 清理是反射来源：绕过观察守卫，直接收拾动作留下的现场。
+        { signal: controller.signal, checkpoint: () => {}, origin: 'reflex' },
         checkpoint,
       );
       if (!controller.signal.aborted) return typeof text === 'string' ? text : '';
-      return typeof text === 'string' && text !== '' ? `${text}（清理超时，可能没收拾干净）` : '清理超时，现场没收拾干净';
+      return typeof text === 'string' && text !== ''
+        ? `${text}（清理超时，可能没收拾干净）`
+        : '清理超时，现场没收拾干净';
     } catch (error: unknown) {
       return `清理失败：${error instanceof Error ? error.message : String(error)}`;
     } finally {
@@ -354,6 +399,12 @@ export class Runner {
     return `${body.name}（${body.by === 'reflex' ? '反射' : '工具'}，已经 ${seconds} 秒）`;
   }
 
+  /** 结构化当前动作：admin 口与外部控制器判忙闲的唯一来源；null = 空闲。 */
+  currentAction(): CurrentAction | null {
+    const body = this.state.body;
+    return body == null ? null : { name: body.name, by: body.by, startedAt: body.startedAt };
+  }
+
   private reduce(input: Input) {
     const reduction = reduceControl(this.state, input, this.nowMs());
     this.state = reduction.state;
@@ -391,6 +442,7 @@ export class Runner {
   private context(call: ActiveCall, attempt: number): ActionContext {
     return {
       signal: call.controller.signal,
+      origin: 'model',
       checkpoint: (value: unknown) => {
         // 过期执行的进度不能写进新一轮：attempt 也必须是当前这次。
         if (this.active !== call || call.attempt !== attempt) return;
@@ -438,6 +490,7 @@ export class Runner {
   private deliverToolDone(call: ActiveCall, text: string): void {
     this.notify({
       type: 'tool.done',
+      phase: 'point',
       kind: 'Tool',
       level: 3,
       payload: { tool: call.tool, callId: call.callId },
@@ -451,7 +504,10 @@ export class Runner {
     if (text == null) return; // 被抢占，等续做；或已被 Stop/断线
     if (this.active !== call) return;
     this.active = null;
-    this.deliverToolDone(call, call.timedOut ? `动作超过 ${Math.round(ACTION_HARD_TIMEOUT_MS / 60_000)} 分钟，已强制中止` : text);
+    this.deliverToolDone(
+      call,
+      call.timedOut ? `动作超过 ${Math.round(ACTION_HARD_TIMEOUT_MS / 60_000)} 分钟，已强制中止` : text,
+    );
   }
 
   private async execute(call: ActiveCall): Promise<string | null> {
@@ -461,12 +517,7 @@ export class Runner {
       const result =
         call.resuming && typeof this.body.resume === 'function'
           ? {
-              text: await this.body.resume(
-                call.tool,
-                call.args,
-                this.context(call, attempt),
-                call.resumeFrom,
-              ),
+              text: await this.body.resume(call.tool, call.args, this.context(call, attempt), call.resumeFrom),
             }
           : await this.body.execute(call.tool, call.args, this.context(call, attempt));
       if (call.interrupted || call.attempt !== attempt) return null;

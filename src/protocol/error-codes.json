@@ -1,0 +1,10 @@
+[
+  { "code": -32700, "name": "parseError", "meaning": "JSON 无法解析" },
+  { "code": -32600, "name": "invalidRequest", "meaning": "请求对象不是有效的 JSON-RPC 2.0 Request" },
+  { "code": -32601, "name": "methodNotFound", "meaning": "方法不存在或不可用" },
+  { "code": -32602, "name": "invalidParams", "meaning": "无效的方法参数" },
+  { "code": -32603, "name": "internalError", "meaning": "内部 JSON-RPC 错误" },
+  { "code": -32002, "name": "notInitialized", "meaning": "握手完成前调用了协议能力" },
+  { "code": -32010, "name": "bodyBusy", "meaning": "身体被其他持有者占用" },
+  { "code": -32011, "name": "duplicateAction", "meaning": "同一动作被重复下发" }
+]

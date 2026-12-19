@@ -78,8 +78,7 @@ export interface BuildSummary {
 }
 
 export type BuildOutcome =
-  | { ok: true; summary: BuildSummary; json: BuildJson }
-  | { ok: false; code: number; stdout: string; stderr: string };
+  { ok: true; summary: BuildSummary; json: BuildJson } | { ok: false; code: number; stdout: string; stderr: string };
 
 /** 计划里的一个方块；坐标是世界坐标，`state` 是完整状态串。 */
 export interface EmitBlock {
@@ -90,12 +89,21 @@ export interface EmitBlock {
   entity?: string;
 }
 
+/** 一条施工命令：text 原样发送；state/region 是命令模式世界校验的结构化依据（消费者不解析命令文本）。 */
+export interface EmitCommand {
+  text: string;
+  /** 目标方块状态（与 blocks[].state 同构）。 */
+  state: string;
+  /** 该命令覆盖的世界坐标范围（含端点）；setblock 的 x1==x2、y1==y2、z1==z2。 */
+  region: { x1: number; y1: number; z1: number; x2: number; y2: number; z2: number };
+}
+
 /** `mc-build emit --json` 的施工计划：命令模式与逐块模式共用同一份方块清单。 */
 export interface EmitPlan {
   size: { x: number; y: number; z: number };
   origin: { x: number; y: number; z: number };
-  /** `/fill` / `/setblock` 命令序列（命令模式用）。 */
-  commands: string[];
+  /** 命令序列（命令模式用）：text 原样发送，state/region 供世界校验。 */
+  commands: EmitCommand[];
   /** 逐块放置清单（place 模式与撤销快照用）。 */
   blocks: EmitBlock[];
   stats: {

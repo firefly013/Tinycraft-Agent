@@ -2,10 +2,19 @@
  * TradeWithPiglin：重复“手持金锭 → 右键猪灵 → 等掉落 → 拾取”，直到目标数量或金锭耗尽。
  *
  * 只做以物易物，不攻击猪灵、不开猪灵旁边的容器、不挖金矿。
+ * 目标物品先过 resolveItem 校验：给了空名/未知名就直接报错，不静默回退默认值；
+ * args.item 与 checkpoint.target 都没有才用默认目标。
  * 前置必须有一件金装备，否则猪灵会敌对；没有就尝试从背包装备，仍没有就拒绝。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import type { ActionContext } from '../shared/body.ts';
+import {
+  countInventoryByName,
+  findInventoryItemByName,
+  inventoryItems,
+  normalizeItemName,
+  resolveItem,
+} from './items.ts';
 import { pickupDrops } from './pickup.ts';
 
 export interface TradeCheckpoint {
@@ -31,30 +40,6 @@ const waitTicks = async (bot: any, ticks: number): Promise<void> => {
   }
 };
 
-function normalize(value: unknown): string {
-  if (typeof value === 'string') return value.replace(/^minecraft:/, '');
-  const name = (value as { name?: unknown } | null)?.name;
-  return typeof name === 'string' ? name.replace(/^minecraft:/, '') : '';
-}
-
-function items(bot: any): any[] {
-  try {
-    return (bot.inventory?.items?.() ?? []) as any[];
-  } catch {
-    return [];
-  }
-}
-
-function countItem(bot: any, names: readonly string[]): number {
-  return items(bot)
-    .filter((item) => names.includes(normalize(item?.name)))
-    .reduce((sum, item) => sum + Number(item?.count ?? 0), 0);
-}
-
-function findItem(bot: any, names: readonly string[]): any | null {
-  return items(bot).find((item) => names.includes(normalize(item?.name))) ?? null;
-}
-
 function isGoldArmor(name: string): boolean {
   return /^golden_(helmet|chestplate|leggings|boots)$/.test(name);
 }
@@ -70,7 +55,7 @@ function armorSlotFor(name: string): 'head' | 'torso' | 'legs' | 'feet' | null {
 function equippedGoldArmor(bot: any): boolean {
   try {
     const slots = (bot.inventory?.slots ?? []) as Array<{ name?: string } | null>;
-    return slots.slice(5, 9).some((item) => isGoldArmor(normalize(item?.name)));
+    return slots.slice(5, 9).some((item) => isGoldArmor(normalizeItemName(item?.name)));
   } catch {
     return false;
   }
@@ -78,9 +63,9 @@ function equippedGoldArmor(bot: any): boolean {
 
 async function ensureGoldArmor(bot: any): Promise<boolean> {
   if (equippedGoldArmor(bot)) return true;
-  const armor = items(bot).find((item) => isGoldArmor(normalize(item?.name))) ?? null;
+  const armor = inventoryItems(bot).find((item) => isGoldArmor(normalizeItemName(item?.name))) ?? null;
   if (armor == null) return false;
-  const slot = armorSlotFor(normalize(armor.name));
+  const slot = armorSlotFor(normalizeItemName(armor.name));
   if (slot == null) return false;
   try {
     await bot.equip(armor, slot);
@@ -116,11 +101,11 @@ function findPiglin(bot: any, radius: number): PiglinHit | null {
 }
 
 function targetCount(bot: any, target: string): number {
-  return countItem(bot, [target]);
+  return countInventoryByName(bot, [target]);
 }
 
 function goldCount(bot: any): number {
-  return countItem(bot, ['gold_ingot']);
+  return countInventoryByName(bot, ['gold_ingot']);
 }
 
 function dropNear(bot: any, position: { x: number; y: number; z: number }, radius = 8): boolean {
@@ -146,17 +131,27 @@ export async function tradeWithPiglin(
   args: Record<string, unknown>,
   checkpoint?: TradeCheckpoint,
 ): Promise<string> {
-  const target = normalize(args.item ?? checkpoint?.target ?? DEFAULT_TARGET) || DEFAULT_TARGET;
+  // 目标校验放在一切修改之前：给了名字就必须解析得了，空名/未知名直接报错，
+  // 不静默回退默认值——模型会以为自己在交易别的东西。两者都没给才用默认目标。
+  const rawTarget = args.item ?? checkpoint?.target;
+  let target: string;
+  if (rawTarget == null) {
+    target = DEFAULT_TARGET;
+  } else {
+    const resolved = resolveItem(bot, rawTarget);
+    if (!resolved.ok) return resolved.message;
+    target = resolved.name;
+  }
   const want = Math.max(1, Math.floor(Number(args.count ?? checkpoint?.count ?? 1)));
   const radius = Math.max(2, Math.min(32, Math.floor(Number(args.radius ?? DEFAULT_RADIUS))));
   const maxGoldRaw = Number(args.maxGold ?? Number.POSITIVE_INFINITY);
   const maxGold = Number.isFinite(maxGoldRaw) && maxGoldRaw > 0 ? Math.floor(maxGoldRaw) : Number.POSITIVE_INFINITY;
 
   if (!(await ensureGoldArmor(bot))) {
-    return '没有金装备：猪灵会敌对。先用 inventory 装备一件 golden_ 头盔/胸甲/护腿/靴子，再交易';
+    return '没有金装备：猪灵会敌对。';
   }
   let goldLeft = goldCount(bot);
-  if (goldLeft <= 0) return `背包没有 gold_ingot，交易不了；先去挖下界金矿或从其他途径拿金锭`;
+  if (goldLeft <= 0) return `背包没有 gold_ingot，交易不了。`;
   let got = Math.max(0, targetCount(bot, target));
   if (got >= want) return `已经拿到 ${got} 个 ${target}，不需要再交易`;
   const budget = Math.min(goldLeft, maxGold);
@@ -166,9 +161,9 @@ export async function tradeWithPiglin(
   while (!context.signal.aborted && barters < budget && got < want) {
     const piglin = findPiglin(bot, radius);
     if (piglin == null) {
-      return `附近 ${radius} 格没有成年猪灵；先 goTo 到猪灵附近再调用。已交易 ${barters} 次，拿到 ${got} 个 ${target}`;
+      return `附近 ${radius} 格没有成年猪灵。已交易 ${barters} 次，拿到 ${got} 个 ${target}`;
     }
-    const gold = findItem(bot, ['gold_ingot']);
+    const gold = findInventoryItemByName(bot, ['gold_ingot']);
     if (gold == null) break;
     try {
       await bot.equip(gold, 'hand');

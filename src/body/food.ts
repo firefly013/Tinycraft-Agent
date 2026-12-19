@@ -1,3 +1,5 @@
+import { normalizeItemName } from './items.ts';
+
 /** 能直接吃的东西。不在表里的不自动吃（蜂蜜瓶、迷之炖菜这类先不碰）。 */
 const FOODS: ReadonlySet<string> = new Set([
   'bread',
@@ -26,7 +28,7 @@ const FOODS: ReadonlySet<string> = new Set([
   'rabbit',
 ]);
 
-/** 去掉命名空间后查表；不在表里的东西不自动吃。 */
+/** 规范化物品名后查表（共享入口）；不在表里的东西不自动吃。 */
 export function isFood(name: string): boolean {
-  return FOODS.has(name.replace(/^minecraft:/, ''));
+  return FOODS.has(normalizeItemName(name));
 }

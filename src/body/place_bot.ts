@@ -5,6 +5,9 @@
  */
 import { createRequire } from 'node:module';
 import { satisfiesState } from './build_planner.ts';
+import { liquidKind } from './hazards.ts';
+import { digLiquidRisk } from './liquid_risk.ts';
+import { findInventoryItemByName, inventoryItems } from './items.ts';
 
 const require = createRequire(import.meta.url);
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => AnyVec };
@@ -93,15 +96,23 @@ export function createPlaceBot(bot: AnyBot): PlaceOps {
     },
     inventory() {
       const counts: Record<string, number> = {};
-      for (const item of bot.inventory.items()) counts[item.name] = (counts[item.name] ?? 0) + item.count;
+      for (const item of inventoryItems(bot)) counts[item.name] = (counts[item.name] ?? 0) + item.count;
       return counts;
     },
     async dig(pos) {
       const block = blockAt(pos);
-      if (block != null && block.boundingBox != null) await bot.dig(block, true);
+      if (block == null) return;
+      // 液体不是要清除的障碍：放置会取代水/岩浆，不用挖；挖它只会挂死。
+      if (liquidKind(block) != null) return;
+      if (String(block.boundingBox ?? '') === 'block') {
+        // 挖前一刻、人已就位：挖开会引液到身上就不挖——失败由调用方消化。
+        const risk = digLiquidRisk(bot, pos);
+        if (risk != null) throw new Error(risk.kind === 'lava' ? '挖开会引岩浆到身上' : '挖开会引水到身上');
+      }
+      if (block.boundingBox != null) await bot.dig(block, true);
     },
     async equip(item) {
-      const found = bot.inventory.items().find((entry: AnyBlock) => entry.name === item);
+      const found = findInventoryItemByName(bot, [item]);
       if (found == null) throw new Error(`背包里没有 ${item}`);
       await bot.equip(found, 'hand');
     },

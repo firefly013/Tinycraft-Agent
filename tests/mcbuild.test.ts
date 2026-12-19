@@ -8,7 +8,11 @@ import type { RunResult } from '../src/body/mcbuild.ts';
 const CHECKS = '/tmp/blueprint';
 const SCHEM = '/tmp/blueprint/plan.schem';
 
-function fakeRun(result: RunResult): { calls: string[][]; cwds: string[]; run: (argv: string[], cwd: string) => Promise<RunResult> } {
+function fakeRun(result: RunResult): {
+  calls: string[][];
+  cwds: string[];
+  run: (argv: string[], cwd: string) => Promise<RunResult>;
+} {
   const calls: string[][] = [];
   const cwds: string[] = [];
   return {
@@ -72,7 +76,13 @@ test('emit：默认不带 --clear-air，显式要求才带', async () => {
   const plan = {
     size: { x: 2, y: 1, z: 2 },
     origin: { x: 10, y: 20, z: 30 },
-    commands: ['/setblock 10 20 30 minecraft:stone replace'],
+    commands: [
+      {
+        text: '/setblock 10 20 30 minecraft:stone replace',
+        state: 'minecraft:stone',
+        region: { x1: 10, y1: 20, z1: 30, x2: 10, y2: 20, z2: 30 },
+      },
+    ],
     blocks: [{ x: 10, y: 20, z: 30, state: 'minecraft:stone' }],
     stats: {
       cells: 4,

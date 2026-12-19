@@ -71,8 +71,8 @@ test('Bot 配置：目录是身份，引用供应商模型，提示词/人设/�
     write(
       join(root, 'bots', 'alice', 'bot.json'),
       JSON.stringify({
-        provider: 'deepseek',
-        model: 'deepseek-flash',
+        provider: 'demo',
+        model: 'demo-model',
         systemPromptFile: 'prompt.md',
         initMessageFile: 'init.md',
         personaFile: 'persona.md',
@@ -87,8 +87,8 @@ test('Bot 配置：目录是身份，引用供应商模型，提示词/人设/�
 
     const bot = loadBot(root, 'alice');
     assert.equal(bot.dir, 'bots/alice');
-    assert.equal(bot.config.provider, 'deepseek');
-    assert.equal(bot.config.model, 'deepseek-flash');
+    assert.equal(bot.config.provider, 'demo');
+    assert.equal(bot.config.model, 'demo-model');
     assert.equal(bot.config.mc?.port, 25565);
     assert.equal(bot.config.thinking, 'off');
     assert.equal(readBotText(bot, 'prompt.md', root), '你是 Alice');
@@ -142,9 +142,10 @@ test('.env：解析 KEY=VALUE，环境变量优先不被覆盖', () => {
   }
 });
 
-test('思考等级：环境变量优先，默认 off，非法值报错', () => {
-  assert.equal(resolveThinkingLevel({}, undefined), 'off');
+test('思考等级：环境变量优先，默认 low，非法值报错', () => {
+  assert.equal(resolveThinkingLevel({}, undefined), 'low');
   assert.equal(resolveThinkingLevel({ thinking: 'high' }, undefined), 'high');
+  assert.equal(resolveThinkingLevel({}, 'off'), 'off', '显式 off 仍可关闭');
   assert.equal(resolveThinkingLevel({ thinking: 'high' }, 'low'), 'low', '环境变量优先');
   assert.throws(() => resolveThinkingLevel({}, 'turbo'), /无效的 thinking/);
 });

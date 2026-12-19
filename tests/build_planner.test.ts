@@ -61,6 +61,19 @@ test('不可挖的方块：跳过并说明原因', () => {
   assert.match(plan.skipped[0].reason, /不可挖/);
 });
 
+test('液体格：水与流动水都在规划层不可挖，跳过并说明原因', () => {
+  const water: WorldCell = { state: 'minecraft:water', solid: false };
+  const flowing: WorldCell = { state: 'minecraft:flowing_water', solid: false };
+  for (const current of [water, flowing]) {
+    const plan = planBuild([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }], {
+      world: airWorld({ '0,1,0': current }),
+      inventory: { stone: 1 },
+    });
+    assert.equal(plan.steps.length, 0, `${current.state} 不该生成步骤`);
+    assert.match(plan.skipped[0].reason, /不可挖/);
+  }
+});
+
 test('四周全是空气：没有依附面，跳过', () => {
   const plan = planBuild([{ x: 0, y: 5, z: 0, state: 'minecraft:stone' }], {
     world: airWorld(),

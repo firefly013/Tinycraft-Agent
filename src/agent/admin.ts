@@ -7,6 +7,7 @@
 import { createServer } from 'node:http';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import { readFileSync } from 'node:fs';
+import type { CurrentAction } from './runner.ts';
 
 export interface AdminOptions {
   /** 0 = 随机端口（测试用）。 */
@@ -15,7 +16,8 @@ export interface AdminOptions {
   token?: string;
   username: string;
   describe: () => string;
-  action: () => string | null;
+  /** 当前动作（结构化）；null = 空闲。忙闲判定看 null，展示文案不参与。 */
+  action: () => CurrentAction | null;
   /** 视觉状态（off / loading / on / failed）。 */
   vision: () => string;
   trace: () => readonly string[];
@@ -62,13 +64,16 @@ function readBody(request: IncomingMessage): Promise<string> {
   });
 }
 
-/** 读日志文件末尾若干行；文件不存在返回空数组。 */
-function tailLines(file: string, count?: number): string[] {
+/** 读日志文件末尾若干行；连同窗口首行的绝对行号一起返回——外部控制器用行号做增量定位，不再按行内容匹配（重复行会重放/跳过）。文件不存在返回空窗口。 */
+function tailWindow(file: string, count?: number): { lines: string[]; startLine: number } {
   try {
-    const lines = readFileSync(file, 'utf8').split('\n').filter((line) => line !== '');
-    return count == null ? lines : lines.slice(-Math.max(1, Math.floor(count)));
+    const all = readFileSync(file, 'utf8')
+      .split('\n')
+      .filter((line) => line !== '');
+    const lines = count == null ? all : all.slice(-Math.max(1, Math.floor(count)));
+    return { lines, startLine: all.length - lines.length };
   } catch {
-    return [];
+    return { lines: [], startLine: 0 };
   }
 }
 
@@ -103,7 +108,8 @@ export function startAdmin(options: AdminOptions): Promise<AdminServer> {
     if (request.method === 'GET' && url.pathname === '/logs') {
       const rawTail = url.searchParams.get('tail');
       const tail = rawTail == null ? undefined : Number(rawTail);
-      return { status: 200, json: { file: options.logFile, lines: tailLines(options.logFile, tail != null && Number.isFinite(tail) ? tail : undefined) } };
+      const logWindow = tailWindow(options.logFile, tail != null && Number.isFinite(tail) ? tail : undefined);
+      return { status: 200, json: { file: options.logFile, lines: logWindow.lines, startLine: logWindow.startLine } };
     }
 
     if (request.method === 'POST' && url.pathname === '/message') {

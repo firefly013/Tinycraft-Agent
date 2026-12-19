@@ -7,6 +7,7 @@
  */
 import { createRequire } from 'node:module';
 import { MOB_PROFILES, armorPoints, combatPower, mobProfilePower } from './combat.ts';
+import { readItemIdentity } from './items.ts';
 import { nearestBlocks } from './ores.ts';
 import {
   KEY_BLOCK_SET,
@@ -20,6 +21,7 @@ import {
   type LiveEntity,
   type LiveEnvironment,
   type LiveScreenshot,
+  type LiveItem,
   type LiveState,
 } from '../shared/live_state.ts';
 
@@ -204,12 +206,15 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     };
 
     const slots: unknown[] = Array.isArray(bot.inventory?.slots) ? bot.inventory.slots : [];
-    const slotName = (i: number): string | null => {
-      const s = slots[i] as { name?: unknown; count?: unknown } | undefined;
-      const n = str(s?.name);
-      if (n == null) return null;
-      const c = num(s?.count) ?? 1;
-      return `${n}x${c}`;
+    // 当前手持格的绝对编号（36 + 快捷栏下标）：主手与背包清单的 held 标记共用它。
+    const heldSlot = Number((bot as { quickBarSlot?: unknown }).quickBarSlot);
+    const heldIndex = Number.isFinite(heldSlot) ? 36 + heldSlot : -1;
+    const slotItem = (i: number): LiveItem | null => {
+      // 身份字段（耐久/附魔/自定义名称）走全仓库唯一读取入口，注册表用于附魔名称解析；
+      // 构造失败 = null（采样永不抛错）。
+      const identity = readItemIdentity(slots[i], bot.registry);
+      if (identity == null) return null;
+      return { ...identity, slot: i, held: i === heldIndex };
     };
     const heldItem = bot.heldItem as
       { name?: unknown; count?: unknown; durabilityUsed?: unknown; maxDurability?: unknown } | undefined;
@@ -221,35 +226,46 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     const rawMax = num(heldItem?.maxDurability);
     const maxDurability = resolveMaxDurability(bot, heldItem);
     const inventorySynced = ctx.inventorySynced !== false;
+    // 主手身份同样走 readItemIdentity（附魔/自定义名称也是模型可见信息）；
+    // 耐久两值用上面的解析结果优先覆盖——mineflayer 原始 maxDurability 在模组注册表下
+    // 可能是堆叠上限误读，resolveMaxDurability 已经三级回退过滤过。
+    const mainHandIdentity = readItemIdentity(heldItem, bot.registry);
     empty.held = {
       synced: inventorySynced,
-      mainHand: heldItem ? `${str(heldItem.name) ?? 'unknown'}x${num(heldItem.count) ?? 1}` : null,
-      offHand: slotName(45),
-      armor: [slotName(8), slotName(7), slotName(6), slotName(5)].filter((s): s is string => s != null && s !== 'null'),
+      mainHand:
+        mainHandIdentity == null
+          ? null
+          : {
+              ...mainHandIdentity,
+              slot: heldIndex,
+              held: true,
+              ...(usedDurability != null ? { durabilityUsed: usedDurability } : {}),
+              ...(maxDurability != null ? { durabilityMax: maxDurability } : {}),
+            },
+      offHand: slotItem(45),
+      armor: [slotItem(8), slotItem(7), slotItem(6), slotItem(5)].filter((entry): entry is LiveItem => entry != null),
       mainHandDurability: durabilityFraction(usedDurability, maxDurability),
       mainHandDurabilityUsed: usedDurability,
       mainHandDurabilityMax: maxDurability,
       mainHandDurabilityMaxInvalid: rawMax != null && rawMax <= 1,
     };
 
-    const packItems: string[] = [];
+    const packItems: LiveItem[] = [];
     let free = 0;
     // **快捷栏（36-44）也要列出来**。原来只扫 9~35，模型看不见快捷栏里的东西，
     // 于是"背包里明明有火把/镐"却报"没有"——两个模型各自做了对照实验钉死这条：
     // 同一份 input，材料在主背包就成功、在快捷栏就失败（`torch×2` 在快捷栏却报
     // `Don't have any torch to place`；`coal, stick` 在主背包直接产出 `torch×4`）。
-    // 当前手持那格前面标 `*`，免得模型再靠猜。
-    const heldSlot = Number((bot as { quickBarSlot?: unknown }).quickBarSlot);
-    const heldIndex = Number.isFinite(heldSlot) ? 36 + heldSlot : -1;
+    // 当前手持那格带 held 标记，`*` 由渲染层产生。
     // **背包、快捷栏、护甲、副手全部列出来**：`slot` 参数现在用的是这套绝对编号，
     // 模型必须能看见 5–8（护甲）和 45（副手），否则想换头盔时没有地址可写。
     for (let i = 5; i <= 45; i++) {
-      const n = slotName(i);
-      if (n == null) continue;
-      packItems.push(`${i === heldIndex ? '*' : ''}[${i}]${n}`);
+      const item = slotItem(i);
+      if (item == null) continue;
+      packItems.push(item);
     }
     for (let i = 9; i <= 44; i++) {
-      if (slotName(i) == null) free++;
+      if (slotItem(i) == null) free++;
     }
     empty.backpack = {
       synced: inventorySynced,
@@ -258,7 +274,7 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     };
 
     // 我自己的战斗力：和附近总战力同一口径，模型可以直接比较。
-    const armorNames = empty.held.armor.map((entry) => entry.replace(/x\d+$/, ''));
+    const armorNames = empty.held.armor.map((entry) => entry.name);
     empty.selfPower = combatPower({
       health: empty.body.health ?? 0,
       armor: armorPoints(armorNames),
@@ -534,9 +550,82 @@ function sampleEntities(bot: Record<string, unknown>, feet: { x: number; y: numb
 }
 
 /**
+ * 感知半径内的玩家（排除自己）：`player.near` 条件的数据源。
+ *
+ * 与快照走**同一份实体采样**（sampleEntities）——不另开 `bot.players` 路径，
+ * 同一件事不会出现两套真源（A5 末条）。距离/名字/坐标都来自同一次遍历。
+ */
+export function sampleNearbyPlayers(bot: unknown): Array<{ name: string; distance: number }> {
+  try {
+    const entity = (bot as { entity?: { position?: { x: number; y: number; z: number } } }).entity;
+    const position = entity?.position;
+    if (position == null) return [];
+    const feet = { x: Math.floor(position.x), y: Math.floor(position.y), z: Math.floor(position.z) };
+    return sampleEntities(bot as Record<string, unknown>, feet)
+      .filter((sampled) => sampled.tag === 'player')
+      .map((sampled) => ({ name: sampled.name, distance: sampled.distance }));
+  } catch {
+    // 采样失败不影响调用方：本轮当作没有玩家靠近。
+    return [];
+  }
+}
+
+/** 矿石判定：按**精确方块名**（deepslate_coal_ore 不与 coal_ore 合并）；ancient_debris 视同矿石。 */
+const isOreName = (name: string): boolean => name.endsWith('_ore') || name === 'ancient_debris';
+
+/**
+ * 矿脉合并（A4 方案 1，用户已授权）：矿石按精确方块名做 26 邻域（含对角线）
+ * flood-fill，每脉一条记录（格数、最近格坐标与距离）；非矿关键方块
+ * （容器/熔炉/通关关键块）仍逐格保留。按最近格距离排序。
+ */
+function mergeVeins(cells: readonly LiveBlock[]): LiveBlock[] {
+  const oreCells = cells.filter((cell) => isOreName(cell.name));
+  const others = cells.filter((cell) => !isOreName(cell.name));
+  const byPosition = new Map<string, LiveBlock>();
+  for (const cell of oreCells) byPosition.set(`${cell.x},${cell.y},${cell.z}`, cell);
+  const visited = new Set<LiveBlock>();
+  const veins: LiveBlock[] = [];
+  for (const seed of oreCells) {
+    if (visited.has(seed)) continue;
+    const queue: LiveBlock[] = [seed];
+    visited.add(seed);
+    const group: LiveBlock[] = [];
+    while (queue.length > 0) {
+      const current = queue.pop() as LiveBlock;
+      group.push(current);
+      for (let dx = -1; dx <= 1; dx += 1) {
+        for (let dy = -1; dy <= 1; dy += 1) {
+          for (let dz = -1; dz <= 1; dz += 1) {
+            if (dx === 0 && dy === 0 && dz === 0) continue;
+            const neighbor = byPosition.get(`${current.x + dx},${current.y + dy},${current.z + dz}`);
+            // 只连同名的格：相邻的不同矿石各自成脉。
+            if (neighbor != null && neighbor.name === current.name && !visited.has(neighbor)) {
+              visited.add(neighbor);
+              queue.push(neighbor);
+            }
+          }
+        }
+      }
+    }
+    let nearest = group[0] as LiveBlock;
+    for (const cell of group) if (cell.distance < nearest.distance) nearest = cell;
+    veins.push({
+      name: nearest.name,
+      count: group.length,
+      distance: nearest.distance,
+      x: nearest.x,
+      y: nearest.y,
+      z: nearest.z,
+    });
+  }
+  return [...veins, ...others].sort((a, b) => a.distance - b.distance);
+}
+
+/**
  * 采样感知半径内的关键方块（矿石/容器/熔炉/通关关键块）。
  *
- * 只读 `KEY_BLOCK_SET` 里的名字；空间剪枝只跳过必然在球外的格，返回内容与顺序不变。
+ * 只读 `KEY_BLOCK_SET` 里的名字；空间剪枝只跳过必然在球外的格。
+ * 采样结果里矿石做 26 邻域同名矿脉合并（mergeVeins，A4），非矿关键方块逐格保留。
  */
 function sampleBlocks(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): LiveBlock[] {
   const out: LiveBlock[] = [];
@@ -576,8 +665,7 @@ function sampleBlocks(bot: Record<string, unknown>, feet: { x: number; y: number
   } catch {
     // 同上，失败不牵连。
   }
-  out.sort((a, b) => a.distance - b.distance);
-  return out;
+  return mergeVeins(out);
 }
 
 /** 最近一帧截图及其拍摄时朝向/颜色统计；没拍到就写明确的 unavailableReason。 */

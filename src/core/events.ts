@@ -24,9 +24,20 @@ export function isValidLevel(value: number): value is Level {
 
 export type Kind = 'User' | 'World' | 'Tool' | 'Model';
 
+/**
+ * 事件形态：持续状态成对发 `enter`/`exit`（共享同一 `key`），瞬时事件只发 `point`。
+ * 方向只在这里有一个真源：消费方（反射匹配、batchText 前缀、落盘）都读 `phase`，
+ * 不把方向写进 `type` 字符串。
+ */
+export type EventPhase = 'point' | 'enter' | 'exit';
+
 /** 一条事件。`type` 是处理的匹配键，也是两侧唯一的共同词汇。 */
 export interface LogEvent {
   type: string;
+  /** 形态：point 瞬时 / enter 状态开始 / exit 状态结束。 */
+  phase: EventPhase;
+  /** 状态实例标识（多实例条件如每个玩家一对）；缺省用 type。point 事件不带。 */
+  key?: string;
   kind: Kind;
   level: Level;
   /** 原始载荷：坐标、数量这类结构化信息不改写。 */
@@ -42,7 +53,18 @@ export interface LogEvent {
   ts: number;
 }
 
-/** 一批事件给模型看的正文：一条一段。 */
+/**
+ * 一批事件给模型看的正文：一条一段。
+ *
+ * enter/exit 的统一前缀在这里加一次：同一个条件的开始/结束文本只描述状态本身，
+ * 各发射点不再各写一套进行时/完成时。point 不加前缀。
+ */
 export function batchText(events: readonly LogEvent[]): string {
-  return events.map((event) => event.text).join('\n\n');
+  return events
+    .map((event) => {
+      if (event.phase === 'enter') return `[开始] ${event.text}`;
+      if (event.phase === 'exit') return `[结束] ${event.text}`;
+      return event.text;
+    })
+    .join('\n\n');
 }

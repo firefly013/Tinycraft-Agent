@@ -43,7 +43,7 @@ Tinycraft-Agent 把自由度收得很小：**工具面最小、控制流显式�
 
 一个跑在真实 Minecraft Java 服务器上的最小 agent：
 
-- **工具面最小**：15 个动作原语 + 4 个本地/查询工具；配置了 `mc-build` 后再多 8 个建筑工具。模型能做的事，就是它看到的。
+- **工具面最小**：17 个动作原语 + 4 个本地/查询工具；配置了 `mc-build` 后再多 8 个建筑工具。模型能做的事，就是它看到的。
 - **控制面显式**：谁在动身体、结果是否过期、被打断的动作怎么续做，全部落在一台纯函数状态机里，而不是散落在 prompt 和 `try/catch` 中。
 - **反射与模型解耦**：落地水、自动战斗、打不过时的逃跑、低血进食、空闲拾取由身体自己处理，不唤醒模型（但会在上下文里留一条记录），也不靠模型"记得"。
 - **会盖房子**：主模型派单、完整审稿、打回或接受；子模型按持久 Session ID 持续修改，身体负责施工。
@@ -98,22 +98,24 @@ interface ControlState {
 
 ## 工具面
 
-15 个动作工具 + 4 个本地/查询工具：
+17 个动作工具 + 4 个本地/查询工具：
 
 | 工具                | 作用                                              |   续做   |
 | ------------------- | ------------------------------------------------- | :------: |
 | `goTo`              | 走到坐标（可挖、可垫、可上下竖井）                |   支持   |
 | `mineBlock`         | 挖指定坐标，带液体/不可破坏保护                   |   支持   |
 | `collectBlock`      | 收集指定方块 N 个                                 |  检查点  |
-| `placeBlock`        | 在坐标放方块                                      |   支持   |
-| `placeHere`         | 跳起垫高                                          |  检查点  |
-| `container`         | 打开箱子/熔炉，取放物品                           |    —     |
+| `placeBlock`        | 从指定槽位取方块，放到指定坐标                    |   支持   |
+| `placeHere`         | 从指定槽位取方块，跳起垫高                        |  检查点  |
+| `container`         | 清点附近容器（逐槽打印地址）/ 全取进背包          |    —     |
 | `useBlock`          | 右键工作台/熔炉/床等                              |   支持   |
 | `craft`             | 按配方合成                                        |    —     |
-| `furnace`           | 熔炼/取出                                         |  检查点  |
+| `furnace`           | 读三槽 / 按指定实例烧炼一整轮                     |  检查点  |
 | `attack`            | 攻击实体                                          |   支持   |
 | `useEntity`         | 右键实体（上船/矿车等）；交易用 `TradeWithPiglin` |    —     |
-| `inventory`         | 装备/丢弃/吃                                      |    —     |
+| `moveItem`          | 按槽位地址移动/合并/交换物品                      |    —     |
+| `inspectItem`       | 按槽位地址查看物品附加详情（只读）                |    —     |
+| `inventory`         | 按槽位地址装备/吃/丢弃                            |    —     |
 | `findBlock`         | 查询已加载区块最近的方块（坐标/距离/方向）        |    —     |
 | `BuildNetherPortal` | 自动选址、浇筑、点亮并进入下界（单用途脚本）      | 断点续做 |
 | `FindFortress`      | 下界直线搜索要塞/刷怪笼/烈焰人并报告              | 断点续做 |
@@ -194,13 +196,14 @@ Agent 会挖穿地形，所以"挖开之后会发生什么"必须先算清楚：
 # 1. 安装
 npm install
 
-# 2. API key
-cp .env.example .env        # 编辑 .env，填入 DEEPSEEK_API_KEY
+# 2. 准备供应商
+cp .env.example .env
+# 在 providers/ 放一个供应商 JSON（格式见「配置」），把 API key 环境变量写进 .env
 
 # 3. 准备一个 bot 配置
 mkdir -p bots/alice
 cp examples/bots/alice/bot.json bots/alice/bot.json
-# 把 bot.json 里的 mc.port 改成你的服务器端口
+# 把 bot.json 里的 provider/model 和 mc.port 改成你的配置
 
 # 4. 启动
 BOT=alice npm start
@@ -228,9 +231,9 @@ difficulty=peaceful
 
 ```json
 {
-  "provider": "deepseek",
-  "model": "deepseek-flash",
-  "thinking": "off",
+  "provider": "<provider-id>",
+  "model": "<model-id>",
+  "thinking": "low",
   "mc": { "host": "127.0.0.1", "port": 25565, "username": "Alice", "auth": "offline" },
   "combat": true,
   "toolChat": true,
@@ -238,27 +241,26 @@ difficulty=peaceful
 }
 ```
 
-供应商放在 `providers/<id>.json`，指向 pi-ai 的 provider 模块；换模型/供应商就是加一个文件，再在 `bot.json` 里写 `"provider": "<id>"`。API key 由对应 provider 读取自己的环境变量。
+仓库不内置供应商配置；把你的供应商放在 `providers/<id>.json`（指向 pi-ai 的 provider 模块或仓库内实现），再在 `bot.json` 里写 `"provider": "<id>"`（或设 `MODEL_PROVIDER` / `MODEL_ID`）。API key 由对应 provider 读取自己的环境变量。
 
 常用环境变量（完整列表见 `src/main.ts`）：
 
-| 变量                          | 默认                          | 说明                                                 |
-| ----------------------------- | ----------------------------- | ---------------------------------------------------- |
-| `MC_HOST`                     | `127.0.0.1`                   | 服务器地址                                           |
-| `MC_PORT`                     | 必填                          | 服务器端口                                           |
-| `MC_VERSION`                  | 自动                          | 例如 `1.21.4`                                        |
-| `MC_USERNAME`                 | `BaselineBot`                 | 游戏内名字                                           |
-| `BOT`                         | 同 `MC_USERNAME`              | 使用哪个 `bots/<name>/`                              |
-| `MODEL_PROVIDER` / `MODEL_ID` | `deepseek` / `deepseek-flash` | 默认模型                                             |
-| `THINKING`                    | `off`                         | `off` / `low` / `high` / `max`                       |
-| `DEEPSEEK_API_KEY`            | —                             | DeepSeek API key                                     |
-| `COMBAT`                      | 开                            | `0` 关闭自动战斗                                     |
-| `ADMIN_PORT`                  | 关                            | 本机 HTTP 管理口（只绑 `127.0.0.1`）                 |
-| `TRACE`                       | 关                            | `1` 打印控制面每次转移                               |
-| `TOKEN_BUDGET`                | `0`                           | 单会话 token 上限；默认 `0` = 不限（只统计、不硬停） |
-| `MC_BUILD_DIR`                | —                             | `mc-build` 仓库路径；配了才启用建筑工具              |
-| `TOOLS`                       | 全部                          | 只把列出的工具交给模型                               |
-| `SNAPSHOT`                    | 全量                          | `small` = 精简快照                                   |
+| 变量                          | 默认                       | 说明                                                 |
+| ----------------------------- | -------------------------- | ---------------------------------------------------- |
+| `MC_HOST`                     | `127.0.0.1`                | 服务器地址                                           |
+| `MC_PORT`                     | 必填                       | 服务器端口                                           |
+| `MC_VERSION`                  | 自动                       | 例如 `1.21.4`                                        |
+| `MC_USERNAME`                 | `BaselineBot`              | 游戏内名字                                           |
+| `BOT`                         | 同 `MC_USERNAME`           | 使用哪个 `bots/<name>/`                              |
+| `MODEL_PROVIDER` / `MODEL_ID` | —（必填，或写在 bot.json） | 供应商与模型                                         |
+| `THINKING`                    | `low`                      | `off` / `low` / `high` / `max`                       |
+| `COMBAT`                      | 开                         | `0` 关闭自动战斗                                     |
+| `ADMIN_PORT`                  | 关                         | 本机 HTTP 管理口（只绑 `127.0.0.1`）                 |
+| `TRACE`                       | 关                         | `1` 打印控制面每次转移                               |
+| `TOKEN_BUDGET`                | `0`                        | 单会话 token 上限；默认 `0` = 不限（只统计、不硬停） |
+| `MC_BUILD_DIR`                | —                          | `mc-build` 仓库路径；配了才启用建筑工具              |
+| `TOOLS`                       | 全部                       | 只把列出的工具交给模型                               |
+| `SNAPSHOT`                    | 全量                       | `small` = 精简快照                                   |
 
 工具回执、文件读取、shell 输出、日志字段、感知明细和施工报告都完整返回，不做长度截断；Minecraft 聊天只做 256 字符无损分块。
 

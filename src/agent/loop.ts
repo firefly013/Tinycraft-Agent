@@ -53,15 +53,22 @@ export function tailHook(tail: () => string, image?: () => Promise<string | null
   });
 }
 
-/** 工具声明 → JSON Schema。只描述输入，别的什么都不做。 */
+/** 工具声明 → JSON Schema。只描述输入，别的什么都不做。约束字段与 checkArgs 同源发出。 */
 export function declarationSchema(declaration: ToolDeclaration): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
   const required: string[] = [];
   for (const [name, param] of Object.entries(declaration.params ?? {})) {
     const type = param.type === 'int' ? 'integer' : param.type === 'float' ? 'number' : param.type;
+    // minimum/maximum 只对数值参数发；param 没有的字段一律不发键。
+    const numeric = param.type === 'int' || param.type === 'float';
     properties[name] = {
       type,
       ...(param.description == null ? {} : { description: param.description }),
+      ...(numeric && param.min !== undefined ? { minimum: param.min } : {}),
+      ...(numeric && param.max !== undefined ? { maximum: param.max } : {}),
+      ...(param.enum === undefined ? {} : { enum: [...param.enum] }),
+      ...(param.default === undefined ? {} : { default: param.default }),
+      ...(param.type === 'array' && param.items !== undefined ? { items: { type: param.items.type } } : {}),
     };
     if (param.optional !== true) required.push(name);
   }

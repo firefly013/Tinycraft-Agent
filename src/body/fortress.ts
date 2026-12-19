@@ -8,6 +8,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
 import type { ActionContext } from '../shared/body.ts';
+import { stripNamespace } from './items.ts';
 import { nearestBlocks } from './ores.ts';
 
 const require = createRequire(import.meta.url);
@@ -29,12 +30,8 @@ const STOP_AT = 16;
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
-function normalizeDimension(value: unknown): string {
-  return typeof value === 'string' ? value.replace(/^minecraft:/, '') : '';
-}
-
 function inNether(bot: any): boolean {
-  const dimension = normalizeDimension(bot.game?.dimension);
+  const dimension = stripNamespace(bot.game?.dimension);
   return dimension === 'the_nether' || dimension === 'nether';
 }
 
@@ -107,7 +104,7 @@ export async function findFortress(
   checkpoint?: FortressCheckpoint,
 ): Promise<string> {
   if (!inNether(bot)) {
-    return `FindFortress 只能在下界用；当前维度是 ${normalizeDimension(bot.game?.dimension) || '未知'}，先进传送门`;
+    return `FindFortress 只能在下界用；当前维度是 ${stripNamespace(bot.game?.dimension) || '未知'}`;
   }
   const self = bot.entity?.position;
   if (self == null) return '还没有自己的位置，等出生/加载完再找';
@@ -129,7 +126,7 @@ export async function findFortress(
         await Promise.race([bot.pathfinder.goto(new goals.GoalNear(x, targetY, z, 2)), sleep(45_000)]);
       }
     } catch (error: unknown) {
-      return `走到 (${x},${targetY},${z}) 失败：${error instanceof Error ? error.message : String(error)}；地形挡住了，换方向或先搭桥`;
+      return `走到 (${x},${targetY},${z}) 失败：${error instanceof Error ? error.message : String(error)}`;
     }
     walked = next;
     context.checkpoint({ phase: 'walk', origin, direction, walked });
@@ -145,8 +142,8 @@ export async function findFortress(
   }
 
   if (context.signal.aborted) return `FindFortress 被打断了，已经朝 ${direction} 走了 ${walked} 格`;
-  if (Date.now() >= deadline) return `FindFortress 超时：朝 ${direction} 走了 ${walked} 格还没发现要塞；换方向或继续`;
-  return `朝 ${direction} 走了 ${walked} 格没发现要塞/下界砖/刷怪笼；建议换一个方向再调用`;
+  if (Date.now() >= deadline) return `FindFortress 超时：朝 ${direction} 走了 ${walked} 格还没发现要塞。`;
+  return `朝 ${direction} 走了 ${walked} 格没发现要塞/下界砖/刷怪笼。`;
 }
 
 export async function stopFindFortress(bot: any, checkpoint?: FortressCheckpoint): Promise<string> {

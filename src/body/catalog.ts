@@ -1,7 +1,7 @@
 /**
  * 工具目录：模型能看到的全部能力面。
  *
- * 一共 27 条声明 = 19 个核心工具（15 个动作原语 + Finish / Stop / UpdateGoal / findBlock）
+ * 一共 29 条声明 = 21 个核心工具（17 个动作原语 + Finish / Stop / UpdateGoal / findBlock）
  * + 8 个建筑工具。建筑工具在运行时是否交给模型，由装配层按 `building` 是否存在过滤。
  * 其中 BuildNetherPortal / FindFortress / TradeWithPiglin 是明确授权的单用途脚本例外。
  *
@@ -19,6 +19,8 @@ import type { ToolDeclaration } from '../shared/tools.ts';
 /** 只有结构；description 由 prompts.ts 填。 */
 type Declaration = Omit<ToolDeclaration, 'description'>;
 
+// 约束字段（min/max/enum/default/items）是参数契约的唯一真源：checkArgs 据此校验并填默认，
+// 越界一律拒绝（身体侧钳位只作纵深防御）。约束=行为收紧，接线一个工具核实一个身体处理，不预先铺满。
 const DECLARATIONS: readonly Declaration[] = [
   {
     name: 'goTo',
@@ -39,30 +41,40 @@ const DECLARATIONS: readonly Declaration[] = [
   {
     name: 'collectBlock',
     action: true,
+    // 数值与身体 collectBlockRun 的钳位一致（count∈[1,64]、radius∈[8,128]、scope 二选一），
+    // 区别只在越界从“静默钳位”变成 checkArgs 拒绝。
     params: {
       type: { type: 'string' },
-      count: { type: 'int', optional: true },
-      radius: { type: 'int', optional: true },
-      scope: { type: 'string', optional: true },
+      count: { type: 'int', optional: true, default: 1, min: 1, max: 64 },
+      radius: { type: 'int', optional: true, default: 32, min: 8, max: 128 },
+      scope: { type: 'string', optional: true, enum: ['near', 'loaded'], default: 'near' },
     },
   },
   {
     name: 'placeBlock',
     action: true,
-    params: { type: { type: 'string' }, x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } },
+    params: {
+      slot: { type: 'string' },
+      type: { type: 'string' },
+      x: { type: 'int' },
+      y: { type: 'int' },
+      z: { type: 'int' },
+    },
   },
   {
     name: 'placeHere',
     action: true,
-    params: { type: { type: 'string' }, count: { type: 'int', optional: true } },
+    params: {
+      slot: { type: 'string' },
+      type: { type: 'string' },
+      count: { type: 'int', optional: true },
+    },
   },
   {
     name: 'container',
     action: true,
     params: {
       op: { type: 'string' },
-      items: { type: 'string', optional: true },
-      type: { type: 'string', optional: true },
       coords: { type: 'string', optional: true },
     },
   },
@@ -79,13 +91,13 @@ const DECLARATIONS: readonly Declaration[] = [
   {
     name: 'furnace',
     action: true,
-    // 只对 smelt 有效（它写检查点）；put 被续做时只回一句"不确定，先看一眼"。
+    // 只有 smelt 写检查点、可续做；read 不修改熔炉，被抢占就重读。
     params: {
       op: { type: 'string' },
-      slot: { type: 'string', optional: true },
-      items: { type: 'string', optional: true },
-      fuel: { type: 'string', optional: true },
       coords: { type: 'string', optional: true },
+      input: { type: 'string', optional: true },
+      fuel: { type: 'string', optional: true },
+      to: { type: 'string', optional: true },
     },
   },
   {
@@ -108,18 +120,39 @@ const DECLARATIONS: readonly Declaration[] = [
     },
   },
   {
+    name: 'moveItem',
+    action: true,
+    params: {
+      op: { type: 'string' },
+      from: { type: 'string' },
+      to: { type: 'string' },
+      count: { type: 'int', optional: true },
+      coords: { type: 'string', optional: true },
+    },
+  },
+  {
+    name: 'inspectItem',
+    action: true,
+    // 只读：不修改槽位、不登记 resume；只记录被查看槽位的观察。
+    params: {
+      slot: { type: 'string' },
+      coords: { type: 'string', optional: true },
+    },
+  },
+  {
     name: 'inventory',
     action: true,
     params: {
       op: { type: 'string' },
-      slot: { type: 'int', optional: true },
+      slot: { type: 'string' },
       count: { type: 'int', optional: true },
     },
   },
   {
     name: 'findBlock',
     action: false,
-    params: { name: { type: 'string' }, radius: { type: 'int', optional: true } },
+    // 边界含两端；缺省 64 与原 bot.ts 钳位默认一致。方块名归一化唯一真源在身体 locateBlock。
+    params: { name: { type: 'string' }, radius: { type: 'int', optional: true, min: 8, max: 128, default: 64 } },
   },
   // ── 下界：明确授权的单用途脚本；不互相吞并 ──
   {
@@ -161,7 +194,8 @@ const DECLARATIONS: readonly Declaration[] = [
   {
     name: 'ReviewBuild',
     action: false,
-    params: { sessionId: { type: 'string' }, preview: { type: 'string', optional: true } },
+    // preview 是真字符串数组（mc-build 参数透传）；元素类型由 checkArgs 校验，不再手工 JSON.parse。
+    params: { sessionId: { type: 'string' }, preview: { type: 'array', optional: true, items: { type: 'string' } } },
   },
   {
     name: 'SendToSubagent',

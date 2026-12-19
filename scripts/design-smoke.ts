@@ -3,7 +3,7 @@
  * 架构师端到端冒烟：真实模型 + 真实 mc-build，不连 Minecraft。
  *
  * 环境变量：
- *   SMOKE_PROVIDER=opencode-go   providers/<id>.json
+ *   SMOKE_PROVIDER=<id>          providers/<id>.json（默认取 MODEL_PROVIDER）
  *   SMOKE_MODEL=<model id>       默认用 provider 的 defaultModel
  *   SMOKE_BRIEF=...              设计需求或打回意见
  *   SMOKE_SESSION_ID=...         可选；恢复同一会话继续设计
@@ -25,7 +25,8 @@ const root = resolve('bots', env.BOT ?? 'BaselineBot');
 applyDotEnv(root);
 applyDotEnv(process.cwd());
 
-const providerId = env.SMOKE_PROVIDER ?? 'opencode-go';
+const providerId = env.SMOKE_PROVIDER ?? env.MODEL_PROVIDER;
+if (providerId == null || providerId === '') throw new Error('缺少 SMOKE_PROVIDER / MODEL_PROVIDER');
 const providerConfig = loadProvider(process.cwd(), providerId);
 const modelId = env.SMOKE_MODEL ?? providerConfig.defaultModel;
 if (modelId == null || modelId === '') throw new Error(`provider ${providerId} 没有 defaultModel`);
@@ -63,10 +64,11 @@ const architecture = createArchitecture({
 });
 
 const brief = env.SMOKE_BRIEF ?? '一座 3x3 的石头小屋，墙高 3，开一扇门和两个窗，屋顶用木台阶';
-const task = env.SMOKE_SESSION_ID == null
-  ? architecture.start(brief, ['smoke'])
-  : architecture.send(env.SMOKE_SESSION_ID, brief);
-console.log(`设计${env.SMOKE_SESSION_ID == null ? '开始' : '继续'}：${task.sessionId} / ${task.blueprintId}（${brief}）`);
+const task =
+  env.SMOKE_SESSION_ID == null ? architecture.start(brief, ['smoke']) : architecture.send(env.SMOKE_SESSION_ID, brief);
+console.log(
+  `设计${env.SMOKE_SESSION_ID == null ? '开始' : '继续'}：${task.sessionId} / ${task.blueprintId}（${brief}）`,
+);
 
 // 2) 等任务收尾；超时也继续往下查，好把失败原因打出来而不是挂住。
 const timeout = new Promise<void>((resolve) => setTimeout(resolve, Number(env.SMOKE_TIMEOUT_MS ?? 600_000)));

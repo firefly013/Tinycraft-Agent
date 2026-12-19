@@ -13,6 +13,7 @@
 import { createRequire } from 'node:module';
 import type { ActionContext } from '../shared/body.ts';
 import { waterEvaporatesIn } from './hazards.ts';
+import { countInventoryByName, findInventoryItemByName, inventoryItems, stripNamespace } from './items.ts';
 
 const require = createRequire(import.meta.url);
 const { goals } = require('mineflayer-pathfinder') as {
@@ -82,12 +83,6 @@ export const OPENING_CELLS: ReadonlyArray<readonly [number, number]> = [
   [2, 3],
 ];
 
-function normalize(value: unknown): string {
-  if (typeof value === 'string') return value.replace(/^minecraft:/, '');
-  const name = (value as { name?: unknown } | null)?.name;
-  return typeof name === 'string' ? name.replace(/^minecraft:/, '') : '';
-}
-
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 const waitTicks = async (bot: any, ticks: number): Promise<void> => {
@@ -97,24 +92,6 @@ const waitTicks = async (bot: any, ticks: number): Promise<void> => {
     await sleep(50 * ticks);
   }
 };
-
-function items(bot: any): any[] {
-  try {
-    return (bot.inventory?.items?.() ?? []) as any[];
-  } catch {
-    return [];
-  }
-}
-
-function countItem(bot: any, names: readonly string[]): number {
-  return items(bot)
-    .filter((item) => names.includes(normalize(item?.name)))
-    .reduce((sum, item) => sum + Number(item?.count ?? 0), 0);
-}
-
-function findItem(bot: any, names: readonly string[]): any | null {
-  return items(bot).find((item) => names.includes(normalize(item?.name))) ?? null;
-}
 
 function blockAt(bot: any, cell: { x: number; y: number; z: number }): any | null {
   try {
@@ -134,7 +111,7 @@ function isLiquidName(name: string): boolean {
 
 function isReplaceable(block: any): boolean {
   if (block == null) return false;
-  const name = normalize(block.name);
+  const name = stripNamespace(block.name);
   if (REPLACEABLE.has(name)) return true;
   return !isSolid(block) && !isLiquidName(name);
 }
@@ -151,17 +128,17 @@ function cellOf(site: PortalSite, dx: number, dy: number): Cell {
 
 /** 材料是否够开工；返回缺失说明，空字符串=够。 */
 export function portalMaterialProblem(bot: any): string {
-  const obsidian = countItem(bot, ['obsidian']);
-  const flint = countItem(bot, ['flint_and_steel']);
-  const mold = countItem(bot, MOLD_NAMES);
+  const obsidian = countInventoryByName(bot, ['obsidian']);
+  const flint = countInventoryByName(bot, ['flint_and_steel']);
+  const mold = countInventoryByName(bot, MOLD_NAMES);
   if (obsidian >= 10) {
     const missing: string[] = [];
     if (flint < 1) missing.push(`打火石 ${flint}/1`);
     if (mold < 10) missing.push(`脚手架方块 ${mold}/10（土/圆石/石头；4 角 + 6 开口）`);
     return missing.length === 0 ? '' : `材料不够：${missing.join('，')}`;
   }
-  const lava = countItem(bot, ['lava_bucket']);
-  const water = countItem(bot, ['water_bucket']);
+  const lava = countInventoryByName(bot, ['lava_bucket']);
+  const water = countInventoryByName(bot, ['water_bucket']);
   const missing: string[] = [];
   if (lava < 10) missing.push(`岩浆桶 ${lava}/10`);
   if (water < 1) missing.push(`水桶 ${water}/1`);
@@ -180,7 +157,7 @@ export function portalDimensionProblem(bot: any): string {
 
 /**
  * 在 bot 附近找一个 4×5 的平整、实心、无液体场地。
- * 返回 null = 没找到；调用方给“先 goTo 到开阔平地”。
+ * 返回 null = 没找到；调用方如实报“附近 N 格没找到”，模型可加大 radius 重试。
  */
 export function selectPortalSite(bot: any, radius = 8): PortalSite | null {
   const pos = bot.entity?.position;
@@ -221,7 +198,7 @@ export function selectPortalSite(bot: any, radius = 8): PortalSite | null {
           ok = false;
           break;
         }
-        if (isLiquidName(normalize(block.name)) || isSolid(block)) {
+        if (isLiquidName(stripNamespace(block.name)) || isSolid(block)) {
           ok = false;
           break;
         }
@@ -235,7 +212,7 @@ export function selectPortalSite(bot: any, radius = 8): PortalSite | null {
     // 底下一排必须有实心地面。
     for (let dx = 0; dx <= 3 && ok; dx += 1) {
       const below = blockAt(bot, { x: cellOf(site, dx, 0).x, y: originY - 1, z: cellOf(site, dx, 0).z });
-      if (below == null || !isSolid(below) || isLiquidName(normalize(below.name))) ok = false;
+      if (below == null || !isSolid(below) || isLiquidName(stripNamespace(below.name))) ok = false;
     }
     if (!ok) continue;
     return site;
@@ -244,7 +221,7 @@ export function selectPortalSite(bot: any, radius = 8): PortalSite | null {
 }
 
 async function equip(bot: any, names: readonly string[]): Promise<boolean> {
-  const item = findItem(bot, names);
+  const item = findInventoryItemByName(bot, names);
   if (item == null) return false;
   try {
     // equip 是异步包；挂起时不要让整条脚本停住。
@@ -258,7 +235,7 @@ async function equip(bot: any, names: readonly string[]): Promise<boolean> {
 async function digCell(bot: any, cell: { x: number; y: number; z: number }, context: ActionContext): Promise<void> {
   const block = blockAt(bot, cell);
   if (block == null) return;
-  const name = normalize(block.name);
+  const name = stripNamespace(block.name);
   if (name === 'air') return;
   // 脚手架只拆模具方块；已经是黑曜石/基岩就说明这一步不需要挖。
   if (name === 'obsidian' || name === 'bedrock') return;
@@ -281,9 +258,11 @@ async function digCell(bot: any, cell: { x: number; y: number; z: number }, cont
     if (context.signal.aborted) throw new Error('aborted');
     await sleep(100);
     const now = blockAt(bot, cell);
-    if (now == null || normalize(now.name) === 'air') return;
+    if (now == null || stripNamespace(now.name) === 'air') return;
   }
-  throw new Error(`挖 (${cell.x},${cell.y},${cell.z}) 没有变成空气（还是 ${normalize(blockAt(bot, cell)?.name)}）`);
+  throw new Error(
+    `挖 (${cell.x},${cell.y},${cell.z}) 没有变成空气（还是 ${stripNamespace(blockAt(bot, cell)?.name)}）`,
+  );
 }
 
 async function placeAt(bot: any, site: PortalSite, cell: Cell): Promise<string> {
@@ -335,7 +314,7 @@ async function placeAt(bot: any, site: PortalSite, cell: Cell): Promise<string> 
   }
   const p = bot.entity?.position;
   const at = p == null ? '?' : `${p.x.toFixed(1)},${p.y.toFixed(1)},${p.z.toFixed(1)}`;
-  const belowName = below == null ? '未加载' : normalize(below.name);
+  const belowName = below == null ? '未加载' : stripNamespace(below.name);
   return `${lastError === '' ? '没有可用的依附面' : lastError}（目标 ${target.x},${target.y},${target.z}；bot ${at}；下方 ${belowName}；手持 ${bot.heldItem?.name ?? '空'}）`;
 }
 
@@ -434,7 +413,8 @@ async function ensureReach(bot: any, site: PortalSite, cell: Cell): Promise<void
 
 async function pickWaterNear(bot: any, cell: { x: number; y: number; z: number }): Promise<boolean> {
   // 桶只能舀水源：流动水的名字同样是 water，必须用 metadata（level=0）= 水源。
-  const isSource = (block: any): boolean => normalize(block?.name) === 'water' && Number(block?.metadata ?? -1) === 0;
+  const isSource = (block: any): boolean =>
+    stripNamespace(block?.name) === 'water' && Number(block?.metadata ?? -1) === 0;
   let tried = 0;
   for (let dx = -3; dx <= 3; dx += 1) {
     for (let dz = -3; dz <= 3; dz += 1) {
@@ -451,7 +431,7 @@ async function pickWaterNear(bot: any, cell: { x: number; y: number; z: number }
         } catch {
           // 这一处舀不上就试下一处。
         }
-        if (normalize(bot.heldItem?.name) === 'water_bucket') return true;
+        if (stripNamespace(bot.heldItem?.name) === 'water_bucket') return true;
       }
     }
   }
@@ -465,14 +445,14 @@ async function pickWaterNear(bot: any, cell: { x: number; y: number; z: number }
  * 6 格开口泥土做脚手架，摆完再拆。总共要 10 个模具方块。
  */
 async function buildObsidianFrame(bot: any, site: PortalSite, context: ActionContext): Promise<string> {
-  const obsidian = findItem(bot, ['obsidian']);
+  const obsidian = findInventoryItemByName(bot, ['obsidian']);
   if (obsidian == null) return '没有 obsidian';
   const placeMold = async (cells: ReadonlyArray<readonly [number, number]>): Promise<string> => {
     await equip(bot, MOLD_NAMES);
     for (const [dx, dy] of cells) {
       const cell = cellOf(site, dx, dy);
       await ensureReach(bot, site, cell);
-      const current = normalize(blockAt(bot, cell)?.name);
+      const current = stripNamespace(blockAt(bot, cell)?.name);
       if (current === 'dirt' || current === 'cobblestone' || current === 'stone') continue;
       const problem = await placeAt(bot, site, cell);
       if (problem !== '') return `脚手架放不上：(${cell.x},${cell.y},${cell.z})：${problem}`;
@@ -484,7 +464,7 @@ async function buildObsidianFrame(bot: any, site: PortalSite, context: ActionCon
     for (const [dx, dy] of cells) {
       const cell = cellOf(site, dx, dy);
       await ensureReach(bot, site, cell);
-      if (normalize(blockAt(bot, cell)?.name) === 'obsidian') continue;
+      if (stripNamespace(blockAt(bot, cell)?.name) === 'obsidian') continue;
       const problem = await placeAt(bot, site, cell);
       if (problem !== '') return `黑曜石放不上：(${cell.x},${cell.y},${cell.z})：${problem}`;
       context.checkpoint({ phase: 'frame', site, index: dx + dy * 4 });
@@ -632,8 +612,8 @@ function offhandItem(bot: any): any {
 }
 
 async function equipOffhandWater(bot: any): Promise<boolean> {
-  if (normalize(offhandItem(bot)?.name) === 'water_bucket') return true;
-  const item = findItem(bot, ['water_bucket']);
+  if (stripNamespace(offhandItem(bot)?.name) === 'water_bucket') return true;
+  const item = findInventoryItemByName(bot, ['water_bucket']);
   if (item == null) return false;
   try {
     await Promise.race([bot.equip(item, 'off-hand'), sleep(2_000)]);
@@ -642,19 +622,19 @@ async function equipOffhandWater(bot: any): Promise<boolean> {
   }
   for (let i = 0; i < 10; i += 1) {
     await waitTicks(bot, 1);
-    if (normalize(offhandItem(bot)?.name) === 'water_bucket') return true;
+    if (stripNamespace(offhandItem(bot)?.name) === 'water_bucket') return true;
   }
   return false;
 }
 
 /** 用副手空桶把附近的水源舀回来（只舀水源）。 */
 async function pickWaterOffhand(bot: any, cell: { x: number; y: number; z: number }): Promise<boolean> {
-  if (normalize(offhandItem(bot)?.name) === 'water_bucket') return true;
+  if (stripNamespace(offhandItem(bot)?.name) === 'water_bucket') return true;
   for (let dx = -3; dx <= 3; dx += 1) {
     for (let dz = -3; dz <= 3; dz += 1) {
       for (let dy = -2; dy <= 3; dy += 1) {
         const target = blockAt(bot, { x: cell.x + dx, y: cell.y + dy, z: cell.z + dz });
-        if (normalize(target?.name) !== 'water' || Number(target?.metadata ?? -1) !== 0) continue;
+        if (stripNamespace(target?.name) !== 'water' || Number(target?.metadata ?? -1) !== 0) continue;
         try {
           await bot.lookAt(target.position.offset(0.5, 0.5, 0.5), true);
           bot.activateItem(true);
@@ -662,7 +642,7 @@ async function pickWaterOffhand(bot: any, cell: { x: number; y: number; z: numbe
         } catch {
           // 这一处舀不上就看下一处。
         }
-        if (normalize(offhandItem(bot)?.name) === 'water_bucket') return true;
+        if (stripNamespace(offhandItem(bot)?.name) === 'water_bucket') return true;
       }
     }
   }
@@ -709,8 +689,8 @@ async function castCells(
     };
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (context.signal.aborted) throw new Error('aborted');
-      if (normalize(blockAt(bot, cell)?.name) === 'obsidian') return '';
-      if (normalize(blockAt(bot, cell)?.name) !== 'lava') {
+      if (stripNamespace(blockAt(bot, cell)?.name) === 'obsidian') return '';
+      if (stripNamespace(blockAt(bot, cell)?.name) !== 'lava') {
         await ensureStand();
         if (!(await equip(bot, ['lava_bucket']))) return '缺少岩浆桶';
         await waitTicks(bot, 2);
@@ -722,19 +702,19 @@ async function castCells(
         }
         for (let i = 0; i < 8; i += 1) {
           await waitTicks(bot, 1);
-          if (normalize(blockAt(bot, cell)?.name) === 'lava') break;
+          if (stripNamespace(blockAt(bot, cell)?.name) === 'lava') break;
         }
-        if (normalize(blockAt(bot, cell)?.name) !== 'lava') continue;
+        if (stripNamespace(blockAt(bot, cell)?.name) !== 'lava') continue;
       }
       // 岩浆源已就位，立刻用副手倒水：水倒进前格地板，横向流进岩浆源。
       await ensureStand();
       if (!(await equipOffhandWater(bot))) {
         const refilled = await pickWaterOffhand(bot, cell);
         if (!(await equipOffhandWater(bot))) {
-          const bag = items(bot)
-            .map((it) => `${normalize(it?.name)}x${it?.count}`)
+          const bag = inventoryItems(bot)
+            .map((it) => `${stripNamespace(it?.name)}x${it?.count}`)
             .join(',');
-          return `缺少水桶（补舀=${refilled}，背包 ${bag || '空'}，副手 ${normalize(offhandItem(bot)?.name) || '空'}）`;
+          return `缺少水桶（补舀=${refilled}，背包 ${bag || '空'}，副手 ${stripNamespace(offhandItem(bot)?.name) || '空'}）`;
         }
       }
       try {
@@ -745,16 +725,16 @@ async function castCells(
       }
       for (let i = 0; i < 20; i += 1) {
         await waitTicks(bot, 2);
-        if (normalize(blockAt(bot, cell)?.name) === 'obsidian') return '';
+        if (stripNamespace(blockAt(bot, cell)?.name) === 'obsidian') return '';
       }
     }
-    return `浇筑没成功（当前 ${normalize(blockAt(bot, cell)?.name) || '未知'}）`;
+    return `浇筑没成功（当前 ${stripNamespace(blockAt(bot, cell)?.name) || '未知'}）`;
   };
 
   if (!(await equipOffhandWater(bot))) return '缺少水桶（副手放不进去）';
   for (const [dx, dy] of cells) {
     const cell = cellOf(site, dx, dy);
-    if (normalize(blockAt(bot, cell)?.name) === 'obsidian') {
+    if (stripNamespace(blockAt(bot, cell)?.name) === 'obsidian') {
       context.checkpoint({ phase: 'cast', site, index: dy * 4 + dx });
       continue;
     }
@@ -789,7 +769,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
     const cell = cellOf(target, dx, dy);
     await ensureReach(bot, target, cell);
     const current = blockAt(bot, cell);
-    if (current != null && isSolid(current) && !isLiquidName(normalize(current.name))) return '';
+    if (current != null && isSolid(current) && !isLiquidName(stripNamespace(current.name))) return '';
     if (!(await equip(bot, MOLD_NAMES))) return '没有模具方块';
     return placeAt(bot, target, cell);
   };
@@ -868,7 +848,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
         const c = cellOf(site, dx, dy);
         const pos = site.axis === 'x' ? { x: c.x, y: c.y, z: plane - d } : { x: plane - d, y: c.y, z: c.z };
         const b = blockAt(bot, pos);
-        if (b == null || !isSolid(b) || normalize(b.name) === 'obsidian') continue;
+        if (b == null || !isSolid(b) || stripNamespace(b.name) === 'obsidian') continue;
         await ensureReach(bot, site, c);
         await digCell(bot, pos, context);
       }
@@ -883,7 +863,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
 async function lightPortal(bot: any, site: PortalSite): Promise<boolean> {
   if (!(await equip(bot, ['flint_and_steel']))) return false;
   await waitTicks(bot, 2);
-  if (normalize(bot.heldItem?.name) !== 'flint_and_steel') return false;
+  if (stripNamespace(bot.heldItem?.name) !== 'flint_and_steel') return false;
   const candidates = [...FRAME_CELLS].filter(([, dy]) => dy <= 1);
   for (const [dx, dy] of candidates) {
     const cell = cellOf(site, dx, dy);
@@ -906,7 +886,7 @@ async function lightPortal(bot: any, site: PortalSite): Promise<boolean> {
     for (let attempt = 0; attempt < 10; attempt += 1) {
       await waitTicks(bot, 2);
       for (const [ox, oy] of OPENING_CELLS) {
-        if (normalize(blockAt(bot, cellOf(site, ox, oy))?.name) === 'nether_portal') return true;
+        if (stripNamespace(blockAt(bot, cellOf(site, ox, oy))?.name) === 'nether_portal') return true;
       }
     }
   }
@@ -936,7 +916,7 @@ async function enterPortal(bot: any, site: PortalSite, context: ActionContext): 
   try {
     for (let attempt = 0; attempt < 80; attempt += 1) {
       if (context.signal.aborted) break;
-      const dimension = String(bot.game?.dimension ?? '').replace(/^minecraft:/, '');
+      const dimension = stripNamespace(bot.game?.dimension);
       if (dimension === 'the_nether' || dimension === 'nether') return true;
       const pos = bot.entity?.position;
       const target = site.axis === 'x' ? center.z + 0.5 : center.x + 0.5;
@@ -975,7 +955,7 @@ export async function buildNetherPortal(
   if (dimensionProblem !== '') return dimensionProblem;
   await waitForGround(bot);
   const site = checkpoint?.site ?? selectPortalSite(bot, radius);
-  if (site == null) return `附近 ${radius} 格没找到 4×5 的平整实心场地；先 goTo 到开阔平地再调用`;
+  if (site == null) return `附近 ${radius} 格没找到 4×5 的平整实心场地。`;
   if (checkpoint?.site == null) {
     const materialProblem = portalMaterialProblem(bot);
     if (materialProblem !== '') return materialProblem;
@@ -984,7 +964,7 @@ export async function buildNetherPortal(
 
   await standNearSite(bot, site);
   try {
-    if (countItem(bot, ['obsidian']) >= 10) {
+    if (countInventoryByName(bot, ['obsidian']) >= 10) {
       // 有现成黑曜石：直接摆框，最可靠。
       const frameProblem = await buildObsidianFrame(bot, site, context);
       if (frameProblem !== '')

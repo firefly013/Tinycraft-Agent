@@ -17,9 +17,9 @@ export interface ProviderConfig {
   /** 期望的 provider id；和工厂产出的 id 不一致会报错。 */
   id?: string;
   name?: string;
-  /** pi-ai 的 provider 模块，例如 `@earendil-works/pi-ai/providers/deepseek`。 */
+  /** pi-ai 的 provider 模块（npm 包路径或仓库内相对路径）。 */
   module: string;
-  /** 该模块导出的工厂函数名，例如 `deepseekProvider`。 */
+  /** 该模块导出的工厂函数名。 */
   factory: string;
   defaultModel?: string;
   /** 可选：这个供应商允许的模型 id 列表；填了就校验。 */
@@ -131,9 +131,9 @@ export { readJson };
 /** 可用的思考等级；不同供应商实际支持的是其中的子集（非法值会被 `resolveThinkingLevel` 拒绝）。 */
 export const THINKING_LEVELS = ['off', 'minimal', 'low', 'medium', 'high', 'max', 'xhigh'] as const;
 
-/** 思考等级：环境变量优先于 bot.json；默认 off。非法值直接报错。 */
+/** 思考等级：环境变量优先于 bot.json；默认 low。非法值直接报错。 */
 export function resolveThinkingLevel(config: BotConfig, envThinking: string | undefined): ModelThinkingLevel {
-  const raw = envThinking ?? config.thinking ?? 'off';
+  const raw = envThinking ?? config.thinking ?? 'low';
   if (!(THINKING_LEVELS as readonly string[]).includes(raw)) {
     throw new Error(`无效的 thinking 等级：${raw}（可选 ${THINKING_LEVELS.join('/')}）`);
   }
@@ -184,7 +184,7 @@ export async function openProvider(
     throw new Error(`供应商模块 ${config.module} 没有导出工厂 ${config.factory}`);
   }
   const built = (factory as () => unknown)();
-  // deepseek 这类工厂直接返回 Provider；faux 这类返回 { provider, … } 的 wrapper。
+  // 工厂通常直接返回 Provider；faux 这类返回 { provider, … } 的 wrapper。
   const provider = (built as { provider?: { id?: string; name?: string } }).provider ?? built;
   const id = (provider as { id?: unknown }).id;
   if (typeof id !== 'string' || id === '') {

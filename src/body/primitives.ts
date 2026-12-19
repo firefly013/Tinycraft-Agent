@@ -9,16 +9,55 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
-import { withAbort, type ActionContext } from '../shared/body.ts';
+import { withAbort, type ActionContext, type GuardNote } from '../shared/body.ts';
+import { formatItemIdentity, str, type ItemIdentity } from '../shared/live_state.ts';
 import { weaponDps } from './combat.ts';
 import { closeContainer, findCraftingTable } from './crafting.ts';
 import { isFood } from './food.ts';
 import { findFortress, stopFindFortress, type FortressCheckpoint } from './fortress.ts';
 import { liquidKind } from './hazards.ts';
+import { digLiquidRisk } from './liquid_risk.ts';
+import {
+  countInventoryByName,
+  findInventoryItemByName,
+  inventoryItems,
+  normalizeItemName,
+  readItemDetails,
+  readItemIdentity,
+  resolveItem,
+  stripNamespace,
+} from './items.ts';
 import { nearestBlocks, nearestBlocksLoaded } from './ores.ts';
 import { buildNetherPortal, stopNetherPortal, type PortalCheckpoint } from './portal.ts';
 import { stopTradeWithPiglin, tradeWithPiglin, type TradeCheckpoint } from './trade.ts';
 import { markDiscarded, pickupDrops } from './pickup.ts';
+import {
+  INV_SCOPE_KEY,
+  ObservationStore,
+  describeSlotItem,
+  guardObserved,
+  invSlotAllowedInWindow,
+  parseSlotAddress,
+  planMove,
+  sameItemIdentity,
+  sameItemKind,
+  validateSwap,
+  type BlockPos,
+  type SlotAddress,
+  type SlotObservation,
+} from './slots.ts';
+import {
+  furnaceAddress,
+  moveInWindow,
+  openWindowContext,
+  readRawSlot,
+  readSlotIdentity,
+  recordPlayerObservations,
+  recordWindowObservations,
+  sleepUntil,
+  swapInWindow,
+  type WindowContext,
+} from './window_ops.ts';
 
 // CJS 互操作：pathfinder 的 `module.exports = {…}` 无法被 Node ESM 静态识别，
 // 命名 import 在运行时会炸，所以统一走 createRequire。
@@ -35,8 +74,12 @@ const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number
 export interface PrimitiveDeps {
   /** 最大自由度寻路配置（可挖、可放、可垫柱）；spawn 之后才构造，用 getter 取。 */
   movements?: () => MovementProfile | null;
+  /** 观察记录存储：与快照共享同一份（守卫比对的就是它）；不给就内部新建。 */
+  observations?: ObservationStore;
   /** 单个原语的超时（毫秒），默认 120 秒；测试会调小。 */
   timeoutMs?: number;
+  /** 守卫观测出口：每次守卫拒绝/避开目标都过一次；观测失败不影响动作。 */
+  onGuard?: (note: GuardNote) => void;
 }
 
 /** 一个身体原语：参数已校验，失败就抛错或回一段事实。 */
@@ -139,8 +182,7 @@ export function pickWeapon(items: readonly { name: string }[]): string | null {
   let best: string | null = null;
   let bestDps = weaponDps(null);
   for (const item of items) {
-    const key = item.name.replace(/^minecraft:/, '');
-    const dps = weaponDps(key);
+    const dps = weaponDps(normalizeItemName(item.name));
     if (dps > bestDps) {
       best = item.name;
       bestDps = dps;
@@ -161,15 +203,6 @@ function stopPvp(bot: any): void {
   } catch {
     // best-effort
   }
-}
-
-/** 看实体（拿不到位置就跳过）。 */
-/** 燃料：煤/木炭按 8 个算，木板/原木按 1.5 个算。 */
-const FUEL_YIELD: Readonly<Record<string, number>> = { coal: 8, charcoal: 8 };
-
-/** 按燃料热值算要几个：煤按 8 个物品、木板按 1.5 个，结果夹在 1..64。 */
-function fuelCountFor(name: string, want: number): number {
-  return Math.min(64, Math.max(1, Math.ceil(want / (FUEL_YIELD[name] ?? 1.5))));
 }
 
 /* ── 挖矿/采集的公共内部逻辑（旧项目真机事故换来的，不是装饰） ── */
@@ -225,13 +258,7 @@ export function blockDropNames(bot: any, blockName: string): string[] {
 
 /** 背包里某物品的总数。 */
 export function countInventory(bot: any, name: string): number {
-  try {
-    return (bot?.inventory?.items?.() ?? [])
-      .filter((entry: any) => entry?.name === name)
-      .reduce((sum: number, entry: any) => sum + Number(entry?.count ?? 0), 0);
-  } catch {
-    return 0;
-  }
+  return countInventoryByName(bot, [name]);
 }
 
 /** 这个原料"能拿到多少"：背包里有算有；没有但能用背包里的东西现做也算一点。 */
@@ -317,7 +344,7 @@ async function descendShaft(
 function digRefusal(block: any): string | null {
   const liquid = liquidKind(block);
   if (liquid != null) return `${liquid === 'lava' ? '岩浆' : '水'}是液体，挖不了`;
-  const name = String(block?.name ?? '').replace('minecraft:', '');
+  const name = stripNamespace(block?.name);
   const UNBREAKABLE = new Set([
     'bedrock',
     'barrier',
@@ -336,98 +363,6 @@ function digRefusal(block: any): string | null {
   if (block?.diggable === false) return `${name} 挖不动（需要工具或根本不可破坏）`;
   const hardness = Number(block?.hardness);
   if (Number.isFinite(hardness) && hardness < 0) return `${name} 不可破坏`;
-  return null;
-}
-
-/**
- * 挖开这个方块之后，液体（水/岩浆）会不会流到 Bot 身上？
- *
- * 判定的是"挖开导致的接触"，不是"Bot 现在是否泡在液体里"：
- * 以目标六邻里的液体为源，按 Minecraft 的流动规则（向下直落、有支撑才水平扩散）
- * 走一遍空气格；只要流到 Bot 的脚下或头部格，就拒绝。
- */
-function digLiquidRisk(
-  bot: any,
-  target: { x: number; y: number; z: number },
-): { kind: 'water' | 'lava'; where: '脚下' | '头部' } | null {
-  const pos = bot.entity?.position;
-  if (pos == null) return null;
-  const tx = Math.floor(target.x);
-  const ty = Math.floor(target.y);
-  const tz = Math.floor(target.z);
-  const feet = { x: Math.floor(pos.x), y: Math.floor(pos.y + 0.1), z: Math.floor(pos.z) };
-  const head = { x: feet.x, y: feet.y + 1, z: feet.z };
-  const isPassable = (x: number, y: number, z: number): boolean => {
-    if (x === tx && y === ty && z === tz) return true; // 挖开后就是空气
-    const block = bot.blockAt(new Vec3(x, y, z));
-    if (block == null) return false;
-    return String(block.boundingBox ?? '') === 'empty';
-  };
-  const liquidAt = (x: number, y: number, z: number): 'water' | 'lava' | null =>
-    liquidKind(bot.blockAt(new Vec3(x, y, z)));
-  const isBotCell = (x: number, y: number, z: number): boolean =>
-    x === feet.x && z === feet.z && (y === feet.y || y === head.y);
-
-  // 目标本身是液体：挖它就是直接接触。
-  const selfLiquid = liquidAt(tx, ty, tz);
-  if (selfLiquid != null) return { kind: selfLiquid, where: '脚下' };
-
-  type Cell = { x: number; y: number; z: number; kind: 'water' | 'lava' };
-  const queue: Cell[] = [];
-  const seen = new Set<string>();
-  const push = (cell: Cell): void => {
-    const key = `${cell.x},${cell.y},${cell.z}`;
-    if (seen.has(key)) return;
-    if (Math.abs(cell.x - tx) > 6 || Math.abs(cell.z - tz) > 6) return;
-    if (cell.y > ty + 2 || cell.y < ty - 6) return;
-    seen.add(key);
-    queue.push(cell);
-  };
-  for (const [dx, dy, dz] of [
-    [0, 1, 0],
-    [0, -1, 0],
-    [1, 0, 0],
-    [-1, 0, 0],
-    [0, 0, 1],
-    [0, 0, -1],
-  ]) {
-    const x = tx + dx;
-    const y = ty + dy;
-    const z = tz + dz;
-    const kind = liquidAt(x, y, z);
-    if (kind == null) continue;
-    // Bot 自己那格本来就有液体：只说明"已经泡着"，不是"挖开导致的接触"。
-    if (isBotCell(x, y, z)) continue;
-    push({ x, y, z, kind });
-  }
-
-  while (queue.length > 0 && seen.size <= 32) {
-    const cell = queue.shift() as Cell;
-    if (isBotCell(cell.x, cell.y, cell.z)) {
-      // 已经泡在液体里的那格不算"新接触"；只有空气格被淹才算。
-      if (liquidAt(cell.x, cell.y, cell.z) != null) continue;
-      return { kind: cell.kind, where: cell.y === feet.y ? '脚下' : '头部' };
-    }
-    // 向下直落
-    if (isPassable(cell.x, cell.y - 1, cell.z)) {
-      push({ x: cell.x, y: cell.y - 1, z: cell.z, kind: cell.kind });
-    }
-    // 水平扩散：目标格或空气，且下方有支撑（否则应该继续往下落）
-    for (const [dx, dz] of [
-      [1, 0],
-      [-1, 0],
-      [0, 1],
-      [0, -1],
-    ]) {
-      const nx = cell.x + dx;
-      const nz = cell.z + dz;
-      if (!isPassable(nx, cell.y, nz)) continue;
-      const below = bot.blockAt(new Vec3(nx, cell.y - 1, nz));
-      const supported = below != null && (String(below.boundingBox ?? '') === 'block' || liquidKind(below) != null);
-      if (!supported) continue;
-      push({ x: nx, y: cell.y, z: nz, kind: cell.kind });
-    }
-  }
   return null;
 }
 
@@ -482,7 +417,7 @@ function diagnoseCraftFailure(bot: any, itemId: number, count: number, table: an
   }
   if (missing.length > 0) return `材料不够，缺 ${missing.join('、')}`;
   if (table == null) return '材料够了，但需要工作台：先 craft crafting_table（工具会自动放）或者 placeBlock 放一个';
-  return '材料够了但没合成成功，再试一次';
+  return '材料够了但没合成成功。';
 }
 /** 这个配方需要多少原料已经"够"（按次数 times 算）；用来在多个同族配方里挑可行的那个。 */
 function recipeReadiness(bot: any, recipe: any, times: number, table: any): number {
@@ -606,7 +541,7 @@ async function ensureHarvestTool(bot: any, block: any): Promise<void> {
     const harvest = block?.harvestTools;
     if (harvest == null) return;
     const ids = new Set<number>(Object.keys(harvest).map(Number));
-    const item = bot.inventory.items().find((entry: any) => ids.has(Number(entry.type)));
+    const item = inventoryItems(bot).find((entry: any) => ids.has(Number(entry.type)));
     if (item != null && bot.heldItem?.name !== item.name) await bot.equip(item, 'hand');
   } catch {
     // 没工具就交给调用方按 planDig 报错。
@@ -633,7 +568,7 @@ function planDig(bot: any, block: any, force: boolean): { ok: boolean; note: str
   if (force || bot?.game?.gameMode === 'creative' || canHarvestWith(bot, block)) return { ok: true, note: '' };
   return {
     ok: false,
-    note: `手上没有能收获 ${block.name} 的工具（当前是 ${bot?.heldItem?.name ?? '空手'}）；去背包换工具，或者用 force:true 只求挖开。`,
+    note: `手上没有能收获 ${block.name} 的工具（当前是 ${bot?.heldItem?.name ?? '空手'}；背包已自动搜索并尝试装备，没有可用的收获工具）；用 force:true 只求挖开（无掉落），或先合成能收获的工具。`,
   };
 }
 
@@ -672,7 +607,7 @@ function resolveEntityTarget(
 
 /** 按物品类型决定装备到哪个部位（旧 equip 的 bodyPartForItem 简化版）。 */
 function bodyPartForItem(name: string): 'hand' | 'head' | 'torso' | 'legs' | 'feet' | 'off-hand' {
-  const key = name.replace(/^minecraft:/, '');
+  const key = normalizeItemName(name);
   if (key.endsWith('_helmet') || key === 'turtle_helmet' || key === 'carved_pumpkin') return 'head';
   if (key.endsWith('_chestplate') || key === 'elytra') return 'torso';
   if (key.endsWith('_leggings')) return 'legs';
@@ -681,328 +616,130 @@ function bodyPartForItem(name: string): 'hand' | 'head' | 'torso' | 'legs' | 'fe
   return 'hand';
 }
 
-/* ── 容器工具（存储）：inspect 看 / loot 全拿 / take 拿指定 / put 存指定 ── */
-
-const CONTAINER_BLOCK_NAMES = [
-  'chest',
-  'trapped_chest',
-  'barrel',
-  'ender_chest',
-  'hopper',
-  'dispenser',
-  'dropper',
-  'brewing_stand',
-  'crafting_table',
-  'enchanting_table',
-  'anvil',
-  'chipped_anvil',
-  'damaged_anvil',
-  'shulker_box',
-];
-const FURNACE_BLOCK_NAMES = new Set([
-  'furnace',
-  'lit_furnace',
-  'blast_furnace',
-  'lit_blast_furnace',
-  'smoker',
-  'lit_smoker',
-]);
-
-/** 熔炉三个槽的显示名。槽是**按名字**读写的，不是按索引——所以熔炉不归 container 管。 */
-const FURNACE_SLOT_LABELS: Record<string, string> = { input: '原料槽', fuel: '燃料槽', output: '产物槽' };
-
-function slotLabel(slot: string): string {
-  return FURNACE_SLOT_LABELS[slot] ?? '槽';
+/**
+ * smelt 检查点：续做与 Stop 清理都靠它找回熔炉与原来源槽；loaded=false 表示投料被打断。
+ * expectedInput/expectedFuel 是投料时原料/燃料的完整身份：续做按种类核对炉槽与源槽——
+ * 抢占可能把槽位里的物品换掉，不核对就会把错误的物品搬进炉槽烧掉（spec §6.7）。
+ */
+interface SmeltCheckpoint {
+  op: 'smelt';
+  furnace: { x: number; y: number; z: number };
+  /** 动作发生时的维度：续做先比维度——不同维度的同一坐标不是同一座熔炉。 */
+  dimension: string;
+  /** 原料/燃料源槽与产物目标 to 的槽位地址（to 可为 null），全部是 inv:9–44。 */
+  input: string;
+  fuel: string;
+  to: string | null;
+  /** 投料时期望的原料/燃料身份（含数量与耐久/附魔/自定义名称）。 */
+  expectedInput: ItemIdentity;
+  expectedFuel: ItemIdentity;
+  loaded: boolean;
 }
 
-function itemText(item: any): string {
-  return item == null ? '空' : `${item.name}×${item.count}`;
+/**
+ * placeBlock 检查点：续做靠它找回主手槽并按完整身份核对剩余（未放成功时数量不变）。
+ * hand 是装备时主手 stack 的完整身份——只比名字和数量挡不住同名不同实例的替换
+ * （比如自定义名称不同的两叠 dirt，spec §6.5.5）。
+ */
+interface PlaceBlockCheckpoint {
+  /** 来源槽地址（args.slot 规范化后）。 */
+  slot: string;
+  /** 装备后的主手槽地址（inv:36+quickBarSlot）。 */
+  handSlot: string;
+  /** 装备时主手 stack 的完整身份。 */
+  hand: ItemIdentity;
 }
 
-/** 找熔炉：给了 coords 就查那个方块，否则找 4 格内；都不是熔炉族就报清楚。 */
-function findFurnaceBlock(bot: any, coords: unknown): any | string {
-  const parsed = parseCoords(coords);
-  if (parsed != null) {
-    const block = bot.blockAt(new Vec3(parsed.x, parsed.y, parsed.z));
-    if (block == null) return `(${parsed.x},${parsed.y},${parsed.z}) 看不到方块`;
-    if (!FURNACE_BLOCK_NAMES.has(String(block.name ?? ''))) {
-      return `(${parsed.x},${parsed.y},${parsed.z}) 是 ${String(block.name)}，不是熔炉`;
-    }
-    return block;
+/**
+ * placeHere 检查点：续做按 cells 与 hand 从断点继续，不重放已完成步骤。
+ * cells 是已垫高的格子（按顺序）：续做先逐格核对世界进度——垫好的格被破坏/换掉时
+ * 停止，不在不一致的塔上继续垫；hand 是主手 slot 在该断点的完整身份（数量=期望剩余）。
+ */
+interface PlaceHereCheckpoint {
+  /** 已垫高的格子坐标（按垫放顺序；长度即已垫格数）。 */
+  cells: BlockPos[];
+  /** 装备后的主手槽地址：stack 在这里，续做按它核对内容。 */
+  handSlot: string;
+  /** 该断点期望的主手完整身份（count = 装备数量 - 已垫格数）。 */
+  hand: ItemIdentity;
+}
+
+/** smelt 的来源/目标槽必须是熔炉窗口里的 inv:9–44：护甲槽（5–8）与副手槽（45）不在窗口中。 */
+function invAddressRejection(label: string, address: SlotAddress): string | null {
+  if (address.scope !== 'inv') {
+    return `${label} 必须是玩家背包槽位地址（inv:*），收到 ${address.raw}；熔炉与容器槽位不是 smelt 的来源/目标。`;
   }
-  const ids = [
-    ...new Set(
-      [...FURNACE_BLOCK_NAMES]
-        .map((name) => bot.registry?.blocksByName?.[name]?.id)
-        .filter((id: unknown): id is number => typeof id === 'number'),
-    ),
-  ];
-  const block = bot.findBlock({ matching: ids, maxDistance: 4 });
-  return block ?? '附近 4 格没有熔炉：先 goTo 过去，或者 placeBlock 放一个';
-}
-
-/** 把背包里的方块放到脚边（第一个能放的位置）；放不成就返回 null。 */
-async function placeBlockAdjacent(bot: any, itemName: string, context: ActionContext): Promise<any | null> {
-  const item = bot.inventory.items().find((entry: any) => entry?.name === itemName);
-  if (item == null) return null;
-  const base = bot.entity?.position?.floored?.();
-  if (base == null) return null;
-  for (const [dx, dz] of [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ] as const) {
-    const ground = bot.blockAt(new Vec3(base.x + dx, base.y - 1, base.z + dz));
-    const above = bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
-    if (ground == null || ground.name === 'air' || above == null || above.name !== 'air') continue;
-    try {
-      await bot.equip(item, 'hand');
-      await abortable(bot.placeBlock(ground, new Vec3(0, 1, 0)), context);
-      await sleep(200);
-      return bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz)) ?? null;
-    } catch {
-      // 换个位置再试。
-    }
-  }
-  // 四面都被占（矿洞/树冠里很常见）：挖掉脚边一块墙，腾出位置再放。
-  for (const [dx, dz] of [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ] as const) {
-    const cell = bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
-    const ground = bot.blockAt(new Vec3(base.x + dx, base.y - 1, base.z + dz));
-    if (cell == null || ground == null) continue;
-    if (cell.boundingBox !== 'block' || ground.boundingBox !== 'block') continue;
-    try {
-      await abortable(bot.dig(cell), context);
-      await sleep(250);
-      await bot.equip(item, 'hand');
-      await abortable(bot.placeBlock(ground, new Vec3(0, 1, 0)), context);
-      await sleep(200);
-      return bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz)) ?? null;
-    } catch {
-      // 这块挖不动就换下一块。
-    }
+  if (!invSlotAllowedInWindow(address.index as number, 'furnace')) {
+    return `${address.raw} 不能在熔炉窗口中使用：容器/熔炉窗口只有 inv:9–44，护甲槽（5–8）与副手槽（45）不在窗口中；请先在玩家背包内操作。`;
   }
   return null;
 }
 
-/** 找熔炉；附近没有但背包里有，就自己放一个（小模型不会算"该放在哪一格"）。 */
-async function findOrPlaceFurnace(bot: any, coords: unknown, context: ActionContext): Promise<any | string> {
-  const found = findFurnaceBlock(bot, coords);
-  if (typeof found !== 'string') return found;
-  if (parseCoords(coords) != null) return found;
-  const placed = await placeBlockAdjacent(bot, 'furnace', context);
-  if (placed != null && FURNACE_BLOCK_NAMES.has(String(placed.name ?? ''))) return placed;
-  return found;
-}
-/** 解析模型给的 `"x,y,z"`；格式不对返回 null，由调用方给可行动的回执。 */
-function parseCoords(raw: unknown): { x: number; y: number; z: number } | null {
-  if (typeof raw !== 'string') return null;
-  const parts = raw.split(',').map((part) => Number(part.trim()));
-  if (parts.length !== 3 || !parts.every(Number.isFinite)) return null;
-  return { x: parts[0]!, y: parts[1]!, z: parts[2]! };
-}
-
-/** 解析 `"iron_ingot:5, coal"`：逗号分隔物品，`name:count` 的 count 可省。 */
-function parseItemSpec(raw: unknown): Array<{ name: string; count: number | null }> {
-  if (typeof raw !== 'string' || raw.trim() === '') return [];
-  return raw
-    .split(',')
-    .map((part) => part.trim())
-    .filter((part) => part !== '')
-    .map((part) => {
-      const [nameRaw, countRaw] = part.split(':');
-      const name = String(nameRaw ?? '')
-        .replace(/^minecraft:/, '')
-        .trim();
-      const count = countRaw == null || countRaw.trim() === '' ? null : Math.max(1, Math.floor(Number(countRaw)));
-      return { name, count: Number.isFinite(count) ? count : null };
-    })
-    .filter((entry) => entry.name !== '');
-}
-
-/** 找容器：给了 coords 就用它，否则找 4 格内最近的；熔炉会被明确引导到 furnace 工具。 */
-function findContainerBlock(bot: any, args: Record<string, unknown>): any | string {
-  const coords = parseCoords(args.coords);
-  if (coords != null) {
-    const block = bot.blockAt(new Vec3(coords.x, coords.y, coords.z));
-    if (block == null) return `(${coords.x},${coords.y},${coords.z}) 看不到方块`;
-    if (FURNACE_BLOCK_NAMES.has(String(block.name ?? ''))) {
-      return `(${coords.x},${coords.y},${coords.z}) 是熔炉：用 furnace 工具（read / put / take / smelt）`;
-    }
-    return block;
+/**
+ * 解析 smelt 的三个槽位地址：input/fuel 必填、to 可选；全部必须是 inv:9–44，
+ * 且 input 与 fuel 不能是同一槽。拒绝发生在开窗与投料之前——非法引用绝不映射出错误的窗口索引。
+ */
+function parseSmeltAddresses(raws: {
+  input: unknown;
+  fuel: unknown;
+  to: unknown;
+}): { ok: true; input: SlotAddress; fuel: SlotAddress; to: SlotAddress | null } | { ok: false; message: string } {
+  if (raws.input == null) {
+    return {
+      ok: false,
+      message: 'smelt 需要 input：原料源槽地址，比如 inv:12（整叠投入 furnace:input）。',
+    };
   }
-  const ids = [
-    ...new Set(
-      CONTAINER_BLOCK_NAMES.map((name) => bot.registry?.blocksByName?.[name]?.id).filter(
-        (id: unknown): id is number => typeof id === 'number',
-      ),
-    ),
-  ];
-  const block = bot.findBlock({ matching: ids, maxDistance: 4 });
-  return block ?? '附近 4 格没有容器：先 goTo 过去，或在参数里给 coords';
+  if (raws.fuel == null) {
+    return {
+      ok: false,
+      message: 'smelt 需要 fuel：燃料源槽地址，比如 inv:14（整叠投入 furnace:fuel）。',
+    };
+  }
+  const parsedInput = parseSlotAddress(raws.input);
+  if (!parsedInput.ok) return parsedInput;
+  const parsedFuel = parseSlotAddress(raws.fuel);
+  if (!parsedFuel.ok) return parsedFuel;
+  const inputRejection = invAddressRejection('input', parsedInput.address);
+  if (inputRejection != null) return { ok: false, message: inputRejection };
+  const fuelRejection = invAddressRejection('fuel', parsedFuel.address);
+  if (fuelRejection != null) return { ok: false, message: fuelRejection };
+  if (parsedInput.address.raw === parsedFuel.address.raw) {
+    return {
+      ok: false,
+      message: `input 与 fuel 不能是同一槽位（都是 ${parsedInput.address.raw}）；一叠物品只能投入一个熔炉槽。`,
+    };
+  }
+  if (raws.to == null) return { ok: true, input: parsedInput.address, fuel: parsedFuel.address, to: null };
+  const parsedTo = parseSlotAddress(raws.to);
+  if (!parsedTo.ok) return parsedTo;
+  const toRejection = invAddressRejection('to', parsedTo.address);
+  if (toRejection != null) return { ok: false, message: toRejection };
+  return { ok: true, input: parsedInput.address, fuel: parsedFuel.address, to: parsedTo.address };
 }
 
-/** 打开容器窗口；有界——openContainer 可能永远不 resolve。 */
-async function openContainerWindow(bot: any, block: any, context: ActionContext): Promise<any> {
-  const name = String(block.name ?? '');
-  return bounded(bot.openContainer(block), context, undefined, 10_000, `打开 ${name} 超过 10 秒`);
+/** 产物/燃料路由的回执行：移了多少、去了哪；装不下的剩余是多少、留在哪。 */
+function routedMoveLine(
+  prefix: string,
+  verb: string,
+  identity: ItemIdentity,
+  moved: number,
+  remaining: SlotObservation,
+  destRaw: string,
+  stayRaw: string,
+): string {
+  const head = `${prefix}：${formatItemIdentity({ ...identity, count: moved })} ${verb} ${destRaw}`;
+  return remaining == null ? `${head}。` : `${head}；${formatItemIdentity(remaining)} 装不下，留在 ${stayRaw}。`;
 }
 
-/** 读窗口内容；假窗口/读失败一律当空，不抛。 */
-function containerItems(win: any): any[] {
-  try {
-    const items = typeof win?.containerItems === 'function' ? win.containerItems() : [];
-    return Array.isArray(items) ? items : [];
-  } catch {
-    return [];
-  }
-}
-
-/** 把窗口内容压成一行 `name×count`，同类合并；空容器写“空”。 */
-function formatContainerItems(items: readonly any[]): string {
-  if (items.length === 0) return '空';
-  const counts = new Map<string, number>();
-  for (const item of items) {
-    if (item?.name == null) continue;
-    counts.set(item.name, (counts.get(item.name) ?? 0) + Number(item.count ?? 1));
-  }
-  return [...counts.entries()].map(([name, count]) => `${name}×${count}`).join('、');
-}
-
-/** 从已打开的容器里取出匹配的物品；`spec` 为空表示全拿走。 */
-async function withdrawMatching(
-  win: any,
-  spec: Array<{ name: string; count: number | null }>,
-  context: ActionContext,
-): Promise<string[]> {
-  const done: string[] = [];
-  const wanted = spec.length > 0 ? spec : null;
-  for (const item of containerItems(win)) {
-    if (item?.name == null) continue;
-    const match = wanted?.find((entry) => entry.name === item.name || item.name.includes(entry.name));
-    if (wanted != null && match == null) continue;
-    const count = Math.min(Number(item.count ?? 1), match?.count ?? Number(item.count ?? 1));
-    if (!(count > 0)) continue;
-    await bounded(win.withdraw(item.type, null, count), context, undefined, 10_000, `从容器取 ${item.name} 超过 10 秒`);
-    done.push(`${item.name}×${count}`);
-  }
-  return done;
-}
-
-/** 把背包里匹配的物品放进已打开的容器；`spec` 为空就什么都不做。 */
-async function depositMatching(
-  win: any,
-  bot: any,
-  spec: Array<{ name: string; count: number | null }>,
-  context: ActionContext,
-): Promise<string[]> {
-  const done: string[] = [];
-  if (spec.length === 0) return done;
-  for (const entry of spec) {
-    const item = bot.inventory.items().find((candidate: any) => candidate.name === entry.name);
-    if (item == null) continue;
-    const count = Math.min(Number(item.count ?? 1), entry.count ?? Number(item.count ?? 1));
-    if (!(count > 0)) continue;
-    await bounded(win.deposit(item.type, null, count), context, undefined, 10_000, `往容器放 ${item.name} 超过 10 秒`);
-    done.push(`${item.name}×${count}`);
-  }
-  return done;
-}
-
-/** 熔炉烧炼一整轮：校验参数 → 找炉 → 放燃料和原料 → 等产物 → 取走。 */
-async function smeltInFurnace(
-  bot: any,
-  args: Record<string, unknown>,
-  context: ActionContext,
-  timeoutMs: number,
-  resumeFrom: unknown,
-): Promise<string> {
-  const spec = parseItemSpec(args.items);
-  if (spec.length !== 1) return 'smelt 需要 items：一种原料，例如 "iron_ore:5"';
-  const entry = spec[0];
-  const want = Math.min(64, Math.max(1, entry.count ?? 1));
-  const input = bot.registry?.itemsByName?.[entry.name];
-  if (input == null) return `没有叫 ${entry.name} 的物品`;
-  const fuelName = String(args.fuel ?? '')
-    .replace(/^minecraft:/, '')
-    .trim();
-  if (fuelName === '') return 'smelt 需要 fuel：燃料名，比如 coal、charcoal、oak_planks';
-  const fuel = bot.inventory.items().find((candidate: any) => candidate.name === fuelName);
-  if (fuel == null) return `背包里没有燃料 ${fuelName}`;
-  const fuelId = bot.registry?.itemsByName?.[fuelName]?.id ?? fuel.type;
-  // 被打断后回来续做：检查点里有熔炉坐标就回现场；没有就重新找。
-  const resume = resumeFrom as { furnace?: { x: number; y: number; z: number } } | null | undefined;
-  const resumeAt = resume?.furnace ?? null;
-  const block =
-    resumeAt != null
-      ? await walkBackToFurnace(bot, resumeAt, context)
-      : await findOrPlaceFurnace(bot, args.coords, context);
-  if (typeof block === 'string') return block;
-  const where =
-    block.position == null
-      ? String(block.name ?? '熔炉')
-      : `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
-  // **预写日志**：先记下现场，再动炉子。Stop 的清理和抢占后的续做都靠它找回来。
-  if (resumeAt == null && block.position != null) {
-    context.checkpoint({
-      op: 'smelt',
-      furnace: { x: block.position.x, y: block.position.y, z: block.position.z },
-      item: entry.name,
-      want,
-      fuel: fuelName,
-    });
-  }
-  let win: any = null;
-  try {
-    win = await bounded(bot.openFurnace(block), context, undefined, 10_000, `打开 ${where} 超过 10 秒`);
-    if (resumeAt != null) {
-      // 按观测继续，不重放：槽里还有料就不重复投，缺什么补什么。
-      if (win.inputItem() == null) await win.putInput(input.id, null, want);
-      if (win.fuelItem() == null) await win.putFuel(fuelId, null, fuelCountFor(fuelName, want));
-    } else {
-      await win.putFuel(fuelId, null, fuelCountFor(fuelName, want));
-      await win.putInput(input.id, null, want);
-    }
-    const deadline = Date.now() + timeoutMs;
-    while (!context.signal.aborted && Date.now() < deadline) {
-      const output = win.outputItem();
-      if (output != null && (output.count >= want || win.inputItem() == null)) break;
-      await sleep(500);
-    }
-    if (context.signal.aborted) return `烧炼 ${entry.name} 被打断（熔炉窗口已关）`;
-    const output = win.outputItem();
-    if (output == null) return `投入 ${want} 个 ${entry.name}，但输出槽是空的（燃料或时间不够）`;
-    const got = output.count;
-    const gotName = output.name;
-    await win.takeOutput();
-    return `烧出 ${got} 个 ${gotName}（投入 ${want} 个 ${entry.name}）`;
-  } catch (error: unknown) {
-    if (context.signal.aborted) return `烧炼 ${entry.name} 被打断（熔炉窗口已关）`;
-    return `烧炼 ${entry.name} 失败：${errorText(error)}`;
-  } finally {
-    try {
-      win?.close?.();
-    } catch {
-      // 关不掉不影响主流程。
-    }
-  }
-}
-/** 回到熔炉旁：已经在 3 格内就直接用，否则寻路过去。返回方块或人话错误。 */
-async function walkBackToFurnace(
-  bot: any,
-  at: { x: number; y: number; z: number },
-  context: ActionContext,
-): Promise<any | string> {
-  const block = bot.blockAt(new Vec3(at.x, at.y, at.z));
-  const usable = block != null && FURNACE_BLOCK_NAMES.has(String(block.name ?? ''));
+/**
+ * 走回检查点的熔炉坐标：已在 3 格内就不用动，否则寻路过去（只走回，绝不自动放置）。
+ * 返回该坐标的方块（可能为 null）；它是不是熔炉由 openWindowContext 校验，这里不再查方块名。
+ */
+async function walkBackToFurnace(bot: any, at: BlockPos, context: ActionContext): Promise<any | string> {
   const position = bot.entity?.position;
   const distance = position == null ? 0 : Math.hypot(position.x - at.x, position.y - at.y, position.z - at.z);
-  if (usable && distance <= 3) return block;
+  if (distance <= 3) return bot.blockAt(new Vec3(at.x, at.y, at.z));
   if (typeof bot.pathfinder?.goto !== 'function') return '回不到熔炉：没有寻路';
   try {
     await bounded(
@@ -1016,66 +753,154 @@ async function walkBackToFurnace(
     if (context.signal.aborted) return '回熔炉被中断了';
     return `回不到熔炉：${errorText(error)}`;
   }
-  const back = bot.blockAt(new Vec3(at.x, at.y, at.z));
-  if (back == null || !FURNACE_BLOCK_NAMES.has(String(back.name ?? ''))) {
-    return `(${at.x},${at.y},${at.z}) 已经不是熔炉了`;
-  }
-  return back;
+  return bot.blockAt(new Vec3(at.x, at.y, at.z));
 }
 
 /**
- * **有序停机的清理**：把熔炉三个槽里的东西都取回背包（产物 → 原料 → 燃料），再关窗。
- *
- * 只有 `smelt` 会写检查点（它会把东西留在炉子里）；手动 put/take 不写，所以 Stop
- * 不会去动用户故意存进去的东西。
+ * **有序停机的清理**：按 output → input → fuel 顺序把熔炉三槽收回背包，
+ * 优先退回检查点的来源槽（to/input/fuel）；来源槽收不下时在 inv:9–44 找第一个可接收槽；
+ * 都放不下就留在炉内并如实报告。只处理 smelt 检查点——模型经 moveItem 故意存进去的东西不被 Stop 动。
+ * 清理也是槽位操作：结束前按回读结果刷新观察记录（炉三槽 + inv:9–44），
+ * 否则炉子作用域的观察永远停在清理前，下一次快照只刷新 inv，模型按 Stop 回执行动会被误拒。
  */
-async function cleanFurnaceOnStop(bot: any, context: ActionContext, checkpoint: unknown): Promise<string> {
-  const saved = checkpoint as { op?: string; furnace?: { x: number; y: number; z: number } } | null | undefined;
-  // 只有 smelt 会往炉子里投料；put/take 是模型故意的存取，不能被 Stop 清掉。
+async function cleanFurnaceOnStop(
+  bot: any,
+  context: ActionContext,
+  checkpoint: unknown,
+  readbackTimeoutMs: number | undefined,
+  observations: ObservationStore,
+): Promise<string> {
+  const saved = checkpoint as SmeltCheckpoint | null | undefined;
+  // 只有 smelt 会往炉子里投料；其它检查点（或没有）不触发清理。
   if (saved?.op !== 'smelt' || saved.furnace == null) return '';
   const at = saved.furnace;
-  const block = await walkBackToFurnace(bot, at, context);
-  if (typeof block === 'string') return `熔炉没清：${block}`;
+  const walked = await walkBackToFurnace(bot, at, context);
+  if (typeof walked === 'string') return `熔炉没清：${walked}`;
+  const opened = await openWindowContext(bot, 'furnace', [], `${at.x},${at.y},${at.z}`, context);
+  if (!opened.ok) return `熔炉没清：${opened.message}`;
+  const { ctx, close } = opened;
+  const block = ctx.block;
+  const where = `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
   const taken: string[] = [];
-  let win: any = null;
+  const left: string[] = [];
+  const failures: string[] = [];
   try {
-    win = await bounded(bot.openFurnace(block), context, undefined, 3_000, '打开熔炉超时');
-    const takeOne = async (slot: 'output' | 'input' | 'fuel'): Promise<void> => {
-      const item = typeof win?.[`${slot}Item`] === 'function' ? win[`${slot}Item`]() : null;
-      const take = slot === 'output' ? win.takeOutput : slot === 'input' ? win.takeInput : win.takeFuel;
-      if (item == null || typeof take !== 'function') return;
-      try {
-        await bounded(take.call(win), context, undefined, 3_000, `取${slotLabel(slot)}超时`);
-        taken.push(`${item.name}×${item.count}`);
-      } catch {
-        // 单个槽取不出来就继续取别的；超时/断线会由外层 context 收口。
+    for (const slotName of ['output', 'input', 'fuel'] as const) {
+      const slot = furnaceAddress(slotName);
+      const identity = readSlotIdentity(ctx, slot);
+      if (identity == null) continue;
+      const stackSize = Number(readRawSlot(ctx, slot)?.stackSize ?? 64);
+      // 去处：优先检查点里的来源槽（output→to、input→input、fuel→fuel）；
+      // 来源槽收不下（被异类占用/已满/没有来源槽/解析不了）时，在 inv:9–44 找第一个可接收槽。
+      const sourceRaw = slotName === 'output' ? saved.to : slotName === 'input' ? saved.input : saved.fuel;
+      const source = sourceRaw == null ? null : parseSlotAddress(sourceRaw);
+      type MovePlan = { moved: number; expectedFrom: SlotObservation; expectedTo: SlotObservation };
+      let dest: SlotAddress | null = null;
+      let plan: MovePlan | null = null;
+      if (source != null && source.ok) {
+        const candidate = planMove(
+          identity,
+          readSlotIdentity(ctx, source.address),
+          null,
+          stackSize,
+          slot.raw,
+          source.address.raw,
+        );
+        if (candidate.ok) {
+          dest = source.address;
+          plan = candidate;
+        }
       }
-    };
-    await takeOne('output');
-    await takeOne('input');
-    await takeOne('fuel');
-    return taken.length > 0 ? `熔炉已清空（取回 ${taken.join('、')}）` : '熔炉已经是空的';
-  } catch (error: unknown) {
-    return `熔炉没清完：${errorText(error)}`;
-  } finally {
-    try {
-      win?.close?.();
-    } catch {
-      // 关不掉不影响主流程。
+      if (dest == null || plan == null) {
+        const target = findLootTarget(ctx, slot, identity, stackSize);
+        if (target != null) {
+          dest = target.to;
+          plan = target;
+        }
+      }
+      // 每槽只移一次：移动失败说明状态未确认，不再对这个槽发起第二次移动，重读后如实报告。
+      if (dest != null && plan != null) {
+        const result = await moveInWindow(
+          bot,
+          ctx,
+          slot,
+          dest,
+          plan.moved,
+          plan.expectedFrom,
+          plan.expectedTo,
+          context,
+          readbackTimeoutMs,
+        );
+        if (result.ok) {
+          taken.push(`${formatItemIdentity({ ...identity, count: plan.moved })} → ${dest.raw}`);
+        } else {
+          failures.push(result.message);
+        }
+      }
+      // 重读：炉里还剩的（收不下、移动失败或只放下一部分）如实列为「留下」
+      const remaining = readSlotIdentity(ctx, slot);
+      if (remaining != null) left.push(`${slot.raw}=${describeSlotItem(remaining)}`);
     }
+    // 观察记录按回读结果刷新（炉三槽 + inv:9–44）：回执说的「留下/取回」就是模型下一步能看到的内容。
+    recordWindowObservations(observations, ctx);
+    if (taken.length === 0 && left.length === 0 && failures.length === 0) return `${where} 已经是空的。`;
+    const lines = [`${where} 清理：`];
+    lines.push(taken.length > 0 ? `取回：${taken.join('、')}` : '取回：没有');
+    lines.push(left.length > 0 ? `留下：${left.join('、')}` : '留下：没有');
+    if (failures.length > 0) lines.push(`失败：${failures.join('')}`);
+    return lines.join('\n');
+  } finally {
+    close();
   }
 }
+
+/**
+ * loot 的可接收槽查找：容器窗口里的玩家区只有 inv:9–44（护甲 5–8 与副手 45 不在窗口中），
+ * 按槽号顺序找第一个能放下该物品的槽——空槽，或身份组件相同（忽略数量）且没满的同类槽。
+ * 找到后搬运数量与期望结果交给 planMove 推导（与 moveItem 共用同一真源）：空槽收整叠、
+ * 同类槽收到容量上限，装不下的留在容器槽。找不到返回 null（背包放不下）。
+ */
+function findLootTarget(
+  ctx: WindowContext,
+  from: SlotAddress,
+  fromIdentity: SlotObservation,
+  maxStack: number,
+): { to: SlotAddress; moved: number; expectedFrom: SlotObservation; expectedTo: SlotObservation } | null {
+  for (let slot = 9; slot <= 44; slot++) {
+    const to: SlotAddress = { scope: 'inv', index: slot, raw: `inv:${slot}` };
+    const toIdentity = readSlotIdentity(ctx, to);
+    // 可接收 = 空槽，或同类（身份组件相同，忽略数量）且还有容量的槽。
+    if (toIdentity != null && !(sameItemKind(fromIdentity, toIdentity) && toIdentity.count < maxStack)) continue;
+    const plan = planMove(fromIdentity, toIdentity, null, maxStack, from.raw, to.raw);
+    // 可接收槽必过 planMove（不同物品与满槽已在上面排除）；此分支只为类型收窄，不会执行。
+    if (!plan.ok) continue;
+    return { to, moved: plan.moved, expectedFrom: plan.expectedFrom, expectedTo: plan.expectedTo };
+  }
+  return null;
+}
+
 /** 造齐身体原语。Stop / UpdateGoal 不在这里（它们不属于身体）。 */
 export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<string, Primitive> {
+  // 观察记录存储：装配层传入与快照共享的那份；没传就自己建一份（守卫用，后续任务消费）。
+  const observations = deps.observations ?? new ObservationStore();
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timeoutSeconds = Math.round(timeoutMs / 1000);
+  /** 守卫观测：每次守卫拒绝/避开目标留一条结构化记录；观测失败不影响动作本身。 */
+  const noteGuard = (guard: string, detail: string): void => {
+    if (deps.onGuard == null) return;
+    try {
+      deps.onGuard({ guard, detail });
+    } catch {
+      // 吞掉：观测钩子失败不影响动作。
+    }
+  };
   /** 收方块：priorInput = 已经收了多少（续做时从检查点来，第一次是 0）。 */
   async function collectBlockRun(
     args: Record<string, unknown>,
     context: ActionContext,
     priorInput: number,
   ): Promise<string> {
-    const name = String(args.type).replace(/^minecraft:/, '');
+    const name = normalizeItemName(args.type);
     const want = Math.min(64, Math.max(1, Number(args.count ?? 1)));
     const scope = String(args.scope ?? 'near');
     if (scope !== 'near' && scope !== 'loaded')
@@ -1099,21 +924,24 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     // **不把寻路+挖矿+捡起全交给 collectblock 插件**：真机上插件对“石头”
     // 目标会把 pathfinder 拖成内存炸弹（1GB/20 秒，进程 OOM 退出）。这里
     // 自己走：通常步行靠近 → 换收获工具 → dig → 捡；每一步都有超时/取消。
-    // 水里挖矿掉落会沉水里、人也会被淹：先把人挪到干的地方。
 
-    // 挖不动的（液体/基岩等）直接跳过；紧挨着水/岩浆的也跳过。
+    // 挖不动的（液体/基岩等）直接跳过——这是方块自身的事实，与位置无关。
+    // 液体风险不在扫描时判：那时人还没就位，远处判水流会漏放危险目标；
+    // 全拒又把“先挪走”抛给模型。判定放在循环内挖前一刻（见下）。
     const diggableTargets = targets.filter((target: any) => {
       const block = bot.blockAt(target.position);
       return block != null && digRefusal(block) == null;
     });
+    if (diggableTargets.length < targets.length) {
+      noteGuard(
+        'dig-refusal',
+        `collectBlock ${name}：${targets.length - diggableTargets.length}/${targets.length} 个目标挖不动（液体/不可破坏）`,
+      );
+    }
     if (diggableTargets.length === 0) {
       return `收集 ${name}：找到的 ${targets.length} 个目标都挖不动（液体/不可破坏）`;
     }
-    const dryTargets = diggableTargets.filter((target: any) => digLiquidRisk(bot, target.position) == null);
-    if (dryTargets.length === 0) {
-      return `收集 ${name}：附近 ${targets.length} 个目标挖开后都会把水/岩浆引到身上，先 goTo 到别处再挖。`;
-    }
-    const safeTargets = dryTargets;
+    let skipped = 0;
     const dropNames = blockDropNames(bot, name);
     const countDrops = (): number => dropNames.reduce((sum, drop) => sum + countInventory(bot, drop), 0);
     const before = countDrops();
@@ -1123,7 +951,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     try {
       await bounded(
         (async () => {
-          for (const target of safeTargets) {
+          for (const target of diggableTargets) {
             if (context.signal.aborted || got >= want) break;
             const block = bot.blockAt(target.position);
             if (block == null || block.name === 'air') continue;
@@ -1138,6 +966,17 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
             } catch {
               if (context.signal.aborted) throw new Error('aborted');
               continue; // 够不着就换下一个目标
+            }
+            // 挖前一刻、人已就位：按当前真实位置判液体。会流到身上就当场
+            // 避开这个目标换下一个——工具自己消化，不把“先挪走”抛给模型。
+            const risk = digLiquidRisk(bot, target.position);
+            if (risk != null) {
+              skipped += 1;
+              noteGuard(
+                'dig-liquid',
+                `collectBlock ${name} 目标 (${target.position.x},${target.position.y},${target.position.z})：挖开之后${risk.kind === 'lava' ? '岩浆' : '水'}会流到${risk.where}`,
+              );
+              continue;
             }
             await ensureHarvestTool(bot, block);
             const plan = planDig(bot, block, false);
@@ -1178,18 +1017,112 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     if (finalGot !== got) context.checkpoint({ got: finalGot });
     const picked = await pickupDrops(bot, context);
     const drops = dropNames.join('、');
-    return `收集 ${name}：掉了 ${drops}，本次新增 ${Math.max(0, finalGot - prior)} 个，累计 ${finalGot}/${want}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
+    return `收集 ${name}：掉了 ${drops}，本次新增 ${Math.max(0, finalGot - prior)} 个，累计 ${finalGot}/${want}${skipped > 0 ? `；避开 ${skipped} 个挖开会引水/岩浆到身上的目标` : ''}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
   }
-  /** 跳起垫脚：priorPlaced = 已经垫了几格（续做时从检查点来，第一次是 0）。 */
+  /**
+   * placeBlock/placeHere 共用的槽位校验（同一入口，不为单个工具写分支）：
+   * 解析地址（仅 inv:5–45）→ 读原始物品与身份 → 模型来源快照守卫 → 非空 →
+   * type 必须与槽位物品一致。全部拒绝都发生在第一次修改之前；容器/熔炉槽位
+   * 引用明确拒绝，绝不映射到背包槽位号上。
+   */
+  function preparePlaceSlot(
+    args: Record<string, unknown>,
+    context: ActionContext,
+    tool: string,
+  ): { ok: true; address: SlotAddress; raw: any; identity: ItemIdentity } | { ok: false; message: string } {
+    const parsed = parseSlotAddress(args.slot);
+    if (!parsed.ok) return { ok: false, message: parsed.message };
+    if (parsed.address.scope !== 'inv') {
+      return {
+        ok: false,
+        message: `${tool} 只能从玩家背包槽位取物品（inv:5–inv:45），收到 ${parsed.address.raw}；容器与熔炉里的物品请先用 moveItem 搬进背包。`,
+      };
+    }
+    const raw = bot.inventory.slots[parsed.address.index as number] ?? null;
+    const identity = readItemIdentity(raw, bot.registry);
+    // 快照守卫只约束模型来源的动作：反射/目标型直接读当前槽位。
+    // 守卫先于空槽判定（与 inventory 同则）：观察后变空报「已变化」、未观察的空槽报「还没有观察过」。
+    if (context.origin !== 'reflex') {
+      const rejection = guardObserved(observations, INV_SCOPE_KEY, parsed.address.raw, identity);
+      if (rejection != null) return { ok: false, message: rejection };
+    }
+    if (identity == null) return { ok: false, message: `槽位 ${parsed.address.raw} 是空的。` };
+    const type = normalizeItemName(args.type);
+    if (type !== identity.name) {
+      return { ok: false, message: `槽位 ${parsed.address.raw} 是 ${identity.name}，不是 ${type}。` };
+    }
+    return { ok: true, address: parsed.address, raw, identity };
+  }
+
+  /** 按检查点的主手槽地址读原始物品与身份（resume 校验共用入口）：地址非法如实报错，不猜槽位号。 */
+  function readCheckpointHandSlot(
+    handSlotRaw: string,
+  ): { ok: true; raw: any; identity: SlotObservation } | { ok: false; message: string } {
+    const parsed = parseSlotAddress(handSlotRaw);
+    if (!parsed.ok || parsed.address.scope !== 'inv') {
+      return { ok: false, message: `检查点的主手槽地址 ${handSlotRaw} 不合法。` };
+    }
+    const raw = bot.inventory.slots[parsed.address.index as number] ?? null;
+    return { ok: true, raw, identity: readItemIdentity(raw, bot.registry) };
+  }
+
+  /**
+   * 跳起垫脚：从指定槽位取方块，跳起来在脚下放。resumeFrom 是 placeHere 检查点（null = 首次执行）：
+   * 首次做共用槽位校验与 count 校验（执行前），装备后写初始检查点（已垫格子与主手完整身份），从 0 循环；
+   * 续做以检查点期望状态为基准（spec 6.7，不再按观察记录拒绝）——先逐格核对已垫格子还在（塔的世界进度），
+   * 格子数已达 count 返回完成确认，否则按完整身份核对主手槽与期望剩余（同名不同实例也区分），
+   * 一致从断点继续且不重放已完成步骤，不一致停止并报告当前状态。
+   */
   async function placeHereRun(
     args: Record<string, unknown>,
     context: ActionContext,
-    priorPlaced: number,
+    resumeFrom: PlaceHereCheckpoint | null,
   ): Promise<string> {
-    const name = String(args.type).replace(/^minecraft:/, '');
-    const count = Math.max(1, Math.min(8, Math.floor(Number(args.count ?? 1)) || 1));
-    const item = bot.inventory.items().find((entry: any) => entry.name === name);
-    if (item == null) return `背包里没有 ${name}`;
+    const type = normalizeItemName(args.type);
+    const count = Number(args.count ?? 1);
+    let raw: any;
+    let cells: BlockPos[];
+    let handIdentity: ItemIdentity;
+    if (resumeFrom != null) {
+      // 续做：先逐格核对塔——已垫的格子被破坏/换掉时世界与检查点进度不符，
+      // 停止并如实报告，不在不一致的塔上继续垫（spec §6.5.5）。
+      cells = resumeFrom.cells.map((cell) => ({ x: cell.x, y: cell.y, z: cell.z }));
+      for (const [i, cell] of cells.entries()) {
+        const block = bot.blockAt(new Vec3(cell.x, cell.y, cell.z));
+        const name = block == null ? '' : normalizeItemName(block.name);
+        if (name !== type) {
+          return [
+            `续做停止：第 ${i + 1} 格已垫方块 (${cell.x},${cell.y},${cell.z}) 现在是 ${block == null ? '看不到' : block.name}，不是检查点记录的 ${type}。`,
+            `塔与检查点进度不符（检查点记录已垫 ${cells.length} 格）；已停止续做，请重新观察后再决定。`,
+          ].join('\n');
+        }
+      }
+      if (cells.length >= count) return `续做确认：已垫高 ${cells.length} 格，不用再垫`;
+      // 主手槽按完整身份核对（数量 = 期望剩余；耐久/附魔/自定义名称也参与比对）。
+      handIdentity = resumeFrom.hand;
+      const hand = readCheckpointHandSlot(resumeFrom.handSlot);
+      if (!hand.ok) return `续做停止：${hand.message}`;
+      if (!sameItemIdentity(hand.identity, handIdentity)) {
+        return [
+          `续做停止：主手槽 ${resumeFrom.handSlot} 与检查点期望不符。`,
+          `检查点期望 ${formatItemIdentity(handIdentity)}；当前主手 ${describeSlotItem(hand.identity)}。`,
+          `已垫高 ${cells.length} 格；请重新观察快照再决定。`,
+        ].join('\n');
+      }
+      raw = hand.raw;
+    } else {
+      const prepared = preparePlaceSlot(args, context, 'placeHere');
+      if (!prepared.ok) return prepared.message;
+      // count 校验：正整数、1–8 且不超源槽数量——全部在第一次修改之前。
+      if (!Number.isInteger(count) || count < 1) return `count 必须是正整数，收到 ${count}。`;
+      if (count > 8) return `垫高一次最多 8 格，收到 ${count}。`;
+      if (count > prepared.identity.count) {
+        return `槽位 ${prepared.address.raw} 只有 ${prepared.identity.count} 个，最多垫 ${prepared.identity.count} 格。`;
+      }
+      raw = prepared.raw;
+      cells = [];
+      handIdentity = { ...prepared.identity };
+    }
     const air = (block: any): boolean =>
       block != null && (block.boundingBox === 'empty' || ['air', 'cave_air', 'void_air'].includes(String(block.name)));
     const waitFor = async (check: () => boolean, timeoutMs: number): Promise<boolean> => {
@@ -1201,10 +1134,18 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       }
       return false;
     };
-    let placed = Math.max(0, Math.floor(Number(priorPlaced) || 0));
-    for (let step = placed; step < count; step += 1) {
+    /**
+     * 垫脚一步的环境检查（纯读取，零修改）：已落地、头顶两格畅通、脚下有实心参照方块。
+     * 失败回执按已垫格数区分「已垫 N 格」与首格失败，与旧版文案一致。
+     */
+    const checkJumpSpot = async (): Promise<
+      { ok: true; cell: { x: number; y: number; z: number }; reference: any } | { ok: false; message: string }
+    > => {
       if (!(await waitFor(() => bot.entity?.onGround === true, 2_000))) {
-        return placed > 0 ? `垫高了 ${placed} 格；人在空中/没落地，先停下` : '人没站在地上，垫不了';
+        return {
+          ok: false,
+          message: cells.length > 0 ? `垫高了 ${cells.length} 格；人在空中/没落地` : '人没站在地上，垫不了',
+        };
       }
       const position = bot.entity.position;
       const cell = { x: Math.floor(position.x), y: Math.floor(position.y), z: Math.floor(position.z) };
@@ -1212,14 +1153,54 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         !air(bot.blockAt(new Vec3(cell.x, cell.y + 1, cell.z))) ||
         !air(bot.blockAt(new Vec3(cell.x, cell.y + 2, cell.z)))
       ) {
-        return placed > 0 ? `垫高了 ${placed} 格；头顶被挡，跳不起来` : '头顶被挡，跳不起来';
+        return {
+          ok: false,
+          message: cells.length > 0 ? `垫高了 ${cells.length} 格；头顶被挡，跳不起来` : '头顶被挡，跳不起来',
+        };
       }
       const reference = bot.blockAt(new Vec3(cell.x, cell.y - 1, cell.z));
       if (reference == null || reference.boundingBox !== 'block') {
-        return placed > 0 ? `垫高了 ${placed} 格；脚下不是实心方块` : '脚下不是实心方块，垫不了';
+        return {
+          ok: false,
+          message: cells.length > 0 ? `垫高了 ${cells.length} 格；脚下不是实心方块` : '脚下不是实心方块，垫不了',
+        };
       }
-      await bot.equip(item, 'hand');
-      const startY = position.y;
+      return { ok: true, cell, reference };
+    };
+    // 首次执行：环境检查在装备之前——equip 会把 stack 移进主手槽（可能与原快捷栏物品对调），
+    // 是第一次修改；环境失败必须先于它判定，绝不留下「垫脚失败但 stack 已搬家」的半完成状态。
+    // 续做：stack 本就在手槽（原 run 的装备是检查点基准），循环内逐步检查为准。
+    if (resumeFrom == null) {
+      const spot = await checkJumpSpot();
+      if (!spot.ok) return spot.message;
+    }
+    // 装备到主手：先关掉可能开着的容器窗口，否则装备会点到容器槽位。
+    closeContainer(bot);
+    try {
+      await bot.equip(raw, 'hand');
+    } catch (error: unknown) {
+      if (context.signal.aborted) return '垫脚被中断';
+      return `装备 ${type} 失败：${errorText(error)}`;
+    }
+    // 装备之后的失败返回都先按回读刷新观察：装备与已垫格已经改了槽位/世界，
+    // 不刷新会让模型下一次槽位操作被过期观察误拒（首格环境失败在装备之前，零修改不刷新）。
+    const failAfterEquip = (message: string): string => {
+      recordPlayerObservations(bot, observations);
+      return message;
+    };
+    // 主手槽地址：装备可能切换快捷栏选中格，装备之后再读 quickBarSlot。
+    const handIndex = 36 + Number(bot.quickBarSlot);
+    const handSlotRaw = `inv:${handIndex}`;
+    if (resumeFrom == null) {
+      // 预写日志：续做按已垫格子与主手完整身份从断点继续。
+      context.checkpoint({ cells: [], handSlot: handSlotRaw, hand: { ...handIdentity } });
+    }
+    for (let step = cells.length; step < count; step += 1) {
+      // 每步以检查时刻为准重查环境（装备与上一步之间世界可能已变化）。
+      const spot = await checkJumpSpot();
+      if (!spot.ok) return failAfterEquip(spot.message);
+      const { cell, reference } = spot;
+      const startY = bot.entity.position.y;
       bot.setControlState?.('jump', true);
       const jumped = await waitFor(
         () => bot.entity.position.y >= startY + 1.0 && Number(bot.entity.velocity?.y ?? 0) <= 0.15,
@@ -1227,7 +1208,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       );
       if (!jumped) {
         bot.setControlState?.('jump', false);
-        return placed > 0 ? `垫高了 ${placed} 格；这次没跳起来` : '没跳起来（可能被挡住）';
+        return failAfterEquip(cells.length > 0 ? `垫高了 ${cells.length} 格；这次没跳起来` : '没跳起来（可能被挡住）');
       }
       try {
         await bounded(
@@ -1235,25 +1216,520 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           context,
           () => bot.stopDigging?.(),
           5_000,
-          `放 ${name} 超过 5 秒`,
+          `放 ${type} 超过 5 秒`,
         );
       } catch (error: unknown) {
         bot.setControlState?.('jump', false);
-        if (context.signal.aborted) return `垫脚被中断（已垫 ${placed} 格）`;
-        return `垫脚时没放成 ${name}：${errorText(error)}（已垫 ${placed} 格）`;
+        if (context.signal.aborted) return failAfterEquip(`垫脚被中断（已垫 ${cells.length} 格）`);
+        return failAfterEquip(`垫脚时没放成 ${type}：${errorText(error)}（已垫 ${cells.length} 格）`);
       }
       bot.setControlState?.('jump', false);
       await waitFor(() => bot.entity.onGround === true, 2_000);
       const after = bot.blockAt(new Vec3(cell.x, cell.y, cell.z));
-      if (after == null || after.name !== name) {
-        return placed > 0
-          ? `垫高了 ${placed} 格；下一格没放成（回读 ${after?.name ?? '未知'}）`
-          : `没放成 ${name}（回读 ${after?.name ?? '未知'}）`;
+      if (after == null || after.name !== type) {
+        return failAfterEquip(
+          cells.length > 0
+            ? `垫高了 ${cells.length} 格；下一格没放成（回读 ${after?.name ?? '未知'}）`
+            : `没放成 ${type}（回读 ${after?.name ?? '未知'}）`,
+        );
       }
-      placed += 1;
-      context.checkpoint({ placed });
+      cells.push({ x: cell.x, y: cell.y, z: cell.z });
+      handIdentity = { ...handIdentity, count: handIdentity.count - 1 };
+      // 检查点写副本：编排层会存下这个值，后续步骤不能改动已存的内容。
+      context.checkpoint({
+        cells: cells.map((placed) => ({ ...placed })),
+        handSlot: handSlotRaw,
+        hand: { ...handIdentity },
+      });
     }
-    return `跳起来垫了 ${placed} 格（${name}）`;
+    // 主手槽剩余回读：报事实，不报期望值。
+    recordPlayerObservations(bot, observations);
+    const remaining = readItemIdentity(bot.inventory.slots[handIndex] ?? null, bot.registry);
+    return `跳起来垫了 ${cells.length} 格（${type}），${handSlotRaw} 现在 ${describeSlotItem(remaining)}`;
+  }
+
+  /**
+   * 在指定坐标放一格方块：共用槽位校验 → 世界检查 → 支撑面搜索 → 装备到主手 →
+   * 写检查点 → 放置 + 回读 → 记录观察。resumeFrom 是 placeBlock 检查点（null = 首次执行）：
+   * 目标已是该方块返回续做确认；否则按完整身份核对主手槽（未放成功时数量不变，
+   * 同名不同实例也能区分），一致继续放置，不一致停止并报告当前状态。
+   * 所有失败都在第一次修改之前判定。
+   */
+  async function placeBlockRun(
+    args: Record<string, unknown>,
+    context: ActionContext,
+    resumeFrom: PlaceBlockCheckpoint | null,
+  ): Promise<string> {
+    const type = normalizeItemName(args.type);
+    const position = new Vec3(Number(args.x), Number(args.y), Number(args.z));
+    const where = `(${position.x},${position.y},${position.z})`;
+    const target = bot.blockAt(position);
+    if (target == null) return `${where} 看不到（区块没加载）`;
+    const targetName = String(target.name);
+    // 目标已经是我们要放的方块：不是失败，是"上次已经放好/不用再放"。
+    if (targetName === type) {
+      return resumeFrom != null
+        ? `续做确认：${where} 已经是 ${type}，上次已经放好，不需要再放`
+        : `${where} 已经是 ${type}，不用再放`;
+    }
+    const replaceable =
+      target.boundingBox === 'empty' ||
+      ['air', 'cave_air', 'void_air', 'water', 'lava', 'short_grass', 'tall_grass'].includes(targetName);
+    if (!replaceable) return `${where} 已经有 ${targetName}，不能再放 ${type}`;
+
+    // 物品引用：首次执行做共用槽位校验（含快照守卫）；续做以检查点为基准（spec 6.7），
+    // 按完整身份核对主手槽（未放成功时数量不变；耐久/附魔/自定义名称也参与比对——
+    // 同名不同实例的 stack 被换掉时能发现），不再按观察记录拒绝。
+    let raw: any;
+    let slotRaw: string;
+    let checkpointHand: ItemIdentity | null = null;
+    if (resumeFrom != null) {
+      const hand = readCheckpointHandSlot(resumeFrom.handSlot);
+      if (!hand.ok) return `续做停止：${hand.message}`;
+      const handIdentity = hand.identity;
+      if (!sameItemIdentity(handIdentity, resumeFrom.hand)) {
+        return [
+          `续做停止：主手槽 ${resumeFrom.handSlot} 与检查点期望不符。`,
+          `检查点期望 ${formatItemIdentity(resumeFrom.hand)}；当前主手 ${describeSlotItem(handIdentity)}。`,
+          `目标 ${where} 现在是 ${targetName}，还没放上 ${resumeFrom.hand.name}；请重新观察快照再决定。`,
+        ].join('\n');
+      }
+      raw = hand.raw;
+      slotRaw = resumeFrom.slot;
+    } else {
+      const prepared = preparePlaceSlot(args, context, 'placeBlock');
+      if (!prepared.ok) return prepared.message;
+      raw = prepared.raw;
+      slotRaw = prepared.address.raw;
+      checkpointHand = prepared.identity;
+    }
+
+    // 找可依附的面：优先脚下，其次四周，最后头顶。只对“实心方块”放。
+    const offsets: Array<{ dx: number; dy: number; dz: number; face: any }> = [
+      { dx: 0, dy: -1, dz: 0, face: new Vec3(0, 1, 0) },
+      { dx: 0, dy: 1, dz: 0, face: new Vec3(0, -1, 0) },
+      { dx: -1, dy: 0, dz: 0, face: new Vec3(1, 0, 0) },
+      { dx: 1, dy: 0, dz: 0, face: new Vec3(-1, 0, 0) },
+      { dx: 0, dy: 0, dz: -1, face: new Vec3(0, 0, 1) },
+      { dx: 0, dy: 0, dz: 1, face: new Vec3(0, 0, -1) },
+    ];
+    const found = offsets
+      .map((offset) => {
+        const ref = bot.blockAt(new Vec3(position.x + offset.dx, position.y + offset.dy, position.z + offset.dz));
+        return ref == null ? null : { ref, face: offset.face };
+      })
+      .find((entry) => entry != null && entry.ref.name !== 'air' && entry.ref.boundingBox === 'block');
+    if (found == null) return `(${position.x},${position.y},${position.z}) 周围没有可依附的实心方块，放不了 ${type}`;
+
+    // 装备到主手：先关掉可能开着的容器窗口，否则装备会点到容器槽位。
+    closeContainer(bot);
+    try {
+      await bot.equip(raw, 'hand');
+    } catch (error: unknown) {
+      if (context.signal.aborted) return `放 ${type} 被中断了`;
+      return `装备 ${type} 失败：${errorText(error)}`;
+    }
+    // 主手槽地址：装备可能切换快捷栏选中格，装备之后再读 quickBarSlot。
+    const handSlotRaw = `inv:${36 + Number(bot.quickBarSlot)}`;
+    if (checkpointHand != null) {
+      // 预写日志：续做靠它找回主手槽并按完整身份核对剩余数量。
+      context.checkpoint({ slot: slotRaw, handSlot: handSlotRaw, hand: checkpointHand });
+    }
+    try {
+      await abortable(bot.placeBlock(found.ref, found.face), context, () => bot.stopDigging?.());
+    } catch (error: unknown) {
+      if (context.signal.aborted) return `放 ${type} 被中断了`;
+      return `没放成 ${type}：${errorText(error)}`;
+    }
+    // 回读：放置是服务器仲裁的，本地 resolve 不等于真的放下。
+    const after = bot.blockAt(position);
+    const actual = after?.name ?? '未知';
+    if (after == null || normalizeItemName(actual) !== type) {
+      return `尝试把 ${type} 放到 ${where}，但回读是 ${actual}`;
+    }
+    recordPlayerObservations(bot, observations);
+    return `从 ${slotRaw} 在 ${where} 放了 ${type}（回读 ${actual}）`;
+  }
+  /**
+   * 按指定实例烧炼一整轮：校验地址 → 开炉 →（首次）三槽全空 + 快照守卫 → 整叠投料 →
+   * 等待 → 产物路由（绝不覆盖已有物品）→ 燃料退回 → 记录观察。
+   * resumeFrom 是 smelt 检查点：续做先比维度再走回炉子，按检查点期望身份核对炉槽与源槽——
+   * loaded=false 补投或跳过（已投的不重投、种类不符就停止），loaded=true 只等待与路由
+   * （炉槽种类不符同样停止）；超时/中断/投料失败如实报告现场与收拾指路，不假装完成。
+   */
+  async function smeltInFurnace(
+    args: Record<string, unknown>,
+    context: ActionContext,
+    resumeFrom: unknown,
+  ): Promise<string> {
+    const resume = resumeFrom as SmeltCheckpoint | null | undefined;
+    const resumeAt = resume?.op === 'smelt' && resume.furnace != null ? resume : null;
+
+    // 地址：首次来自 args，续做来自检查点（spec 6.7：续做以检查点期望状态为基准，不按观察记录重拒）
+    const addresses = parseSmeltAddresses(
+      resumeAt != null
+        ? { input: resumeAt.input, fuel: resumeAt.fuel, to: resumeAt.to }
+        : { input: args.input, fuel: args.fuel, to: args.to },
+    );
+    if (!addresses.ok) return addresses.message;
+    const { input, fuel, to } = addresses;
+
+    // 续做：先比维度再走回检查点的熔炉（只走回，不自动放置）——不同维度的同一坐标
+    // 不是同一座熔炉；是不是熔炉由 openWindowContext 校验。
+    if (resumeAt != null) {
+      const dimension = str(bot.game?.dimension) ?? '';
+      if (dimension !== resumeAt.dimension) {
+        return [
+          '续做停止：动作发生在别的维度，检查点的熔炉坐标在这里不是同一座熔炉。',
+          `检查点维度 ${resumeAt.dimension || '未知'}，当前维度 ${dimension || '未知'}；已停止续做，请重新观察后再决定。`,
+        ].join('\n');
+      }
+      const walked = await walkBackToFurnace(bot, resumeAt.furnace, context);
+      if (typeof walked === 'string') return walked;
+    }
+    const coords = resumeAt != null ? `${resumeAt.furnace.x},${resumeAt.furnace.y},${resumeAt.furnace.z}` : args.coords;
+    const opened = await openWindowContext(bot, 'furnace', [], coords, context);
+    if (!opened.ok) return opened.message;
+    const { ctx, close } = opened;
+    const block = ctx.block;
+    const where = `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
+    const inputSlot = furnaceAddress('input');
+    const fuelSlot = furnaceAddress('fuel');
+    const outputSlot = furnaceAddress('output');
+
+    /** 投一整叠：源槽 → 熔炉逻辑槽；回读确认源槽变空、炉槽得到物品。失败返回消息。 */
+    const loadOne = async (
+      source: SlotAddress,
+      slot: SlotAddress,
+      sourceIdentity: SlotObservation,
+    ): Promise<string | null> => {
+      const maxStack = Number(readRawSlot(ctx, source)?.stackSize ?? 64);
+      const plan = planMove(sourceIdentity, null, null, maxStack, source.raw, slot.raw);
+      // 源非空 + 空目标必过 planMove；此分支只为类型收窄，不会执行
+      if (!plan.ok) return plan.message;
+      const result = await moveInWindow(
+        bot,
+        ctx,
+        source,
+        slot,
+        plan.moved,
+        plan.expectedFrom,
+        plan.expectedTo,
+        context,
+        deps.timeoutMs,
+      );
+      return result.ok ? null : result.message;
+    };
+
+    /** 当前现场一行：炉三槽与来源/目标槽的实读内容（停止/失败回执共用同一格式）。 */
+    const sceneLine = (): string => {
+      const parts = [
+        `furnace:input=${describeSlotItem(readSlotIdentity(ctx, inputSlot))}`,
+        `furnace:fuel=${describeSlotItem(readSlotIdentity(ctx, fuelSlot))}`,
+        `furnace:output=${describeSlotItem(readSlotIdentity(ctx, outputSlot))}`,
+        `${input.raw}=${describeSlotItem(readSlotIdentity(ctx, input))}`,
+        `${fuel.raw}=${describeSlotItem(readSlotIdentity(ctx, fuel))}`,
+      ];
+      if (to != null) parts.push(`${to.raw}=${describeSlotItem(readSlotIdentity(ctx, to))}`);
+      return parts.join('、');
+    };
+
+    /**
+     * 续做停止回执：按当前现场刷新观察记录并列出炉三槽与来源/目标槽，指路
+     * furnace read / moveItem——停止之后模型能直接按这些观察行动，不必先重读。
+     */
+    const resumeStop = (head: string): string => {
+      recordWindowObservations(observations, ctx);
+      return [
+        head,
+        `当前现场：${sceneLine()}。`,
+        '续做已停止，没有继续烧炼；请 furnace read 确认现场后，用 moveItem 取回或重新烧炼。',
+      ].join('\n');
+    };
+
+    /**
+     * 投料失败回执：原语正常返回意味着这次 smelt 已结束——编排层不会再续做，
+     * Stop 也看不到检查点，「Stop 清理或续做可收回」是做不到的建议。按当前现场
+     * 刷新观察记录，列出炉三槽与来源/目标槽，指路 furnace read / moveItem 收拾。
+     * 转移状态确不确定由错误本身携带（"未做任何修改"/"状态未确认"/"回读不符"），
+     * 不确定时上面的 furnace read 指路就是先确认再行动。
+     */
+    const loadFailure = (head: string, detail: string): string => {
+      recordWindowObservations(observations, ctx);
+      return [
+        `${where} ${head}：${detail}`,
+        `当前现场：${sceneLine()}。`,
+        '本次 smelt 已结束：不会再自动续做，Stop 也不会清理这次投料。',
+        '请先 furnace read 确认现场，再用 moveItem 取回原料/燃料或重新烧炼。',
+      ].join('\n');
+    };
+
+    try {
+      if (resumeAt == null) {
+        // 首次：三槽必须全空——任一槽有东西就拒绝并展示当前内容（先记观察，模型下一步能按它行动）
+        const currentInputSlot = readSlotIdentity(ctx, inputSlot);
+        const currentFuelSlot = readSlotIdentity(ctx, fuelSlot);
+        const currentOutputSlot = readSlotIdentity(ctx, outputSlot);
+        if (currentInputSlot != null || currentFuelSlot != null || currentOutputSlot != null) {
+          recordWindowObservations(observations, ctx);
+          return [
+            `${where} 不是空的，smelt 不投入任何物品（未做修改）：`,
+            `furnace:input=${describeSlotItem(currentInputSlot)}`,
+            `furnace:fuel=${describeSlotItem(currentFuelSlot)}`,
+            `furnace:output=${describeSlotItem(currentOutputSlot)}`,
+            '请先用 moveItem 清空三槽，或改用 moveItem 逐槽操作。',
+          ].join('\n');
+        }
+        const inputIdentity = readSlotIdentity(ctx, input);
+        const fuelIdentity = readSlotIdentity(ctx, fuel);
+        // 快照守卫（只约束模型来源）：来源/目标槽必须与模型最近看到的一致；续做不重查（检查点是基准）
+        if (context.origin !== 'reflex') {
+          const guarded: Array<[SlotAddress, SlotObservation]> = [
+            [input, inputIdentity],
+            [fuel, fuelIdentity],
+          ];
+          if (to != null) guarded.push([to, readSlotIdentity(ctx, to)]);
+          for (const [address, identity] of guarded) {
+            const rejection = guardObserved(observations, INV_SCOPE_KEY, address.raw, identity);
+            if (rejection != null) return rejection;
+          }
+        }
+        if (inputIdentity == null) {
+          return `源槽 ${input.raw} 是空的，无法烧炼；请先看快照确认原料在哪一格。`;
+        }
+        if (fuelIdentity == null) {
+          return `源槽 ${fuel.raw} 是空的，无法烧炼；请先看快照确认燃料在哪一格。`;
+        }
+        // **预写日志**：先记现场再动炉子；Stop 清理与续做都靠它找回熔炉、来源槽与
+        // 投料时的期望身份——续做按身份核对炉槽/源槽，抢占换物后不会烧错物品。
+        const pos = ctx.block.position as BlockPos;
+        const checkpoint: SmeltCheckpoint = {
+          op: 'smelt',
+          furnace: { x: pos.x, y: pos.y, z: pos.z },
+          dimension: str(bot.game?.dimension) ?? '',
+          input: input.raw,
+          fuel: fuel.raw,
+          to: to?.raw ?? null,
+          expectedInput: inputIdentity,
+          expectedFuel: fuelIdentity,
+          loaded: false,
+        };
+        context.checkpoint(checkpoint);
+        const inputError = await loadOne(input, inputSlot, inputIdentity);
+        if (inputError != null) return loadFailure('smelt 投料失败', inputError);
+        // 投原料隔着一次 await：期间服务端槽位同步可能已改变燃料源槽。移动前必须重读
+        // 并与投料前的身份比对——变化了就停下如实报告现场，绝不按旧身份搬运
+        // （旧数量/旧期望会让回读空转满超时，还把错误的物品搬进炉槽）。
+        const freshFuel = readSlotIdentity(ctx, fuel);
+        if (!sameItemIdentity(freshFuel, fuelIdentity)) {
+          recordWindowObservations(observations, ctx);
+          return [
+            `${where} smelt 投料中止：${input.raw} 的原料已投入 furnace:input，但燃料源槽 ${fuel.raw} 在投料期间变化，燃料未动。`,
+            `${fuel.raw} 已变化：投料前 ${describeSlotItem(fuelIdentity)}，现在是 ${describeSlotItem(freshFuel)}。`,
+            `炉内现场：furnace:input=${describeSlotItem(readSlotIdentity(ctx, inputSlot))}、furnace:fuel=${describeSlotItem(readSlotIdentity(ctx, fuelSlot))}、furnace:output=${describeSlotItem(readSlotIdentity(ctx, outputSlot))}。`,
+            '请先看快照确认燃料槽，再用 moveItem 取回原料或重新烧炼。',
+          ].join('\n');
+        }
+        const fuelError = await loadOne(fuel, fuelSlot, freshFuel);
+        if (fuelError != null) {
+          return loadFailure('smelt 投料失败', `${fuelError} ${input.raw} 的原料已投入 furnace:input，燃料未投入。`);
+        }
+        context.checkpoint({ ...checkpoint, loaded: true });
+      } else if (resumeAt.loaded !== true) {
+        // 续做补投：按检查点的期望身份核对——炉槽已有期望物品视为已投（烧掉一部分
+        // 数量减少也允许，不重投）；炉槽空则源槽必须还是期望物品。抢占可能把炉槽或
+        // 源槽换成别的物品：种类不符就停止并报告现场，绝不把错误的物品烧掉。
+        for (const [source, slot, expected] of [
+          [input, inputSlot, resumeAt.expectedInput],
+          [fuel, fuelSlot, resumeAt.expectedFuel],
+        ] as Array<[SlotAddress, SlotAddress, ItemIdentity]>) {
+          const inFurnace = readSlotIdentity(ctx, slot);
+          if (inFurnace != null) {
+            if (!sameItemKind(inFurnace, expected)) {
+              return resumeStop(
+                `续做停止：${slot.raw} 现在是 ${describeSlotItem(inFurnace)}，与检查点期望的 ${formatItemIdentity(expected)} 不是同一种物品——炉槽在抢占期间被换过，不拿错误的物品继续烧炼。`,
+              );
+            }
+            continue; // 炉槽是期望物品：已投过，不重投
+          }
+          const sourceIdentity = readSlotIdentity(ctx, source);
+          if (sourceIdentity == null) {
+            if (readSlotIdentity(ctx, outputSlot) == null) {
+              return resumeStop(
+                `续做停止：源槽 ${source.raw} 已空，而 ${slot.raw} 与 furnace:output 都是空的，这叠材料已经不在了，无法继续烧炼。`,
+              );
+            }
+            continue; // 产物还在：烧炼已发生或正在进行，跳过这槽
+          }
+          if (!sameItemKind(sourceIdentity, expected)) {
+            return resumeStop(
+              `续做停止：源槽 ${source.raw} 现在是 ${describeSlotItem(sourceIdentity)}，与检查点期望的 ${formatItemIdentity(expected)} 不是同一种物品——源槽在抢占期间被换过，不把错误的物品搬进炉槽。`,
+            );
+          }
+          const error = await loadOne(source, slot, sourceIdentity);
+          if (error != null) return loadFailure('续做补投失败', error);
+        }
+        context.checkpoint({ ...resumeAt, loaded: true });
+      } else {
+        // loaded=true：不重复投料；但炉槽必须还是期望物品——抢占期间被换过就停止并
+        // 如实报告，不拿错误的物品继续等待/路由/退燃料。炉槽已空（烧完/被取走）
+        // 由等待循环与产物路由如实处理。
+        for (const [slot, expected] of [
+          [inputSlot, resumeAt.expectedInput],
+          [fuelSlot, resumeAt.expectedFuel],
+        ] as Array<[SlotAddress, ItemIdentity]>) {
+          const inFurnace = readSlotIdentity(ctx, slot);
+          if (inFurnace == null) continue;
+          if (!sameItemKind(inFurnace, expected)) {
+            return resumeStop(
+              `续做停止：${slot.raw} 现在是 ${describeSlotItem(inFurnace)}，与检查点期望的 ${formatItemIdentity(expected)} 不是同一种物品——炉槽在抢占期间被换过，不拿错误的物品继续烧炼。`,
+            );
+          }
+        }
+      }
+
+      // 等待：每 500ms 读 furnace:input 与 furnace:output；输入空/产物满栈/超时/中断退出。
+      // 满栈用的是原料物品的堆叠上限：产物满栈时熔炉烧不下去，继续等就是卡死。
+      const inputStackSize = Number((readRawSlot(ctx, inputSlot) ?? readRawSlot(ctx, input))?.stackSize ?? 64);
+      const deadline = Date.now() + timeoutMs;
+      let interrupted = false;
+      let waitLine = '';
+      for (;;) {
+        if (context.signal.aborted) {
+          interrupted = true;
+          break;
+        }
+        const currentInput = readSlotIdentity(ctx, inputSlot);
+        if (currentInput == null) {
+          waitLine = '等待：原料已全部烧完，furnace:input 空。';
+          break;
+        }
+        const currentOutput = readSlotIdentity(ctx, outputSlot);
+        if (currentOutput != null && currentOutput.count >= inputStackSize) {
+          waitLine = `等待：产物满栈（${describeSlotItem(currentOutput)}），提前停止；furnace:input 还剩 ${describeSlotItem(currentInput)}。`;
+          break;
+        }
+        if (Date.now() >= deadline) {
+          waitLine = `等待：超时，furnace:input 还剩 ${describeSlotItem(currentInput)}。`;
+          break;
+        }
+        // 遵守取消信号的睡眠：抢占发生时立刻醒来走中断路径，不多等一个 500ms 周期。
+        await sleepUntil(context.signal, 500);
+      }
+      if (interrupted) {
+        // 中断：不再发起任何移动；如实报告炉内现场（续做钩子稍后接着做）
+        recordWindowObservations(observations, ctx);
+        return [
+          `${where} 烧炼被中断：产物与燃料都还没有移动。`,
+          `炉内现场：furnace:input=${describeSlotItem(readSlotIdentity(ctx, inputSlot))}、furnace:fuel=${describeSlotItem(readSlotIdentity(ctx, fuelSlot))}、furnace:output=${describeSlotItem(readSlotIdentity(ctx, outputSlot))}。`,
+        ].join('\n');
+      }
+
+      // 产物路由：绝不覆盖已有物品——目标为空或与产物同类且有余量才移动能放下的数量，
+      // 其余留在 furnace:output 并如实报告。给了 to 就只认 to（重读当前内容）；没给就扫 inv:9–44。
+      const outputIdentity = readSlotIdentity(ctx, outputSlot);
+      const outputStack = Number(readRawSlot(ctx, outputSlot)?.stackSize ?? 64);
+      let outputLine: string;
+      if (outputIdentity == null) {
+        outputLine = '产物：furnace:output 是空的（没有烧出东西）。';
+      } else if (to != null) {
+        const toIdentity = readSlotIdentity(ctx, to);
+        if (toIdentity != null && !sameItemKind(outputIdentity, toIdentity)) {
+          outputLine = `产物：${to.raw} 被 ${describeSlotItem(toIdentity)} 占用，不覆盖；${describeSlotItem(outputIdentity)} 留在 furnace:output。`;
+        } else if (toIdentity != null && toIdentity.count >= outputStack) {
+          outputLine = `产物：${to.raw} 已满（${describeSlotItem(toIdentity)}），无法合并；${describeSlotItem(outputIdentity)} 留在 furnace:output。`;
+        } else {
+          const plan = planMove(outputIdentity, toIdentity, null, outputStack, outputSlot.raw, to.raw);
+          // 空槽或同类有余量必过 planMove（异类与满槽已在上面排除）；此分支只为类型收窄，不会执行
+          if (!plan.ok) {
+            outputLine = `产物：${describeSlotItem(outputIdentity)} 留在 furnace:output（${plan.message}）。`;
+          } else {
+            const result = await moveInWindow(
+              bot,
+              ctx,
+              outputSlot,
+              to,
+              plan.moved,
+              plan.expectedFrom,
+              plan.expectedTo,
+              context,
+              deps.timeoutMs,
+            );
+            outputLine = result.ok
+              ? routedMoveLine('产物', '→', outputIdentity, plan.moved, plan.expectedFrom, to.raw, 'furnace:output')
+              : `产物：移动失败，${describeSlotItem(outputIdentity)} 留在 furnace:output。${result.message}`;
+          }
+        }
+      } else {
+        const target = findLootTarget(ctx, outputSlot, outputIdentity, outputStack);
+        if (target == null) {
+          outputLine = `产物：背包 inv:9–44 没有可接收的槽位，${describeSlotItem(outputIdentity)} 留在 furnace:output。`;
+        } else {
+          const result = await moveInWindow(
+            bot,
+            ctx,
+            outputSlot,
+            target.to,
+            target.moved,
+            target.expectedFrom,
+            target.expectedTo,
+            context,
+            deps.timeoutMs,
+          );
+          outputLine = result.ok
+            ? routedMoveLine(
+                '产物',
+                '→',
+                outputIdentity,
+                result.moved,
+                target.expectedFrom,
+                target.to.raw,
+                'furnace:output',
+              )
+            : `产物：移动失败，${describeSlotItem(outputIdentity)} 留在 furnace:output。${result.message}`;
+        }
+      }
+
+      // 燃料退回：剩余燃料回原 fuel 源槽（空或同类有余量才移动）；否则留在 furnace:fuel 并报告，
+      // 不覆盖、不猜别的槽位。
+      const fuelRemainder = readSlotIdentity(ctx, fuelSlot);
+      const fuelStack = Number(readRawSlot(ctx, fuelSlot)?.stackSize ?? 64);
+      let fuelLine: string;
+      if (fuelRemainder == null) {
+        fuelLine = '燃料：furnace:fuel 是空的（烧完了）。';
+      } else {
+        const fuelTarget = readSlotIdentity(ctx, fuel);
+        if (fuelTarget != null && !sameItemKind(fuelRemainder, fuelTarget)) {
+          fuelLine = `燃料：${fuel.raw} 被 ${describeSlotItem(fuelTarget)} 占用，不覆盖；${describeSlotItem(fuelRemainder)} 留在 furnace:fuel。`;
+        } else {
+          const plan = planMove(fuelRemainder, fuelTarget, null, fuelStack, fuelSlot.raw, fuel.raw);
+          // 这里只可能因「目标已满」拒绝（异类已被 sameItemKind 排除）
+          if (!plan.ok) {
+            fuelLine = `燃料：${fuel.raw} 已满（${describeSlotItem(fuelTarget)}），放不回；${describeSlotItem(fuelRemainder)} 留在 furnace:fuel。`;
+          } else {
+            const result = await moveInWindow(
+              bot,
+              ctx,
+              fuelSlot,
+              fuel,
+              plan.moved,
+              plan.expectedFrom,
+              plan.expectedTo,
+              context,
+              deps.timeoutMs,
+            );
+            fuelLine = result.ok
+              ? routedMoveLine('燃料', '退回', fuelRemainder, plan.moved, plan.expectedFrom, fuel.raw, 'furnace:fuel')
+              : `燃料：退回失败，${describeSlotItem(fuelRemainder)} 留在 furnace:fuel。${result.message}`;
+          }
+        }
+      }
+
+      recordWindowObservations(observations, ctx);
+      return [`${where} 烧炼结果：`, waitLine, outputLine, fuelLine].join('\n');
+    } finally {
+      close();
+    }
   }
   const prims: Record<string, Primitive> = {
     goTo: async (args, context) => {
@@ -1264,10 +1740,8 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
       const start = bot.entity.position;
       const startText = `(${Math.floor(start.x)},${Math.floor(start.y)},${Math.floor(start.z)})`;
-      // 挖到地下水时自动横向换位置再往下（最多换 2 次）：小模型不会自己改坐标。
       let targetX = x;
       let targetZ = z;
-      let relocations = 0;
       // 地下/洞穴里挖出来可能比普通走路慢很多；GoTo 是核心工具，给足预算。
       const goToTimeoutMs = Math.max(timeoutMs, 240_000);
       // 深目标（比如从地表下到 y=-59）A* 搜索量很大：20 秒 thinkTimeout 会超时，
@@ -1298,7 +1772,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       let segment = deepTarget ? 1e9 : 24;
       let lastError = '';
       let stalls = 0;
-      let waterHit = false;
       const startHealth = Number(bot.health ?? 20);
       let healthDropped = false;
       const healthTimer = setInterval(() => {
@@ -1313,19 +1786,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
               bot.stopDigging?.();
             } catch {
               // 停手失败也继续退出，不能继续掉血。
-            }
-          }
-        }
-        // 深目标挖到水里：直接停手换位置（继续挖会把人淹进来，
-        // goTo 永远走不到"换位置"的分支）。这里先把这段寻路停掉，让主循环换位置。
-        if (deepTarget && bot.entity?.isInWater === true) {
-          const current = bot.entity?.position;
-          if (current != null && Math.hypot(current.x - targetX, current.y - y, current.z - targetZ) > 6) {
-            waterHit = true;
-            try {
-              bot.pathfinder.stop();
-            } catch {
-              // 停不下来就等下一轮。
             }
           }
         }
@@ -1372,7 +1832,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           targetZ = Math.floor(now.z) + (attempt % 2 === 0 ? 8 : -8);
         }
         cleanupDeep();
-        return `没走到 (${x},${y},${z})：${lastFailure === '' ? '往下挖没有成功' : `往下挖遇到 ${lastFailure}`}；换了 4 处位置都不行，先 goTo 到别处再挖。`;
+        return `没走到 (${x},${y},${z})：${lastFailure === '' ? '往下挖没有成功' : `往下挖遇到 ${lastFailure}`}；换了 4 处位置都不行。`;
       }
 
       const distTo = (position: { x: number; y: number; z: number }): number =>
@@ -1385,28 +1845,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           if (remaining <= 1.5) break;
           if (segment < 2) break;
           if (stopForHealth()) break;
-          // 深目标挖穿地下水层：越挖越湿，人会一直泡在水里。
-          // 先自己换个位置再挖（小模型不会改坐标），换两次还不行才报错。
-          if (deepTarget && remaining > 6 && (waterHit || bot.entity?.isInWater === true)) {
-            waterHit = false;
-            if (relocations < 2) {
-              relocations += 1;
-              // 优先换到附近"往下这段没水"的柱子；找不到再左右盲挪。
-              const dry = findDryColumn(bot, current, y);
-              const offset = relocations % 2 === 1 ? 24 : -24;
-              targetX = dry != null ? dry.x : Math.round(current.x) + offset;
-              targetZ = dry != null ? dry.z : Math.round(current.z);
-              stalls = 0;
-              segment = 1e9;
-              try {
-                bot.pathfinder.stop();
-              } catch {
-                // 停不下来也继续换目标。
-              }
-              continue;
-            }
-            return `没走到 (${targetX},${y},${targetZ})：往下挖穿到地下水（y≈${Math.round(current.y)}），继续会反复被淹死。先 goTo 横向 20-30 格换个位置，再从那里往下挖。`;
-          }
 
           const step = Math.min(segment, remaining);
           const fraction = step / remaining;
@@ -1438,8 +1876,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           } catch (error: unknown) {
             if (context.signal.aborted) throw error;
             if (healthDropped) break;
-            // 自己主动停的（挖到水）：回循环顶部换位置，不要在这里 break。
-            if (waterHit) continue;
             lastError = errorText(error);
             // 目标本身就是最终点且失败：没有更多分段可试。
             if (remaining <= segment) break;
@@ -1480,8 +1916,18 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (block.name === 'air') return `(${position.x},${position.y},${position.z}) 已经是空气`;
       // 液体/基岩/传送门框等挖不动的方块：dig 会白等到超时，提前拒绝（force 也不放行）。
       const refusal = digRefusal(block);
-      if (refusal != null) return `(${position.x},${position.y},${position.z}) ${refusal}；别挖它，绕开或换目标`;
+      if (refusal != null) {
+        noteGuard(
+          'dig-refusal',
+          `mineBlock 目标 (${position.x},${position.y},${position.z}) ${block.name}：${refusal}`,
+        );
+        return `(${position.x},${position.y},${position.z}) ${refusal}；别挖它，绕开或换目标`;
+      }
       if (isFootingBlock(bot.entity?.position, block.position)) {
+        noteGuard(
+          'footing',
+          `mineBlock 目标 (${position.x},${position.y},${position.z}) ${block.name} 是脚下的承重方块`,
+        );
         return `没有挖 ${block.name}（${position.x},${position.y},${position.z}）：它是你脚下的承重方块，挖了会掉下去。`;
       }
 
@@ -1490,8 +1936,13 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const eye = bot.entity?.position;
       if (eye != null) {
         const reach = Math.hypot(position.x + 0.5 - eye.x, position.y + 0.5 - eye.y, position.z + 0.5 - eye.z);
-        if (reach > 4.5)
-          return `离 (${position.x},${position.y},${position.z}) 有 ${reach.toFixed(1)} 格，太远够不着；先 goTo 过去`;
+        if (reach > 4.5) {
+          noteGuard(
+            'reach',
+            `mineBlock 目标 (${position.x},${position.y},${position.z}) 离 ${reach.toFixed(1)} 格，够不着`,
+          );
+          return `离 (${position.x},${position.y},${position.z}) 有 ${reach.toFixed(1)} 格，太远够不着。`;
+        }
       }
 
       // 液体保护：只看"挖开之后液体会不会流到 Bot 身上"，不管 Bot 现在是否已经在液体里。
@@ -1501,6 +1952,10 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         const what = risk.kind === 'lava' ? '岩浆' : '水';
         const danger = risk.kind === 'lava' ? '会烧死' : '会被淹';
         const target = risk.where === '头部' ? '头上' : '脚下';
+        noteGuard(
+          'dig-liquid',
+          `mineBlock 目标 (${position.x},${position.y},${position.z}) ${block.name}：挖开之后${what}会流到${target}（force:true 可显式放行）`,
+        );
         return `没有挖 ${block.name}（${position.x},${position.y},${position.z}）：挖开之后${what}会流到你${target}，${danger}。先换个位置；确认安全再加 force:true。`;
       }
 
@@ -1521,57 +1976,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       return `挖掉了 ${block.name}（${position.x},${position.y},${position.z}${force ? '，force' : ''}），手上是 ${bot.heldItem?.name ?? '空手'}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
     },
 
-    placeBlock: async (args, context) => {
-      const name = String(args.type);
-      const key = name.replace(/^minecraft:/, '');
-      const position = new Vec3(Number(args.x), Number(args.y), Number(args.z));
-      const where = `(${position.x},${position.y},${position.z})`;
-      const target = bot.blockAt(position);
-      if (target == null) return `${where} 看不到（区块没加载）`;
-      const targetName = String(target.name);
-      // 目标已经是我们要放的方块：不是失败，是"上次已经放好/不用再放"。
-      if (targetName === name || targetName === key) {
-        return `${where} 已经是 ${key}，不用再放`;
-      }
-      const replaceable =
-        target.boundingBox === 'empty' ||
-        ['air', 'cave_air', 'void_air', 'water', 'lava', 'short_grass', 'tall_grass'].includes(targetName);
-      if (!replaceable) return `${where} 已经有 ${targetName}，不能再放 ${name}`;
-      const item = bot.inventory.items().find((entry: any) => entry.name === name || entry.name === key);
-      if (item == null) return `背包里没有 ${name}`;
-
-      // 找可依附的面：优先脚下，其次四周，最后头顶。只对“实心方块”放。
-      const offsets: Array<{ dx: number; dy: number; dz: number; face: any }> = [
-        { dx: 0, dy: -1, dz: 0, face: new Vec3(0, 1, 0) },
-        { dx: 0, dy: 1, dz: 0, face: new Vec3(0, -1, 0) },
-        { dx: -1, dy: 0, dz: 0, face: new Vec3(1, 0, 0) },
-        { dx: 1, dy: 0, dz: 0, face: new Vec3(-1, 0, 0) },
-        { dx: 0, dy: 0, dz: -1, face: new Vec3(0, 0, 1) },
-        { dx: 0, dy: 0, dz: 1, face: new Vec3(0, 0, -1) },
-      ];
-      const found = offsets
-        .map((offset) => {
-          const ref = bot.blockAt(new Vec3(position.x + offset.dx, position.y + offset.dy, position.z + offset.dz));
-          return ref == null ? null : { ref, face: offset.face };
-        })
-        .find((entry) => entry != null && entry.ref.name !== 'air' && entry.ref.boundingBox === 'block');
-      if (found == null) return `(${position.x},${position.y},${position.z}) 周围没有可依附的实心方块，放不了 ${name}`;
-
-      try {
-        await bot.equip(item, 'hand');
-        await abortable(bot.placeBlock(found.ref, found.face), context, () => bot.stopDigging?.());
-      } catch (error: unknown) {
-        if (context.signal.aborted) return `放 ${name} 被中断了`;
-        return `没放成 ${name}：${errorText(error)}`;
-      }
-      // 回读：放置是服务器仲裁的，本地 resolve 不等于真的放下。
-      const after = bot.blockAt(position);
-      const actual = after?.name ?? '未知';
-      if (after == null || (actual !== name && actual !== key)) {
-        return `尝试把 ${name} 放到 (${position.x},${position.y},${position.z})，但回读是 ${actual}`;
-      }
-      return `在 (${position.x},${position.y},${position.z}) 放了 ${name}（回读 ${actual}）`;
-    },
+    placeBlock: (args, context) => placeBlockRun(args, context, null),
 
     useBlock: async (args, context) => {
       const position = new Vec3(Number(args.x), Number(args.y), Number(args.z));
@@ -1599,75 +2004,112 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
     collectBlock: (args, context) => collectBlockRun(args, context, 0),
 
-    placeHere: (args, context) => placeHereRun(args, context, 0),
+    placeHere: (args, context) => placeHereRun(args, context, null),
 
     container: async (args, context) => {
       const op = String(args.op ?? '');
-      if (!['inspect', 'loot', 'take', 'put'].includes(op)) {
-        return 'container 的 op 只能是 inspect / loot / take / put';
+      if (op !== 'inspect' && op !== 'loot') {
+        return 'container 的 op 只能是 inspect / loot';
       }
-      const block = findContainerBlock(bot, args);
-      if (typeof block === 'string') return block;
-      let win: any = null;
+      // 找方块、开窗、坐标校验都在 openWindowContext 里：熔炉坐标会被指路到 furnace 工具。
+      const opened = await openWindowContext(bot, 'container', [], args.coords, context);
+      if (!opened.ok) return opened.message;
+      const { ctx, close } = opened;
+      const block = ctx.block;
+      const where = `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
+      const containerCount = ctx.containerCount ?? 0;
+      const containerAddress = (slot: number): SlotAddress => ({
+        scope: 'container',
+        index: slot,
+        raw: `container:${slot}`,
+      });
       try {
-        win = await openContainerWindow(bot, block, context);
-        const where = `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
         if (op === 'inspect') {
-          return `${where} 的内容：${formatContainerItems(containerItems(win))}`;
+          // 逐槽列出 container:N 与内容（含空槽），不截断不折叠；观察记录写入窗口键与 inv。
+          const lines = [`${where} 的内容：`];
+          for (let slot = 0; slot < containerCount; slot++) {
+            const address = containerAddress(slot);
+            lines.push(`${address.raw}=${describeSlotItem(readSlotIdentity(ctx, address))}`);
+          }
+          recordWindowObservations(observations, ctx);
+          return lines.join('\n');
         }
-        if (op === 'loot') {
-          const done = await withdrawMatching(win, [], context);
-          return `${where} 取走：${done.length > 0 ? done.join('、') : '没有可取的物品'}；剩余：${formatContainerItems(containerItems(win))}`;
+        // loot：把容器里的非空槽逐个搬空进背包（inv:9–44 的空位或同类叠）：
+        // 同一槽的剩余反复找下一个可接收槽，直到搬空或背包真放不下（spec「直到容器空或背包放不下」）；
+        // 移动失败或取消即停止，剩余在回执里如实列出。
+        const movedLines: string[] = [];
+        let stopNote: string | null = null;
+        // 槽位状态未确认（取消/移动失败）时不刷新观察；搬空或"背包放不下"停止时内容已确证，照常刷新。
+        let unconfirmed = false;
+        for (let slot = 0; slot < containerCount && stopNote == null; slot++) {
+          if (context.signal.aborted) {
+            stopNote = 'loot 被取消，停止搬运。';
+            unconfirmed = true;
+            break;
+          }
+          const from = containerAddress(slot);
+          // 内层循环把这一个容器槽搬空：每次成功移动都严格减少源槽数量（≥1），
+          // 至多 stackSize 轮内搬空或触发停止，不会死循环。
+          for (;;) {
+            const fromIdentity = readSlotIdentity(ctx, from);
+            if (fromIdentity == null) break; // 这槽搬空了，看下一槽
+            const maxStack = Number(readRawSlot(ctx, from)?.stackSize ?? 64);
+            const target = findLootTarget(ctx, from, fromIdentity, maxStack);
+            if (target == null) {
+              stopNote = '背包没有能放下它的槽位，停止搬运。';
+              break;
+            }
+            const result = await moveInWindow(
+              bot,
+              ctx,
+              from,
+              target.to,
+              target.moved,
+              target.expectedFrom,
+              target.expectedTo,
+              context,
+              deps.timeoutMs,
+            );
+            if (!result.ok) {
+              stopNote = result.message;
+              unconfirmed = true;
+              break;
+            }
+            movedLines.push(`${formatItemIdentity({ ...fromIdentity, count: result.moved })} → ${target.to.raw}`);
+          }
         }
-        if (op === 'take') {
-          const spec = parseItemSpec(args.items);
-          if (spec.length === 0) return 'take 需要 items，例如 "iron_ingot:5, dirt"';
-          const done = await withdrawMatching(win, spec, context);
-          return `${where} 取走：${done.length > 0 ? done.join('、') : '没找到指定物品'}；剩余：${formatContainerItems(containerItems(win))}`;
+        // 窗口还开着：重读非空容器槽，回执如实列出剩余内容。
+        const remaining: string[] = [];
+        for (let slot = 0; slot < containerCount; slot++) {
+          const address = containerAddress(slot);
+          const identity = readSlotIdentity(ctx, address);
+          if (identity != null) remaining.push(`${address.raw}=${describeSlotItem(identity)}`);
         }
-        if (op === 'put') {
-          const spec = parseItemSpec(args.items);
-          if (spec.length === 0) return 'put 需要 items，例如 "iron_ore:5, coal"';
-          const done = await depositMatching(win, bot, spec, context);
-          return `${where} 放入：${done.length > 0 ? done.join('、') : '背包里没有指定物品'}；容器现在是：${formatContainerItems(containerItems(win))}`;
-        }
-        // 上面四个 op 已经各自 return；这行只为让类型收窄，不会执行。
-        return 'container 的 op 只能是 inspect / loot / take / put';
+        if (!unconfirmed) recordWindowObservations(observations, ctx);
+        const lines = [`${where} 取走：`, movedLines.length > 0 ? movedLines.join('\n') : '没有可取物品'];
+        if (stopNote != null) lines.push(stopNote);
+        if (remaining.length > 0) lines.push(`剩余：\n${remaining.join('\n')}`);
+        return lines.join('\n');
       } catch (error: unknown) {
         if (context.signal.aborted) return `容器操作 ${op} 被中断了`;
         return `容器操作 ${op} 失败：${errorText(error)}`;
       } finally {
-        try {
-          win?.close?.();
-        } catch {
-          // 关不掉不影响主流程。
-        }
+        close();
       }
     },
 
     craft: async (args, context) => {
-      const name = String(args.item).replace(/^minecraft:/, '');
+      // 名字先过共享解析：查不到时回执带候选（复数/近似词），别让它在一个错名字上反复撞。
+      const resolved = resolveItem(bot, args.item);
+      if (!resolved.ok) return resolved.message;
+      const { name, def: item } = resolved;
       const count = Math.max(1, Number(args.count ?? 1));
-      const item = bot.registry?.itemsByName?.[name];
-      if (item == null) {
-        // 小模型常把名字写成复数/近似词：给一个候选，别让它在一个错名字上反复撞。
-        const stem = name.replace(/s$/, '');
-        const candidates = Object.keys(bot.registry?.itemsByName ?? {}).filter(
-          (candidate) => stem.length >= 3 && candidate.includes(stem),
-        );
-        return `没有叫 ${name} 的物品${candidates.length > 0 ? `；是不是 ${candidates.join(' / ')}？` : ''}`;
-      }
       const before = countInventory(bot, name);
       // 没有工作台也没带工作台：先做一个（2×2 不需要工作台），findCraftingTable 会把它放下。
       const tableItemName = 'crafting_table';
       if (name !== tableItemName) {
-        const hasTableItem = (() => {
-          try {
-            return bot.inventory.items().some((entry: any) => entry?.name === tableItemName);
-          } catch {
-            return false;
-          }
-        })();
+        // 共享查找覆盖 inv:5–45（含副手）：工作台放在副手也算有。
+        const hasTableItem = findInventoryItemByName(bot, [tableItemName]) != null;
         const tableBlockId = bot.registry?.blocksByName?.[tableItemName]?.id;
         const tableNearby = (() => {
           try {
@@ -1757,10 +2199,10 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       }
       const delta = after - before;
       if (delta <= 0) {
-        return `合成失败：动作结束了，但背包里 ${name} 没有增加（${before} → ${after}）。材料可能已被消耗，先看本轮快照里的背包确认，再决定是否重试。`;
+        return `合成失败：动作结束了，但背包里 ${name} 没有增加（${before} → ${after}）。材料可能已被消耗。`;
       }
       if (delta < expected) {
-        return `合成不完整：期望 ${name}×${expected}，背包只从 ${before} 增到 ${after}（+${delta}）。先看本轮快照里的背包确认剩余材料。`;
+        return `合成不完整：期望 ${name}×${expected}，背包只从 ${before} 增到 ${after}（+${delta}）。`;
       }
       const preparedNote = prepared.length > 0 ? `（自动补材料：${prepared.join('、')}）` : '';
       return `合成了 ${name}×${delta}；背包里 ${name} 从 ${before} 个变成 ${after} 个${preparedNote}`;
@@ -1768,77 +2210,29 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
     furnace: async (args, context) => {
       const op = String(args.op ?? '');
-      if (!['read', 'put', 'take', 'smelt'].includes(op)) return 'furnace 的 op 只能是 read / put / take / smelt';
-      if (op === 'smelt') return smeltInFurnace(bot, args, context, timeoutMs, null);
-      // take 不给 slot 时取产物槽（最常见的诉求）；put 必须点名 input/fuel。
-      // 参数校验放在找方块之前：参数错了就不该去开窗口。
-      const slot = String(args.slot ?? (op === 'take' ? 'output' : ''));
-      if (op === 'put' && slot !== 'input' && slot !== 'fuel')
-        return 'put 需要 slot：input（原料槽）或 fuel（燃料槽）；产物槽只能取';
-      if (op === 'take' && slot !== 'input' && slot !== 'fuel' && slot !== 'output')
-        return 'take 的 slot 只能是 input / fuel / output';
-      const block = await findOrPlaceFurnace(bot, args.coords, context);
-      if (typeof block === 'string') return block;
-      const where =
-        block.position == null
-          ? String(block.name ?? '熔炉')
-          : `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
-      if (op === 'put' && block.position != null) {
-        context.checkpoint({ op: 'put', furnace: { x: block.position.x, y: block.position.y, z: block.position.z } });
-      }
-      let win: any = null;
+      if (op !== 'read' && op !== 'smelt') return 'furnace 的 op 只能是 read / smelt';
+      if (op === 'smelt') return smeltInFurnace(args, context, null);
+      // read：开炉列三个逻辑槽与能否烧、记录观察、关窗；不放置、不修改。
+      const opened = await openWindowContext(bot, 'furnace', [], args.coords, context);
+      if (!opened.ok) return opened.message;
+      const { ctx, close } = opened;
       try {
-        win = await bounded(bot.openFurnace(block), context, undefined, 10_000, `打开 ${where} 超过 10 秒`);
-        const readSlot = (name: string): any => {
-          try {
-            return win?.[`${name}Item`]?.() ?? null;
-          } catch {
-            return null;
-          }
-        };
-        if (op === 'read') {
-          const bits = ['input', 'fuel', 'output'].map((name) => `${slotLabel(name)} ${itemText(readSlot(name))}`);
-          const ready = readSlot('input') != null && readSlot('fuel') != null;
-          return `${where}：${bits.join('；')}${ready ? '；原料和燃料都有，可以烧' : ''}`;
-        }
-        if (op === 'put') {
-          const spec = parseItemSpec(args.items);
-          if (spec.length === 0) return 'put 需要 items，例如 "coal:8"';
-          const done: string[] = [];
-          for (const entry of spec) {
-            const item = bot.inventory.items().find((candidate: any) => candidate.name === entry.name);
-            if (item == null) continue;
-            const count = Math.min(Number(item.count ?? 1), entry.count ?? Number(item.count ?? 1));
-            if (!(count > 0)) continue;
-            const put = slot === 'input' ? win.putInput : win.putFuel;
-            if (typeof put !== 'function') return `${where} 这个窗口不支持写入${slotLabel(slot)}`;
-            await bounded(
-              put.call(win, item.type, null, count),
-              context,
-              undefined,
-              10_000,
-              `往${slotLabel(slot)}放 ${entry.name} 超过 10 秒`,
-            );
-            done.push(`${entry.name}×${count}`);
-          }
-          return `${where} 放入${slotLabel(slot)}：${done.length > 0 ? done.join('、') : '背包里没有指定物品'}`;
-        }
-        // op === 'take'
-        const take = slot === 'output' ? win.takeOutput : slot === 'input' ? win.takeInput : win.takeFuel;
-        const before = readSlot(slot);
-        if (before == null) return `${where}${slotLabel(slot)}是空的`;
-        if (typeof take !== 'function') return `${where} 这个窗口不支持取${slotLabel(slot)}`;
-        await bounded(take.call(win), context, undefined, 10_000, `取${slotLabel(slot)}超过 10 秒`);
-        return `从 ${where} 取走${slotLabel(slot)} ${itemText(before)}`;
-      } catch (error: unknown) {
-        if (context.signal.aborted) return `熔炉 ${op} 被中断了`;
-        return `熔炉 ${op} 失败：${errorText(error)}`;
+        const block = ctx.block;
+        const where = `${block.name} @(${block.position.x},${block.position.y},${block.position.z})`;
+        const inputIdentity = readSlotIdentity(ctx, furnaceAddress('input'));
+        const fuelIdentity = readSlotIdentity(ctx, furnaceAddress('fuel'));
+        const outputIdentity = readSlotIdentity(ctx, furnaceAddress('output'));
+        const lines = [
+          `${where}：`,
+          `furnace:input=${describeSlotItem(inputIdentity)}`,
+          `furnace:fuel=${describeSlotItem(fuelIdentity)}`,
+          `furnace:output=${describeSlotItem(outputIdentity)}`,
+          inputIdentity != null && fuelIdentity != null ? '原料和燃料都有，可以烧。' : '原料或燃料不齐，还不能烧。',
+        ];
+        recordWindowObservations(observations, ctx);
+        return lines.join('\n');
       } finally {
-        try {
-          win?.close?.();
-        } catch {
-          // 关不掉不影响主流程。
-        }
+        close();
       }
     },
     attack: async (args, context) => {
@@ -1864,10 +2258,12 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
 
       // 先换持续输出最高的近战物品（剑/斧/镐；不如空手的不换）。
+      // 共享查找覆盖 inv:5–45（含副手）：副手里的剑也能被换上。
       combatDebug('target', name, 'type', target.type ?? '?', 'held', bot.heldItem?.name ?? '空手');
-      const best = pickWeapon(bot.inventory.items());
+      const carryable = inventoryItems(bot);
+      const best = pickWeapon(carryable);
       if (best != null && bot.heldItem?.name !== best) {
-        const item = bot.inventory.items().find((entry: any) => entry.name === best);
+        const item = carryable.find((entry: any) => entry.name === best);
         if (item != null) await bot.equip(item, 'hand').catch(() => undefined);
       }
       combatDebug('weapon', best ?? '空手', 'held', bot.heldItem?.name ?? '空手');
@@ -1978,7 +2374,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (target === bot.entity) return '不能对自己用 useEntity';
       const self = bot.entity?.position;
       if (self != null && target.position?.distanceTo != null && self.distanceTo(target.position) > 4.5) {
-        return `${lockedText}；太远了够不着，先 goTo 到它旁边（4 格内）`;
+        return `${lockedText}；太远了够不着（要到旁边 4 格内）`;
       }
       try {
         await abortable(bot.activateEntity(target), context);
@@ -1989,53 +2385,173 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       return `${lockedText}；右键了 ${target.name ?? '实体'}${target.id == null ? '' : `#${target.id}`}（手上 ${bot.heldItem?.name ?? '空手'}）`;
     },
 
+    moveItem: async (args, context) => {
+      // 地址解析与 op 校验都在第一次修改之前；两个地址必须属于同一个窗口上下文。
+      const fromParse = parseSlotAddress(args.from);
+      if (!fromParse.ok) return fromParse.message;
+      const toParse = parseSlotAddress(args.to);
+      if (!toParse.ok) return toParse.message;
+      const from = fromParse.address;
+      const to = toParse.address;
+      const op = String(args.op ?? '');
+      if (op !== 'move' && op !== 'swap') return 'moveItem 的 op 只能是 move / swap';
+      // 源与目标是同一格：move 是自己等回读空转、swap 是无意义 no-op——开窗之前拒绝。
+      if (from.raw === to.raw) {
+        return `from 与 to 是同一个槽位（${from.raw}）：${op === 'move' ? '移动' : '交换'}需要两个不同槽位；未做任何修改。`;
+      }
+      const scopes = new Set([from.scope, to.scope]);
+      if (scopes.has('container') && scopes.has('furnace')) {
+        return '一次操作不能跨容器和熔炉，请经背包中转。';
+      }
+      const kind = scopes.has('container') ? 'container' : scopes.has('furnace') ? 'furnace' : 'player';
+      const opened = await openWindowContext(bot, kind, [from, to], args.coords, context);
+      if (!opened.ok) return opened.message;
+      const { ctx, close } = opened;
+      // 跨窗口回执写明实际使用的方块类型与坐标（spec §6.1）：coords 缺省取最近、
+      // 或双箱经一半打开时，模型要知道操作的是哪座方块。玩家背包窗口没有方块。
+      const where =
+        ctx.kind !== 'player' && ctx.block != null
+          ? `${ctx.block.name} @(${ctx.block.position.x},${ctx.block.position.y},${ctx.block.position.z})`
+          : null;
+      const report = (text: string): string => (where == null ? text : `${where}：${text}`);
+      try {
+        const fromIdentity = readSlotIdentity(ctx, from);
+        const toIdentity = readSlotIdentity(ctx, to);
+        const fromRaw = readRawSlot(ctx, from);
+        // 快照守卫只约束模型来源的动作：反射/目标型直接读当前槽位。
+        if (context.origin !== 'reflex') {
+          for (const [address, identity] of [
+            [from, fromIdentity],
+            [to, toIdentity],
+          ] as const) {
+            const scopeKey = address.scope === 'inv' ? INV_SCOPE_KEY : ctx.scopeKey;
+            const rejection = guardObserved(observations, scopeKey, address.raw, identity);
+            if (rejection != null) return report(rejection);
+          }
+        }
+        // count 缺省 null（整叠/尽量合并）；非法值由 planMove/validateSwap 在执行前拒绝。
+        const count = args.count == null ? null : Number(args.count);
+        if (op === 'move') {
+          const maxStack = Number(fromRaw?.stackSize ?? 64);
+          const plan = planMove(fromIdentity, toIdentity, count, maxStack, from.raw, to.raw);
+          if (!plan.ok) return report(plan.message);
+          // 回读超时取 deps.timeoutMs 原值：生产未注入 → undefined → window_ops 的 5 秒兜底；
+          // 测试注入小值加快失败路径。不能传解析后的 timeoutMs（默认 120 秒）——
+          // 回读不符会让身体锁挂着容器窗口空转两分钟。swap 调用同此。
+          const result = await moveInWindow(
+            bot,
+            ctx,
+            from,
+            to,
+            plan.moved,
+            plan.expectedFrom,
+            plan.expectedTo,
+            context,
+            deps.timeoutMs,
+          );
+          if (!result.ok) return report(result.message);
+          recordWindowObservations(observations, ctx);
+          const leftover = count == null && result.fromAfter != null ? '（目标装不下，剩余留在源槽）' : '';
+          return report(
+            `从 ${from.raw} 移动 ${result.moved} 个到 ${to.raw}${leftover}；${from.raw} 现在是 ${describeSlotItem(result.fromAfter)}，${to.raw} 现在是 ${describeSlotItem(result.toAfter)}。`,
+          );
+        }
+        const validation = validateSwap(fromIdentity, toIdentity, count);
+        if (!validation.ok) return report(validation.message);
+        const result = await swapInWindow(bot, ctx, from, to, toIdentity, fromIdentity, context, deps.timeoutMs);
+        if (!result.ok) return report(result.message);
+        recordWindowObservations(observations, ctx);
+        return report(
+          `交换 ${from.raw} ↔ ${to.raw}；${from.raw} 现在是 ${describeSlotItem(result.aAfter)}，${to.raw} 现在是 ${describeSlotItem(result.bAfter)}。`,
+        );
+      } finally {
+        close();
+      }
+    },
+
+    /**
+     * 只读查看单槽物品的附加详情：解析地址 → 按地址作用域开窗口上下文（玩家/容器/熔炉）→
+     * 读原始物品与身份 → 只记录这一格的观察 → finally 关窗。不修改槽位、不自动放置方块、
+     * 不登记 resume；取消/开窗超时沿用 openWindowContext 的回执，失败路径不写观察记录。
+     * 详情完整输出不截断；无详情时明确说"没有更多附加详情"。
+     */
+    inspectItem: async (args, context) => {
+      // 地址解析在开任何窗口之前：非法引用不开窗，也绝不映射出错误的槽位号。
+      const parsed = parseSlotAddress(args.slot);
+      if (!parsed.ok) return parsed.message;
+      const address = parsed.address;
+      const kind = address.scope === 'inv' ? 'player' : address.scope;
+      const opened = await openWindowContext(bot, kind, [address], args.coords, context);
+      if (!opened.ok) return opened.message;
+      const { ctx, close } = opened;
+      try {
+        const raw = readRawSlot(ctx, address);
+        const identity = readSlotIdentity(ctx, address);
+        const scopeKey = address.scope === 'inv' ? INV_SCOPE_KEY : ctx.scopeKey;
+        // 跨窗口回执写明实际方块与坐标（与 moveItem 一致）；玩家背包窗口没有方块。
+        const where =
+          ctx.kind !== 'player' && ctx.block != null
+            ? `${ctx.block.name} @(${ctx.block.position.x},${ctx.block.position.y},${ctx.block.position.z})：`
+            : '';
+        if (raw == null) {
+          // 确认为空槽：记录 null 观察（观察到是空槽），模型之后可以安全引用这一格。
+          observations.record(scopeKey, address.raw, null);
+          return `${where}${address.raw}=空`;
+        }
+        if (identity == null) {
+          // 名称读不到：这一格不可读——不写观察记录（不可读不等于空槽）。
+          return `${where}${address.raw} 的物品无法读取（名称读不到）。`;
+        }
+        const details = readItemDetails(raw, bot.registry);
+        // 只刷新这一格的观察：同窗口其他槽位不刷新（模型没有看到它们，守卫保持严格）。
+        observations.record(scopeKey, address.raw, identity);
+        const lines = [`${where}${address.raw}=${describeSlotItem(identity)}`];
+        if (details.length > 0) lines.push(...details);
+        else lines.push('没有更多附加详情。');
+        return lines.join('\n');
+      } finally {
+        close();
+      }
+    },
+
     inventory: async (args, context) => {
       const op = String(args.op ?? '');
       if (op !== 'equip' && op !== 'consume' && op !== 'discard') {
-        return `不认识的背包操作：${op}（能用的有 equip / consume / discard；背包每轮都在快照里）`;
+        return `不认识的背包操作：${op}（能用的有 equip / consume / discard）`;
+      }
+      // count 只有 discard 用：equip/consume 是整格操作，给了 count 必须显式拒绝，
+      // 不能静默忽略——否则模型以为按数量生效了。
+      if (op !== 'discard' && args.count != null) {
+        return `${op} 不接受 count：只有 discard 支持按数量丢弃，收到 ${JSON.stringify(args.count)}。`;
       }
       // 先关掉可能开着的容器窗口，否则点的是容器槽位而不是背包。
       closeContainer(bot);
 
-      // equip 用槽位号（快照里的 [n]）或物品名；没给清楚就明确报错，
-      // 不要默默"清空主手"——小模型常把槽位写进 descriptions，会被这个坑到。
-      let slot = Number(args.slot);
-      let item = Number.isFinite(slot) ? bot.inventory.slots[slot] : null;
-      const wantedName =
-        typeof (args.item ?? args.name) === 'string' ? String(args.item ?? args.name).replace(/^minecraft:/, '') : '';
-      if (item == null && wantedName !== '') {
-        item = bot.inventory.items().find((entry: any) => entry?.name === wantedName) ?? null;
-        slot = Number(item?.slot);
+      // 物品引用统一为槽位地址：只接受 inv:5–45；容器/熔炉槽位引导到对应工具。
+      const parsed = parseSlotAddress(args.slot);
+      if (!parsed.ok) return parsed.message;
+      if (parsed.address.scope !== 'inv') {
+        return `inventory 只操作玩家背包槽位（inv:5–inv:45），收到 ${parsed.address.raw}；容器与熔炉槽位请用 moveItem / container / furnace 工具。`;
       }
-      if (op === 'equip' && item == null && wantedName === '') {
-        // 不指定物品 = 把背包里的盔甲整套穿上：小模型经常记不住 slot 参数，
-        // 让它用最省事的写法拿到正确结果。
-        const worn: string[] = [];
-        for (const suffix of ['_helmet', '_chestplate', '_leggings', '_boots']) {
-          const gear = bot.inventory
-            .items()
-            .find((entry: any) => typeof entry?.name === 'string' && entry.name.endsWith(suffix));
-          if (gear == null) continue;
-          try {
-            await bot.equip(gear, bodyPartForItem(String(gear.name)));
-            worn.push(String(gear.name));
-          } catch {
-            // 穿不上就试下一件。
-          }
-        }
-        return worn.length > 0 ? `穿上了：${worn.join('、')}` : '背包里没有可穿的盔甲（头盔/胸甲/护腿/靴子）';
+      const slot = parsed.address.index as number;
+      const raw = parsed.address.raw;
+      const rawSlot = bot.inventory.slots[slot] ?? null;
+      // 快照守卫只约束模型来源的动作：反射/目标型直接读当前槽位。
+      // 守卫先于空槽判定（spec 6.3「所有操作先通过快照守卫校验源槽」）：
+      // 观察后变空报「已变化」、未观察的空槽报「还没有观察过」；
+      // 只有观察到就是空的槽位才放行到「是空的」回执。readItemIdentity(null) 为 null，空槽同样参与指纹比对。
+      if (context.origin !== 'reflex') {
+        const rejection = guardObserved(observations, INV_SCOPE_KEY, raw, readItemIdentity(rawSlot, bot.registry));
+        if (rejection != null) return rejection;
       }
-      if (op === 'equip' && item == null) {
-        return `背包里没有 ${wantedName}（用快照里物品名和 [n] 槽位号再试）`;
-      }
-      if (item == null) return `背包槽位 ${String(args.slot)} 没有东西（槽位号见每轮快照里物品前面的 [n]）`;
+      if (rawSlot == null) return `槽位 ${raw} 是空的。`;
       try {
         if (op === 'equip') {
-          const part = bodyPartForItem(String(item.name));
+          const part = bodyPartForItem(String(rawSlot.name));
           if (part === 'hand' && Number(bot.heldItem?.slot) === slot) {
-            return `[${slot}] ${item.name} 已经拿在手上，不用再换`;
+            return `${raw} ${rawSlot.name} 已经拿在手上，不用再换`;
           }
-          await bot.equip(item, part);
+          await bot.equip(rawSlot, part);
           const where =
             part === 'head'
               ? '头上'
@@ -2048,32 +2564,42 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
                     : part === 'off-hand'
                       ? '副手'
                       : '手上';
-          return `把 [${slot}] ${item.name} 装备到了${where}`;
+          recordPlayerObservations(bot, observations);
+          return `把 ${raw} ${rawSlot.name} 装备到了${where}`;
         }
         if (op === 'consume') {
           // 不能吃的东西直接拒绝：对非食物调用 bot.consume() 会一直等到超时。
-          if (!isFood(item.name)) {
-            const edible = (bot.inventory.items() as Array<{ name?: string }>)
+          if (!isFood(String(rawSlot.name))) {
+            const edible = (inventoryItems(bot) as Array<{ name?: string; slot?: number }>)
               .filter((entry) => isFood(String(entry?.name ?? '')))
-              .map((entry) => String(entry?.name));
-            return `[${slot}] ${item.name} 不能直接吃${
+              .map((entry) => `inv:${entry.slot} ${normalizeItemName(entry.name)}`);
+            noteGuard('non-food', `inventory consume ${raw} ${rawSlot.name} 不是食物，拒绝`);
+            return `${raw} ${rawSlot.name} 不能直接吃${
               edible.length === 0 ? '；背包里也没有能直接吃的食物' : `；能直接吃的是：${edible.join('、')}`
             }`;
           }
-          await bot.equip(item, 'hand');
+          await bot.equip(rawSlot, 'hand');
           await abortable(bot.consume(), context);
-          return `吃/喝了 [${slot}] ${item.name}`;
+          recordPlayerObservations(bot, observations);
+          return `吃/喝了 ${raw} ${rawSlot.name}`;
         }
-        // discard：默认整叠；给了 count 就只丢指定数量。
-        const have = Math.max(1, Number(item.count ?? 1));
-        const wanted = args.count == null ? have : Math.max(1, Math.min(have, Math.floor(Number(args.count))));
+        // discard：默认整叠；给了 count 就显式校验 1..have，越界在执行前报错、不静默截断。
+        const have = Math.max(1, Number(rawSlot.count ?? 1));
+        let wanted = have;
+        if (args.count != null) {
+          const count = Number(args.count);
+          if (!Number.isInteger(count) || count < 1) return `count 必须是正整数，收到 ${count}。`;
+          if (count > have) return `槽位 ${raw} 只有 ${have} 个，最多丢 ${have} 个。`;
+          wanted = count;
+        }
         if (wanted >= have) {
-          await abortable(bot.tossStack(item), context);
+          await abortable(bot.tossStack(rawSlot), context);
           markDiscarded(bot.entity?.position);
-          return `丢掉了 [${slot}] ${item.name}×${have}`;
+          recordPlayerObservations(bot, observations);
+          return `丢掉了 ${raw} ${rawSlot.name}×${have}`;
         }
         if (typeof bot.clickWindow !== 'function') {
-          return `[${slot}] ${item.name} 有 ${have} 个，这个客户端不支持只丢 ${wanted} 个；整叠没动`;
+          return `${raw} ${rawSlot.name} 有 ${have} 个，这个客户端不支持只丢 ${wanted} 个；整叠没动`;
         }
         await abortable(
           (async () => {
@@ -2084,10 +2610,11 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           context,
         );
         markDiscarded(bot.entity?.position);
-        return `从 [${slot}] 丢了 ${wanted} 个 ${item.name}（原来 ${have} 个）`;
+        recordPlayerObservations(bot, observations);
+        return `从 ${raw} 丢了 ${wanted} 个 ${rawSlot.name}（原来 ${have} 个）`;
       } catch (error: unknown) {
-        if (context.signal.aborted) return `${op} [${item.slot}] ${item.name} 被中断了`;
-        return `${op} [${item.slot}] ${item.name} 失败：${errorText(error)}`;
+        if (context.signal.aborted) return `${op} ${raw} ${rawSlot.name} 被中断了`;
+        return `${op} ${raw} ${rawSlot.name} 失败：${errorText(error)}`;
       }
     },
 
@@ -2096,21 +2623,21 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     TradeWithPiglin: async (args, context) => tradeWithPiglin(bot, context, args),
   };
   // 有序停机的清理钩子：只有"会把东西留在外部世界"的动作需要它。
-  prims.furnace.stop = (context, checkpoint) => cleanFurnaceOnStop(bot, context, checkpoint);
+  prims.furnace.stop = (context, checkpoint) =>
+    cleanFurnaceOnStop(bot, context, checkpoint, deps.timeoutMs, observations);
   // 续做钩子：只有登记了的动作会被自动续做（没登记 = 抢占后不续）。
   prims.goTo.resume = (args, context) => prims.goTo(args, context);
   prims.collectBlock.resume = (args, context, checkpoint) =>
     collectBlockRun(args, context, Number((checkpoint as { got?: number } | null)?.got ?? 0));
   prims.furnace.resume = async (args, context, checkpoint) => {
     const op = String(args.op ?? '');
-    // 烧炼能按炉子现场的槽位继续；put 放了几份从外面确认不了，先让模型看一眼。
-    if (op === 'smelt') return smeltInFurnace(bot, args, context, timeoutMs, checkpoint);
-    if (op === 'put') return '这一轮被打断了，不确定放进去几份：先用 furnace read 看一眼，再决定要不要补';
+    // 烧炼按检查点与炉子现场继续；read 不写检查点，被抢占就重读；put/take 已不存在。
+    if (op === 'smelt') return smeltInFurnace(args, context, checkpoint);
     return prims.furnace(args, context);
   };
   prims.useBlock.resume = (args, context) => prims.useBlock(args, context);
   prims.placeHere.resume = (args, context, checkpoint) =>
-    placeHereRun(args, context, Number((checkpoint as { placed?: number } | null)?.placed ?? 0));
+    placeHereRun(args, context, (checkpoint as PlaceHereCheckpoint | null) ?? null);
   prims.mineBlock.resume = async (args, context) => {
     const position = new Vec3(Number(args.x), Number(args.y), Number(args.z));
     const block = bot.blockAt(position);
@@ -2127,17 +2654,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     }
     return prims.attack(args, context);
   };
-  prims.placeBlock.resume = async (args, context) => {
-    // 目标已经是我们要放的方块：续做确认成功，而不是回一句"已经有，不能再放"。
-    const name = String(args.type);
-    const key = name.replace(/^minecraft:/, '');
-    const position = new Vec3(Number(args.x), Number(args.y), Number(args.z));
-    const target = bot.blockAt(position);
-    if (target != null && (String(target.name) === name || String(target.name) === key)) {
-      return `续做确认：(${position.x},${position.y},${position.z}) 已经是 ${key}，上次已经放好，不需要再放`;
-    }
-    return prims.placeBlock(args, context);
-  };
+  // 目标已经是我们要放的方块时续做确认成功；否则按检查点核对主手槽后继续放置。
+  prims.placeBlock.resume = (args, context, checkpoint) =>
+    placeBlockRun(args, context, (checkpoint as PlaceBlockCheckpoint | null) ?? null);
   // 三个脚本的断点续做与有序停机：现场在世界里，resume 先读世界再继续。
   prims.BuildNetherPortal.resume = (args, context, checkpoint) =>
     buildNetherPortal(bot, context, Number(args.radius ?? 8), checkpoint as PortalCheckpoint);

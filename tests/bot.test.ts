@@ -10,7 +10,7 @@ import type { Storage } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
-import { splitChatText, startBaseline, withThinkingOff, withToolChoice } from '../src/agent/bot.ts';
+import { splitChatText, startBaseline, withToolChoice } from '../src/agent/bot.ts';
 import type { Baseline, BuildingBridge } from '../src/agent/bot.ts';
 
 class FakeBody {
@@ -170,6 +170,24 @@ test('身体动作失败/不存在：回执说清楚，不崩', async () => {
   await baseline.close();
 });
 
+test('findBlock 越界 radius 被校验拒绝，不再静默钳位', async () => {
+  // 行为收紧（设计 §8 Phase 0 批准）：radius=200 过去被身体 clamp 成 128 继续跑，现在回参数错误。
+  const { start } = await setup();
+  const baseline = await start();
+  try {
+    const result = await baseline.runner.tool('findBlock', {
+      name: 'nether_bricks',
+      radius: 200,
+      descriptions: '找方块',
+    });
+    assert.match(result.text, /参数不对/);
+    assert.match(result.text, /radius/);
+    assert.doesNotMatch(result.text, /身体还没准备好/, '越界应在 checkArgs 层被拒，到不了身体');
+  } finally {
+    await baseline.close();
+  }
+});
+
 test('目标存在会话文档里：重启后还在', async () => {
   const dbPath = join(tmpdir(), `baseline-goal-${process.pid}-${Date.now()}.db`);
   try {
@@ -223,18 +241,6 @@ test('withToolChoice：只在有 tools 时注入；auto 原样不动', () => {
   assert.equal(withToolChoice(null, 'required'), undefined);
 });
 
-test('withThinkingOff：DeepSeek 格式显式禁用思考，其他模式不改', () => {
-  const payload = { model: 'deepseek-v4.1-flash', messages: [] };
-  const deepseek = { reasoning: true, compat: { thinkingFormat: 'deepseek' } };
-  assert.deepEqual(withThinkingOff(payload, deepseek, 'off'), {
-    ...payload,
-    thinking: { type: 'disabled' },
-  });
-  assert.equal(withThinkingOff(payload, deepseek, 'low'), undefined);
-  assert.equal(withThinkingOff(payload, { reasoning: true, compat: { thinkingFormat: 'qwen' } }, 'off'), undefined);
-  assert.equal(withThinkingOff(null, deepseek, 'off'), undefined);
-});
-
 test('建筑：Session ID、审稿、打回、接受工具完整接线', async () => {
   const calls: string[] = [];
   const reviews: string[][] = [];
@@ -257,7 +263,7 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
   };
   const { start } = await setup(new MemoryStorage(), building);
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 27);
+  assert.equal(baseline.toolNames.length, 29);
   assert.match(await baseline.runner.toolText('DesignBuild', { brief: '小塔', descriptions: '设计小塔' }), /session-1/);
   assert.deepEqual(calls, ['小塔:-']);
   assert.match(
@@ -273,7 +279,7 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
   assert.equal(review.images?.[0].data, 'aW1n');
   await baseline.runner.toolText('ReviewBuild', {
     sessionId: 'session-1',
-    preview: JSON.stringify(['preview', 'plan.schem', '-o', 'detail.png', '--persp']),
+    preview: ['preview', 'plan.schem', '-o', 'detail.png', '--persp'],
     descriptions: '看细节',
   });
   assert.deepEqual(reviews.at(-1), ['preview', 'plan.schem', '-o', 'detail.png', '--persp']);
@@ -292,7 +298,7 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
 test('建筑：没配置 mc-build 时，8 个建筑工具不出现在工具表里', async () => {
   const { start } = await setup();
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 19);
+  assert.equal(baseline.toolNames.length, 21);
   assert.ok(!baseline.toolNames.includes('DesignBuild'));
   assert.ok(!baseline.toolNames.includes('BuildAt'));
   await baseline.close();

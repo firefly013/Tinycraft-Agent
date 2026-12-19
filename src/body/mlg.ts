@@ -13,6 +13,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
+import { findInventoryItemByName, inventoryItems, stripNamespace } from './items.ts';
 import {
   CUSHION_ITEMS,
   LANDING_SURFACES,
@@ -41,15 +42,6 @@ const waitTicks = async (bot: any, ticks: number): Promise<void> => {
   }
 };
 
-const itemNamed = (bot: any, names: readonly string[]): any | null => {
-  try {
-    const items = (bot.inventory?.items?.() ?? []) as Array<{ name?: string }>;
-    return items.find((item) => typeof item?.name === 'string' && names.includes(item.name)) ?? null;
-  } catch {
-    return null;
-  }
-};
-
 const blockAt = (bot: any, position: { x: number; y: number; z: number }): any | null => {
   try {
     return bot.blockAt(new Vec3(position.x, position.y, position.z));
@@ -57,10 +49,6 @@ const blockAt = (bot: any, position: { x: number; y: number; z: number }): any |
     return null;
   }
 };
-
-function normalize(name: unknown): string {
-  return typeof name === 'string' ? name.replace(/^minecraft:/, '') : '';
-}
 
 function isPassThrough(name: string): boolean {
   return name === 'air' || name === 'cave_air' || name === 'void_air';
@@ -80,12 +68,12 @@ function isSneaking(bot: any): boolean {
 
 /** 脚手架从落点往下数连续几层；其他方块按 1 层。 */
 function stackHeight(bot: any, block: any): number {
-  if (normalize(block?.name) !== 'scaffolding') return 1;
+  if (stripNamespace(block?.name) !== 'scaffolding') return 1;
   let height = 1;
   let y = Number(block.position?.y ?? 0) - 1;
   while (height < 8) {
     const below = blockAt(bot, { x: block.position.x, y, z: block.position.z });
-    if (normalize(below?.name) !== 'scaffolding') break;
+    if (stripNamespace(below?.name) !== 'scaffolding') break;
     height += 1;
     y -= 1;
   }
@@ -114,7 +102,7 @@ export function findLandingSurface(bot: any): any | null {
       for (let y = Math.floor(pos.y); y >= minY; y -= 1) {
         const block = blockAt(bot, { x, y, z });
         if (block == null) continue; // 未加载的段跳过，别整列放弃
-        const name = normalize(block.name);
+        const name = stripNamespace(block.name);
         if (isPassThrough(name)) continue;
         if (name === 'lava' || name === 'flowing_lava') return null;
         const solid = String(block.boundingBox ?? '') === 'block';
@@ -141,7 +129,7 @@ export function landingHit(bot: any): LandingHit | null {
   if (entity?.position == null) return null;
   const block = findLandingSurface(bot);
   if (block == null) return null;
-  const name = normalize(block.name);
+  const name = stripNamespace(block.name);
   const multiplier = landingMultiplier(name, {
     sneaking: isSneaking(bot),
     height: stackHeight(bot, block),
@@ -171,8 +159,9 @@ export function planMlg(bot: any, exclude?: ReadonlySet<string>): MlgPlan | null
   const hit = landingHit(bot);
   if (hit == null || hit.multiplier === 0) return null;
   if (hit.fallDistance <= MIN_MLG_FALL) return null;
-  const inventory = (bot.inventory?.items?.() ?? [])
-    .map((item: any) => normalize(item?.name))
+  // 共享清点覆盖 inv:5–45（含副手）：副手里的水桶/垫具也是 MLG 的候选。
+  const inventory = inventoryItems(bot)
+    .map((item: any) => stripNamespace(item?.name))
     .filter((name: string) => name !== '' && exclude?.has(name) !== true);
   const choice = selectCushion(inventory, {
     dimension: bot.game?.dimension,
@@ -190,7 +179,7 @@ export function needsMlg(bot: any): boolean {
 
 /** 只有水源方块（metadata 0）能用桶收；流动水收不了。 */
 const isWaterSource = (block: any): boolean => {
-  const name = normalize(block?.name);
+  const name = stripNamespace(block?.name);
   return (name === 'water' || name === 'flowing_water') && Number(block?.metadata ?? 1) === 0;
 };
 
@@ -236,7 +225,7 @@ async function pickUpWater(
     const reference = placement ?? bot.entity?.position ?? { x: 0, y: 0, z: 0 };
     const source = findWaterSource(bot, reference, 3);
     if (source == null) return true;
-    const empty = itemNamed(bot, ['bucket']);
+    const empty = findInventoryItemByName(bot, ['bucket']);
     if (empty == null) return false;
     try {
       await bot.equip(empty, 'hand');
@@ -308,7 +297,7 @@ export function freezeBody(bot: any): void {
 
 async function equipItem(bot: any, name: string): Promise<boolean> {
   try {
-    const item = (bot.inventory?.items?.() ?? []).find((entry: any) => normalize(entry?.name) === name);
+    const item = findInventoryItemByName(bot, [name]);
     if (item == null) return false;
     await bot.equip(item, 'hand');
     return true;
@@ -348,7 +337,7 @@ async function executeFluid(bot: any, plan: MlgPlan, signal?: AbortSignal): Prom
     }
     await sleep(30);
     const landed = placement == null ? null : blockAt(bot, placement);
-    if (normalize(landed?.name) === 'water' || normalize(landed?.name) === 'powder_snow') break;
+    if (stripNamespace(landed?.name) === 'water' || stripNamespace(landed?.name) === 'powder_snow') break;
     await waitTicks(bot, 1);
   }
   if (!placed) return false;
@@ -439,7 +428,7 @@ async function executeBlock(bot: any, plan: MlgPlan, signal?: AbortSignal): Prom
       y: placedBlock.position.y,
       z: placedBlock.position.z,
     });
-    if (normalize(web?.name) === 'cobweb') {
+    if (stripNamespace(web?.name) === 'cobweb') {
       try {
         await bot.dig(web);
       } catch {

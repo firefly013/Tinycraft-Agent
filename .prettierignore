@@ -2,8 +2,6 @@ node_modules/
 bots/
 assets/
 dist/
-fengchao/
-.claude/
 package-lock.json
 *.schem
 *.png

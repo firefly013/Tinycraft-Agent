@@ -11,6 +11,7 @@
  */
 
 import { createRequire } from 'node:module';
+import { normalizeItemName } from './items.ts';
 
 export interface MobProfile {
   hp: number;
@@ -170,7 +171,7 @@ export function armorPoints(slots: readonly (string | null | undefined)[]): numb
   let total = 0;
   for (const name of slots) {
     if (name == null) continue;
-    total += ARMOR_POINTS[name.replace(/^minecraft:/, '')] ?? 0;
+    total += ARMOR_POINTS[normalizeItemName(name)] ?? 0;
   }
   return total;
 }
@@ -210,7 +211,7 @@ export const FLEE_SAFE_FACTOR = 1.25;
 
 /** 这只怪的安全距离：跟丢它之后还要再拉开的距离。 */
 export function safeDistanceFor(name: string): number {
-  const range = FOLLOW_RANGE[name.replace(/^minecraft:/, '')] ?? 16;
+  const range = FOLLOW_RANGE[normalizeItemName(name)] ?? 16;
   return range * FLEE_SAFE_FACTOR;
 }
 
@@ -335,14 +336,14 @@ export interface CombatPlan {
 /** 武器单次伤害；空手/不认识的物品按 1 算。 */
 export function weaponDamage(weapon: string | null | undefined): number {
   if (weapon == null) return 1;
-  const key = weapon.replace(/^minecraft:/, '');
+  const key = normalizeItemName(weapon);
   return WEAPON_DAMAGE[key] ?? 1;
 }
 
 /** 实际 DPS = 单次伤害 × 攻击速度；ttk/战力比较必须用这个，不能用单次伤害。 */
 export function weaponDps(weapon: string | null | undefined): number {
   if (weapon == null) return 4; // 空手 1 伤害 × 4 次/秒
-  const key = weapon.replace(/^minecraft:/, '');
+  const key = normalizeItemName(weapon);
   return Math.round((WEAPON_DAMAGE[key] ?? 1) * (ATTACK_SPEED[key] ?? 4) * 100) / 100;
 }
 
@@ -477,7 +478,8 @@ export function assessCombat(self: CombatSelf, mobs: readonly MobSighting[]): Co
     return { action: 'flee', ttk: 0, ttd: 0, reason: '苦力怕会炸，不能拼' };
   }
   if (self.health <= 6) {
-    return { action: 'flee', ttk: 0, ttd: 0, reason: `自己只有 ${Math.round(self.health)} 血，先撤` };
+    // “先撤”不进 reason：撤退是 wrapper（“开撤：…”）表达的动作，理由只带事实。
+    return { action: 'flee', ttk: 0, ttd: 0, reason: `自己只有 ${Math.round(self.health)} 血` };
   }
 
   const myDps = effectiveDps(self.weapon, hostiles.length);

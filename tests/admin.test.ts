@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startAdmin } from '../src/agent/admin.ts';
 import type { AdminServer } from '../src/agent/admin.ts';
+import type { CurrentAction } from '../src/agent/runner.ts';
 
 function tempLog(): string {
   const file = join(mkdtempSync(join(tmpdir(), 'baseline-admin-')), 'agent.log');
@@ -25,7 +26,7 @@ async function serve(overrides: { token?: string; sent?: string[]; stopped?: str
     ...(overrides.token == null ? {} : { token: overrides.token }),
     username: 'Bot',
     describe: () => 'body=idle epoch=0',
-    action: () => '空闲',
+    action: (): CurrentAction => ({ name: 'mineBlock', by: 'model', startedAt: 1000 }),
     vision: () => 'off',
     trace: () => ['+0.0s claim model mineBlock'],
     screenshot: () => ({ file: 'screenshot_x', takenAt: 123 }),
@@ -53,7 +54,7 @@ test('状态口：带 token 才能读，返回 describe/动作/截图/trace', as
     const body = (await response.json()) as Record<string, unknown>;
     assert.equal(body.username, 'Bot');
     assert.equal(body.describe, 'body=idle epoch=0');
-    assert.equal(body.action, '空闲');
+    assert.deepEqual(body.action, { name: 'mineBlock', by: 'model', startedAt: 1000 });
     assert.equal(body.vision, 'off');
     assert.deepEqual(body.screenshot, { file: 'screenshot_x', takenAt: 123 });
     assert.deepEqual(body.trace, ['+0.0s claim model mineBlock']);
@@ -69,7 +70,7 @@ test('日志口：超过 500 行时仍返回全部行', async () => {
     port: 0,
     username: 'Bot',
     describe: () => 'body=idle',
-    action: () => '空闲',
+    action: (): CurrentAction => ({ name: 'mineBlock', by: 'model', startedAt: 1000 }),
     vision: () => 'off',
     trace: () => [],
     screenshot: () => null,
@@ -133,8 +134,9 @@ test('日志：tail 返回文件末尾若干行', async () => {
   try {
     const response = await fetch(`${server.url}/logs?tail=2`);
     assert.equal(response.status, 200);
-    const body = (await response.json()) as { lines: string[] };
+    const body = (await response.json()) as { lines: string[]; startLine: number };
     assert.deepEqual(body.lines, ['line-2', 'line-3']);
+    assert.equal(body.startLine, 1, '窗口首行绝对行号：文件 3 行、tail=2 → startLine=1');
   } finally {
     await server.close();
   }

@@ -25,12 +25,40 @@ export interface LiveBody {
   effects: string[];
 }
 
+/**
+ * 模型可见的物品身份：名称、数量，以及**只在存在且可读时**带的耐久/附魔/自定义名称
+ * （读不到就省略字段，绝不编造）。采样侧用 `body/items.ts` 的 `readItemIdentity` 读取，
+ * 渲染侧用 `formatItemIdentity` 展示——两处共用这一份结构。
+ */
+export interface ItemIdentity {
+  name: string;
+  count: number;
+  /** 已用耐久；无耐久物品不带（prismarine-item 对此类物品的 getter 返回 null）。 */
+  durabilityUsed?: number;
+  /** 耐久上限；≤1 的读数是堆叠上限误读，采样侧过滤后不带。 */
+  durabilityMax?: number;
+  /** 附魔列表，形如 `efficiency IV`。 */
+  enchantments?: string[];
+  /** 自定义名称（铁砧/命令命名）。 */
+  customName?: string;
+  /** 有可用 inspectItem 查看的附加详情；仅展示用，不参与守卫指纹。 */
+  hasDetails?: boolean;
+}
+
+/** 一件装备（结构化源数据）。展示装饰（×、[inv:槽位]、*）全部由渲染层产生——数据层零文本编码。 */
+export interface LiveItem extends ItemIdentity {
+  /** 绝对槽位号：5–8 护甲、9–35 主背包、36–44 快捷栏、45 副手；主手记它所占的快捷栏绝对格（36+quickBarSlot）。 */
+  slot: number;
+  /** 是否当前手持的快捷栏格（渲染层在槽位地址前加 * 装饰）。 */
+  held: boolean;
+}
+
 export interface LiveHeld {
   /** **背包数据是否已经同步过**：false = 刚重连、还没收到背包包，空/空手都不可信。 */
   synced?: boolean;
-  mainHand: string | null;
-  offHand: string | null;
-  armor: string[];
+  mainHand: LiveItem | null;
+  offHand: LiveItem | null;
+  armor: LiveItem[];
   /** 主手剩余耐久比例 0~1；空手或无耐久物品为 null。 */
   mainHandDurability: number | null;
   /**
@@ -57,7 +85,7 @@ export interface LiveBackpack {
   /** 同 `LiveHeld.synced`：false = 还没同步，禁止把 items=[] 读成"背包空了"。 */
   synced?: boolean;
   freeSlots: number | null;
-  items: string[];
+  items: LiveItem[];
 }
 
 export interface LivePosition {
@@ -113,6 +141,11 @@ export interface LiveBlock {
   x: number;
   y: number;
   z: number;
+  /**
+   * 矿脉格数（26 邻域同名 flood-fill 合并后的格数）；带这个字段 = 合并后的矿脉条目，
+   * 坐标是**最近格**。非矿关键方块逐格列出，不带 count（A4 已授权的合并例外）。
+   */
+  count?: number;
 }
 
 export interface LiveScreenshot {
@@ -273,25 +306,21 @@ export const KEY_BLOCKS: readonly string[] = Object.freeze([
 export const KEY_BLOCK_SET: ReadonlySet<string> = new Set(KEY_BLOCKS);
 
 /**
- * 把逐格清单聚成"我总共有几个"：`[12]oak_logx16` + `[9]oak_logx4` → `oak_logx20`。
+ * 把逐格清单聚成"我总共有几个"：同名跨槽求和（[36]oak_log×3 + [37]oak_log×16 → 19）。
  *
  * 旧 `!inventory` 给的正是这个聚合（模型问"我有几个木头"时，让它把 36 格
  * 心算一遍是找错）。搬进快照后那个工具再无独有价值。
- * 名字里出现 `x数字` 只在末尾认一次（mc 物品名不会以 x+数字结尾）。
+ * 结构化聚合：零文本解析——旧实现用正则解 `namexcount` 展示串，格式两端各写一份，
+ * 改一端忘另一端即静默算错。
  */
-export function aggregateTotals(items: readonly string[]): string[] {
+function aggregateTotals(items: readonly LiveItem[]): Array<{ name: string; count: number }> {
   const counts = new Map<string, number>();
-  for (const raw of items) {
-    const m = /^(?:\*)?\[\d+\](.+?)x(\d+)$/.exec(raw);
-    if (m == null) continue;
-    const name = m[1];
-    const count = Number(m[2]);
-    if (typeof name !== 'string' || !Number.isFinite(count)) continue;
-    counts.set(name, (counts.get(name) ?? 0) + count);
+  for (const item of items) {
+    counts.set(item.name, (counts.get(item.name) ?? 0) + item.count);
   }
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .map(([name, count]) => `${name}x${count}`);
+    .map(([name, count]) => ({ name, count }));
 }
 
 /**
@@ -342,20 +371,31 @@ function fmt(value: number | null | undefined): string {
   return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
 }
 
-/** `iron_pickaxex1` → `iron_pickaxe×1`；没有数量后缀的保持原样。 */
-function itemShort(raw: string): string {
-  return raw.replace(/x(\d+)$/, '×$1');
+/**
+ * 槽位无关的物品展示：`name×count` + 身份后缀。后缀顺序固定：耐久 → 附魔（`、` 连接）→ 自定义名称；
+ * 有内容才把全部部分包进全角括号 `（…）`，各部分用 `，` 分隔。
+ * 耐久格式：已用+上限(>1) 为 `耐久 used/max`，只有已用为 `耐久 已用 used`，只有上限(>1) 为 `耐久 上限 max`。
+ * `hasDetails === true` 时在摘要末尾紧接 `+详情`（有身份后缀也接在括号后），标记有附加详情可查。
+ * 背包清单、装备行与合计共用这一份：合计条目由 aggregateTotals 构造（只有 name×count），
+ * 天然不带后缀也不带 `+详情`。
+ */
+export function formatItemIdentity(item: ItemIdentity): string {
+  const parts: string[] = [];
+  const used = item.durabilityUsed;
+  const max = item.durabilityMax;
+  if (used != null && max != null && max > 1) parts.push(`耐久 ${used}/${max}`);
+  else if (used != null) parts.push(`耐久 已用 ${used}`);
+  else if (max != null && max > 1) parts.push(`耐久 上限 ${max}`);
+  if (item.enchantments != null && item.enchantments.length > 0) parts.push(item.enchantments.join('、'));
+  if (item.customName != null) parts.push(`名称 "${item.customName}"`);
+  const base = `${item.name}×${item.count}`;
+  const summary = parts.length > 0 ? `${base}（${parts.join('，')}）` : base;
+  return item.hasDetails === true ? `${summary}+详情` : summary;
 }
 
-/** 主手耐久：`20/250（92%）`；上限读不到就标「上限?」，绝不拿假数字充数。 */
-function durabilityTag(h: LiveHeld): string {
-  const used = h.mainHandDurabilityUsed;
-  const max = h.mainHandDurabilityMax;
-  const pct = h.mainHandDurability != null ? `（${Math.round(h.mainHandDurability * 100)}%）` : '';
-  if (used != null && max != null && max > 1) return `${used}/${max}${pct}`;
-  if (used != null) return `已用 ${used}，上限?${h.mainHandDurabilityMaxInvalid === true ? '（读数无效）' : ''}`;
-  if (max != null) return `上限 ${max}，已用?`;
-  return '';
+/** 槽位地址标签：手持 `*` + `inv:槽位` 地址 + 身份后缀。地址文本与工具参数完全一致。 */
+function slotLabel(item: LiveItem): string {
+  return `${item.held ? '*' : ''}[inv:${item.slot}]${formatItemIdentity(item)}`;
 }
 
 const WEATHER: Readonly<Record<LiveEnvironment['weather'], string>> = {
@@ -398,23 +438,18 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
   held: (s) => {
     const h = s.held;
     if (h.synced === false) return ['装备：未同步'];
-    const hasDurability = h.mainHandDurabilityUsed != null || h.mainHandDurabilityMax != null;
-    const main =
-      h.mainHand != null && h.mainHand !== '' && h.mainHand !== 'empty'
-        ? `手持 ${itemShort(h.mainHand)}${hasDurability ? `，耐久 ${durabilityTag(h)}` : ''}`
-        : '手持 空';
-    const off =
-      h.offHand != null && h.offHand !== '' && h.offHand !== 'empty' ? `副手 ${itemShort(h.offHand)}` : '副手 空';
-    const armor = h.armor.length > 0 ? `护甲 ${h.armor.map(itemShort).join('、')}` : '护甲 无';
+    const main = h.mainHand != null ? `手持 ${slotLabel(h.mainHand)}` : '手持 空';
+    const off = h.offHand != null ? `副手 ${slotLabel(h.offHand)}` : '副手 空';
+    const armor = h.armor.length > 0 ? `护甲 ${h.armor.map(slotLabel).join('、')}` : '护甲 无';
     return [`装备：${main}；${off}；${armor}`];
   },
   backpack: (s) => {
     if (s.backpack.synced === false) return ['背包：未同步'];
     const free = s.backpack.freeSlots == null ? '空位?' : `空位 ${s.backpack.freeSlots}`;
-    const items = s.backpack.items.length > 0 ? s.backpack.items.map(itemShort).join(' ') : '空';
+    const items = s.backpack.items.length > 0 ? s.backpack.items.map(slotLabel).join(' ') : '空';
     const lines = [`背包：${free}；${items}`];
     const totals = aggregateTotals(s.backpack.items);
-    if (totals.length > 0) lines.push(`合计：${totals.map(itemShort).join(' ')}`);
+    if (totals.length > 0) lines.push(`合计：${totals.map(formatItemIdentity).join(' ')}`);
     return lines;
   },
   position: (s) => {
@@ -446,11 +481,18 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
   },
   blocks: (s) => {
     if (s.blocks.length === 0) return ['关键方块：0 个'];
-    const lines = [`关键方块：${s.blocks.length} 个`];
+    const lines = [`关键方块：${s.blocks.length} 条`];
     for (const block of [...s.blocks].sort((a, b) => a.distance - b.distance)) {
-      lines.push(
-        `  ${block.name}，距离 ${block.distance} 格，坐标 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})`,
-      );
+      if (block.count != null) {
+        // 矿脉：格数 + 最近格（合并发生在采样侧，渲染只如实转述）。
+        lines.push(
+          `  ${block.name} 矿脉×${block.count}，最近格 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})，距离 ${block.distance} 格`,
+        );
+      } else {
+        lines.push(
+          `  ${block.name}，距离 ${block.distance} 格，坐标 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})`,
+        );
+      }
     }
     return lines;
   },

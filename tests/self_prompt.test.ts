@@ -1,4 +1,4 @@
-/** 自我进化提示词：项目规范动态注入，不复制进系统提示词。 */
+/** 项目规范动态注入：每轮重新读取，不复制进系统提示词。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';

@@ -1,8 +1,9 @@
 /**
  * 身体契约。
  *
- * 一次执行带三样东西：
+ * 一次执行带四样东西：
  *   signal     —— 取消的唯一通道
+ *   origin     —— 动作来源（模型/反射）；观察记录守卫只对模型来源生效
  *   resume     —— 上次被打断时存下的检查点（第一次执行是 undefined）
  *   checkpoint —— 执行中上报进度；被抢占时会被存下来，续做时原样送回来
  *
@@ -10,8 +11,25 @@
  */
 export interface ActionContext {
   readonly signal: AbortSignal;
+  /**
+   * 动作来源：'model' = 模型工具调用，'reflex' = 反射/清理/目标型动作。
+   * 观察记录守卫只看模型来源：`origin !== 'reflex'`（含缺省）都按模型处理。
+   */
+  readonly origin?: 'model' | 'reflex';
   /** 执行中上报进度（只对数得清的工具有效，比如"已经收了几个"）。 */
   checkpoint(value: unknown): void;
+}
+
+/**
+ * 守卫触发的一条观测：守卫拒绝/避开一个目标（液体、基岩、脚下承重、够不着……）
+ * 时留一条。纯观测——不改变动作结果，装配层接落日志，事后能回答"哪道守卫
+ * 触发得少"。守卫的判定在动作时刻做（AGENTS.md），观测也必须在判定的那一刻留。
+ */
+export interface GuardNote {
+  /** 守卫的稳定标识（如 dig-liquid / footing / reach / dig-refusal / goto-liquid / non-food），聚合查询用。 */
+  guard: string;
+  /** 这一次拒绝/避开的事实：目标、原因；人读与落盘。 */
+  detail: string;
 }
 
 export interface Body {
@@ -31,12 +49,7 @@ export interface Body {
    *
    * 没登记 `resume` = 不可续做；登记了就会被自动调用，`checkpoint` 是抢占时存下的值。
    */
-  resume?(
-    name: string,
-    args: Record<string, unknown>,
-    context: ActionContext,
-    checkpoint: unknown,
-  ): Promise<string>;
+  resume?(name: string, args: Record<string, unknown>, context: ActionContext, checkpoint: unknown): Promise<string>;
 }
 
 /**

@@ -12,18 +12,19 @@ function makeBot(options: {
   pearl?: number;
   onBarter?: (bot: any) => void;
 }): any {
+  // 46 槽是背包权威来源：物品只进 slots，items() 从 slots 派生，两边不分叉。
   const slots: Array<any> = new Array(46).fill(null);
   if (options.goldArmor === true) slots[5] = { name: 'golden_helmet', count: 1, slot: 5 };
-  const items: any[] = [];
-  if ((options.gold ?? 0) > 0) items.push({ name: 'gold_ingot', count: options.gold, slot: 36 });
-  if ((options.pearl ?? 0) > 0) items.push({ name: 'ender_pearl', count: options.pearl, slot: 37 });
+  if ((options.gold ?? 0) > 0) slots[36] = { name: 'gold_ingot', count: options.gold, slot: 36 };
+  if ((options.pearl ?? 0) > 0) slots[37] = { name: 'ender_pearl', count: options.pearl, slot: 37 };
   const entities: Record<string, any> = {};
   if (options.piglin !== false) {
     entities['9'] = { id: 9, name: 'piglin', height: 2, isValid: true, position: { x: 1, y: 64, z: 0 } };
   }
   const bot: any = {
     health: 20,
-    inventory: { slots, items: () => items },
+    registry: { itemsByName: { gold_ingot: { id: 266 }, ender_pearl: { id: 381 }, golden_helmet: { id: 417 } } },
+    inventory: { slots, items: () => slots.slice(5, 46).filter((item: any) => item != null) },
     entity: { position: { x: 0, y: 64, z: 0 } },
     entities,
     equip: async () => {},
@@ -35,14 +36,21 @@ function makeBot(options: {
 }
 
 function barter(bot: any, pearl = false): void {
-  const gold = bot.inventory.items().find((item: any) => item.name === 'gold_ingot');
+  const gold = bot.inventory.slots[36];
   if (gold != null) gold.count -= 1;
   if (pearl) {
-    const found = bot.inventory.items().find((item: any) => item.name === 'ender_pearl');
-    if (found == null) bot.inventory.items().push({ name: 'ender_pearl', count: 1, slot: 37 });
+    const found = bot.inventory.slots[37];
+    if (found == null) bot.inventory.slots[37] = { name: 'ender_pearl', count: 1, slot: 37 };
     else found.count += 1;
   }
 }
+
+test('TradeWithPiglin：空目标与未知目标直接报错，不交易', async () => {
+  const bot = makeBot({ gold: 5 });
+  assert.match(await tradeWithPiglin(bot, context(), { item: '' }), /目标物品不能为空|需要物品名/);
+  assert.match(await tradeWithPiglin(bot, context(), { item: 'not_an_item' }), /没有叫 not_an_item 的物品/);
+  assert.equal(bot.inventory.slots[36]?.count, 5, '两次报错都在第一次修改之前，金锭一个没动');
+});
 
 test('交易：没有金装备直接拒绝', async () => {
   const text = await tradeWithPiglin(makeBot({ gold: 10 }), context(), {});

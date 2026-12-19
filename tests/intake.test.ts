@@ -7,6 +7,7 @@ import type { Kind, Level, LogEvent } from '../src/core/events.ts';
 
 const event = (type: string, level: Level, text = type): LogEvent => ({
   type,
+  phase: 'point',
   kind: 'World' as Kind,
   level,
   payload: {},
@@ -18,6 +19,7 @@ function harness(): {
   intake: EventIntake;
   submits: string[];
   writes: string[];
+  timeline: string[];
   actions: string[];
   errors: string[];
   aborts: () => number;
@@ -25,15 +27,19 @@ function harness(): {
   const intake = new EventIntake();
   const submits: string[] = [];
   const writes: string[] = [];
+  /** submit/write 的统一时间线：成对顺序断言用（跨队列只有这一条可比）。 */
+  const timeline: string[] = [];
   const actions: string[] = [];
   const errors: string[] = [];
   let aborts = 0;
   const deps: IntakeDeps = {
     submit: async (text) => {
       submits.push(text);
+      timeline.push(`submit:${text}`);
     },
     write: async (_events, text) => {
       writes.push(text);
+      timeline.push(`write:${text}`);
     },
     abort: async () => {
       aborts += 1;
@@ -42,7 +48,7 @@ function harness(): {
     onError: (error) => errors.push(String(error)),
   };
   intake.attach(deps);
-  return { intake, submits, writes, actions, errors, aborts: () => aborts };
+  return { intake, submits, writes, timeline, actions, errors, aborts: () => aborts };
 }
 
 test('L2 只写记录，不唤醒', async () => {
@@ -101,6 +107,43 @@ test('L5 空闲：abort 是空操作，不唤醒、只写记录', async () => {
   assert.equal(h.aborts(), 1, 'L5 一律尝试 abort；空闲时由运行时当空操作');
   assert.deepEqual(h.submits, []);
   assert.deepEqual(h.writes, ['落地水接管身体']);
+});
+
+test('成对顺序：反射持有期间 exit 被按住，结束后先发 enter 再放 exit', async () => {
+  const h = harness();
+  h.intake.reflexStarted();
+  h.intake.notify({ ...event('danger', 3, '危险出现'), phase: 'enter', key: 'danger' });
+  h.intake.notify({ ...event('danger', 2, '危险解除'), phase: 'exit', key: 'danger' });
+  await h.intake.settle();
+  assert.deepEqual(h.writes, [], 'enter 还没投递：exit 不得先落盘');
+  assert.deepEqual(h.submits, [], 'L3 在反射期间排队');
+  h.intake.reflexFinished();
+  await h.intake.settle();
+  assert.deepEqual(h.timeline, ['submit:[开始] 危险出现', 'write:[结束] 危险解除']);
+});
+
+test('成对顺序：请求在飞时 L3 enter 攒着、L2 exit 按住；请求结束先 submit 再 write', async () => {
+  const h = harness();
+  h.intake.requestStarted();
+  h.intake.notify({ ...event('player.near', 3, '玩家 Steve 靠近（20 格）'), phase: 'enter', key: 'player:Steve' });
+  h.intake.notify({ ...event('player.near', 2, '玩家 Steve 离开（超过 32 格）'), phase: 'exit', key: 'player:Steve' });
+  await h.intake.settle();
+  assert.deepEqual(h.writes, [], 'enter 未投递：exit 按住');
+  assert.deepEqual(h.submits, [], 'L3 整流');
+  h.intake.requestFinished();
+  await h.intake.settle();
+  assert.deepEqual(h.timeline, [
+    'submit:[开始] 玩家 Steve 靠近（20 格）',
+    'write:[结束] 玩家 Steve 离开（超过 32 格）',
+  ]);
+});
+
+test('L5 静默成对：enter/exit 都写记录，顺序不乱', async () => {
+  const h = harness();
+  h.intake.notify({ ...event('combat', 5, '战斗接管'), phase: 'enter', key: 'combat', silent: true });
+  h.intake.notify({ ...event('combat', 5, '战斗结束'), phase: 'exit', key: 'combat', silent: true });
+  await h.intake.settle();
+  assert.deepEqual(h.timeline, ['write:[开始] 战斗接管', 'write:[结束] 战斗结束']);
 });
 
 test('断线不唤醒：L5 只记录，重连 L3 才是唯一一次唤醒', async () => {

@@ -6,6 +6,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { compassOf } from '../shared/live_state.ts';
+import { stripNamespace } from './items.ts';
 
 const COMPASS_ZH: Readonly<Record<string, string>> = {
   N: '北',
@@ -130,9 +131,7 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number): any[
 
 /** 这个方块名是否在注册表/别名表里；未知名字要和“没找到”分开报。 */
 export function blockKnown(bot: any, name: string): boolean {
-  const key = String(name ?? '')
-    .replace(/^minecraft:/, '')
-    .trim();
+  const key = stripNamespace(name);
   if (key === '') return false;
   const names = ORE_ALIASES[key] ?? [key];
   return names.some((item) => bot.registry?.blocksByName?.[item]?.id != null);
@@ -140,23 +139,19 @@ export function blockKnown(bot: any, name: string): boolean {
 
 /** 已加载区块里最近的 1 个目标方块；没有就 null。 */
 export function findNearestBlock(bot: any, name: string, radius = 64): any | null {
-  const key = String(name ?? '')
-    .replace(/^minecraft:/, '')
-    .trim();
+  const key = stripNamespace(name);
   if (!blockKnown(bot, key)) return null;
   return nearestBlocks(bot, key, 1, Math.max(1, Math.floor(radius)))[0] ?? null;
 }
 
 /** 给模型看的查询回执：坐标/距离/方向；不移动。 */
 export function describeFindBlock(bot: any, name: string, radius = 64): string {
-  const key = String(name ?? '')
-    .replace(/^minecraft:/, '')
-    .trim();
-  if (key === '') return 'findBlock 需要方块 id，例如 nether_bricks / spawner';
-  if (!blockKnown(bot, key)) return `没有叫 ${key} 的方块（检查名字，例如 nether_bricks / spawner）`;
+  const key = stripNamespace(name);
+  if (key === '') return 'findBlock 需要方块 id。';
+  if (!blockKnown(bot, key)) return `没有叫 ${key} 的方块。`;
   const r = Math.max(1, Math.floor(radius));
   const block = findNearestBlock(bot, key, r);
-  if (block == null) return `半径 ${r} 内已加载区块没有 ${key}；先 goTo 换一块区域再查`;
+  if (block == null) return `半径 ${r} 内已加载区块没有 ${key}。`;
   const pos = bot.entity?.position;
   if (pos == null)
     return `找到了 ${key} 在 (${block.position.x}, ${block.position.y}, ${block.position.z})，但还没有自己的位置`;

@@ -11,6 +11,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
 import { waterEvaporatesIn } from './hazards.ts';
+import { stripNamespace } from './items.ts';
 
 export interface LandingSurfaceSpec {
   readonly multiplier: number;
@@ -42,13 +43,9 @@ export interface LandingContext {
   readonly height?: number;
 }
 
-function normalize(name: unknown): string {
-  return typeof name === 'string' ? name.replace(/^minecraft:/, '') : '';
-}
-
 /** 落点伤害倍率；1 = 全额伤害。 */
 export function landingMultiplier(name: unknown, context: LandingContext = {}): number {
-  const key = normalize(name);
+  const key = stripNamespace(name);
   if (key.endsWith('_bed') || key === 'bed') return 0.5;
   const spec = LANDING_SURFACES[key];
   if (spec == null) return 1;
@@ -211,7 +208,7 @@ export function selectCushion(
   const landingDamage = base * landing;
   if (base <= 0 || landingDamage < MLG_MIN_DAMAGE) return null;
 
-  const names = inventory.map(normalize);
+  const names = inventory.map(stripNamespace);
   const candidates: CushionChoice[] = [];
   for (const spec of CUSHION_ITEMS) {
     if (spec.verified === false) continue;

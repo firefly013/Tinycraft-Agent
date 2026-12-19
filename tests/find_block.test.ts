@@ -43,3 +43,9 @@ test('findBlock：空名字给可行动的提示', () => {
   const bot = makeBot([]);
   assert.match(describeFindBlock(bot, '', 32), /需要方块 id/);
 });
+
+test('minecraft: 前缀名与不带前缀回执一致', () => {
+  // 归一化唯一真源在身体（describeFindBlock 剥 minecraft: 前缀）；大脑侧不再剥。
+  const bot = makeBot([{ x: 10, y: 64, z: 0 }]);
+  assert.equal(describeFindBlock(bot, 'minecraft:nether_bricks', 32), describeFindBlock(bot, 'nether_bricks', 32));
+});

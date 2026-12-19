@@ -8,7 +8,6 @@ import { Harness, createRegistry, defineExtension } from '@earendil-works/pi-dur
 import type { CompactionSettings } from '@earendil-works/pi-durable';
 import type {
   Conversation,
-  ConversationRetryPolicy,
   HarnessOptions,
   HookRegistration,
   ModelRef,
@@ -53,17 +52,6 @@ export interface AgentRuntime {
   close(): Promise<void>;
 }
 
-/** OpenCode Go 的可重试错误立即重试，不设次数上限，也不做退避。 */
-export function retryPolicyForProvider(provider: string): ConversationRetryPolicy | undefined {
-  if (provider !== 'opencode-go') return undefined;
-  return {
-    enabled: true,
-    maxRetries: Number.POSITIVE_INFINITY,
-    baseDelayMs: 0,
-    maxAgentDelayMs: 0,
-  };
-}
-
 /**
  * 打开一个可驱动的会话：把 section/hook/tool 装进 registry，再交给 Harness 持久化。
  *
@@ -90,13 +78,11 @@ export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime
     }),
   );
 
-  const retry = retryPolicyForProvider(options.model.provider);
   const harness = await Harness.open(
     options.storage,
     {
       models: options.models,
       registry,
-      ...(retry == null ? {} : { settings: { retry } }),
       ...(options.env == null ? {} : { env: options.env }),
     },
     BACKGROUND_CONTEXT,

@@ -26,8 +26,13 @@ function modePath(blueprintDir: string): string {
 
 /** 一次新的施工开始：旧快照作废，记下这次用哪种方式施工（撤销要用同一种方式）。 */
 export function resetUndo(blueprintDir: string, mode: UndoMode): void {
-  writeFileSync(modePath(blueprintDir), mode);
+  setUndoMode(blueprintDir, mode);
   writeFileSync(undoPath(blueprintDir), '');
+}
+
+/** 改写施工方式标记（command→place 降级等场景）；不动快照记录。 */
+export function setUndoMode(blueprintDir: string, mode: UndoMode): void {
+  writeFileSync(modePath(blueprintDir), mode);
 }
 
 /** 读这次施工用的模式；文件缺失/损坏返回 null。 */

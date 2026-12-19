@@ -80,7 +80,15 @@ class AsyncBody {
   }
 }
 
-const hostile = (): LogEvent => ({ type: 'hostile', kind: 'World', level: 5, payload: {}, text: '两只僵尸靠近', ts: 0 });
+const hostile = (): LogEvent => ({
+  type: 'hostile',
+  phase: 'enter',
+  kind: 'World',
+  level: 5,
+  payload: {},
+  text: '两只僵尸靠近',
+  ts: 0,
+});
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function waitFor(predicate: () => boolean, timeoutMs = 3000): Promise<void> {
@@ -96,9 +104,7 @@ test('长动作被反射打断：从检查点续做，完成事件叫醒模型�
   const models = createModels();
   models.setProvider(faux.provider);
   const body = new AsyncBody();
-  const reflexes: readonly ReflexSpec[] = [
-    { name: 'combat', priority: 30, interruptible: true, types: ['hostile'] },
-  ];
+  const reflexes: readonly ReflexSpec[] = [{ name: 'combat', priority: 30, interruptible: true, types: ['hostile'] }];
 
   const baseline = await startBaseline({
     models,
@@ -113,10 +119,9 @@ test('长动作被反射打断：从检查点续做，完成事件叫醒模型�
 
   // 第一轮：模型发起长动作，拿到 accepted；accepted 直接结束本轮，不再空转。
   faux.setResponses([
-    fauxAssistantMessage(
-      [fauxToolCall('collectBlock', { type: 'iron_ore', count: 4, descriptions: '挖 4 个铁' })],
-      { stopReason: 'toolUse' },
-    ),
+    fauxAssistantMessage([fauxToolCall('collectBlock', { type: 'iron_ore', count: 4, descriptions: '挖 4 个铁' })], {
+      stopReason: 'toolUse',
+    }),
   ]);
   await baseline.kick('挖 4 个铁');
   await baseline.conversation.waitForIdle(BACKGROUND_CONTEXT);

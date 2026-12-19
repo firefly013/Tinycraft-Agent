@@ -14,60 +14,17 @@ import { existsSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import type { ActionContext } from '../shared/body.ts';
-import type { McBuild, EmitPlan } from './mcbuild.ts';
-import { planBuild, isAirState, itemForState } from './build_planner.ts';
+import type { McBuild, EmitCommand, EmitPlan } from './mcbuild.ts';
+import { planBuild, isAirState, itemForState, satisfiesState } from './build_planner.ts';
 import type { PlacementStep, WorldView } from './build_planner.ts';
-import { alreadyThere, createPlaceBot } from './place_bot.ts';
+import { alreadyThere, createPlaceBot, stateOf } from './place_bot.ts';
 import type { PlaceOps } from './place_bot.ts';
-import { appendUndo, clearUndo, readUndo, readUndoMode, resetUndo } from './undo.ts';
+import { appendUndo, clearUndo, readUndo, readUndoMode, resetUndo, setUndoMode } from './undo.ts';
 import type { UndoRecord } from './undo.ts';
 import type { Primitive } from './primitives.ts';
 
 const require = createRequire(import.meta.url);
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => unknown };
-
-/**
- * 探测 op：`/seed` 是权限等级 2 的命令。
- * 回执是 `Seed: …` 说明有权限；`You do not have permission` 说明没有；
- * 超时按“没有”处理——退回逐块放置是安全的。
- */
-export function probeOp(bot: AnyBot, timeoutMs = 2000): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let timer: NodeJS.Timeout | null = null;
-    const finish = (value: boolean): void => {
-      if (settled) return;
-      settled = true;
-      if (timer != null) clearTimeout(timer);
-      bot.removeListener?.('message', on);
-      resolve(value);
-    };
-    const on = (raw: unknown): void => {
-      const text = String((raw as { toString?: () => string })?.toString?.() ?? raw);
-      if (/^Seed: /.test(text)) finish(true);
-      else if (/permission/i.test(text)) finish(false);
-    };
-    bot.on('message', on);
-    timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      bot.chat('/seed');
-    } catch {
-      finish(false);
-    }
-  });
-}
-
-/** 命令被服务器拒绝时的回执前缀（原版 1.21.4 实测措辞）。 */
-const COMMAND_ERRORS = [
-  'You do not have permission',
-  'Unknown or incomplete command',
-  'That position is not loaded',
-  'Could not set the block',
-  'Unable to place block',
-  'No block was found',
-  'Expected whitespace',
-  'Invalid block state',
-];
 
 export interface BuildDeps {
   /** 蓝图根目录（`bots/<name>/build/blueprints` 的绝对路径）。 */
@@ -90,8 +47,6 @@ interface CommandCheckpoint {
 
 type AnyBot = {
   chat(message: string): void;
-  on(event: string, listener: (...args: unknown[]) => void): void;
-  removeListener?(event: string, listener: (...args: unknown[]) => void): void;
   blockAt?(position: unknown): { name?: string; getProperties?: () => Record<string, unknown> } | null;
 };
 
@@ -157,7 +112,12 @@ function unforceloadCommands(plan: EmitPlan): string[] {
 }
 
 /** 找到蓝图 `.schem` 并让 mc-build 产出施工计划；失败抛可读错误。 */
-async function emitPlan(deps: BuildDeps, id: string, origin: { x: number; y: number; z: number }, clearAir: boolean): Promise<EmitPlan> {
+async function emitPlan(
+  deps: BuildDeps,
+  id: string,
+  origin: { x: number; y: number; z: number },
+  clearAir: boolean,
+): Promise<EmitPlan> {
   const { dir, schem } = schematicPath(deps, id);
   const outcome = await deps.mcBuild.emit(schem, origin, { cwd: dir, clearAir });
   if (!outcome.ok) {
@@ -168,32 +128,27 @@ async function emitPlan(deps: BuildDeps, id: string, origin: { x: number; y: num
 }
 
 /**
- * 命令模式执行：forceload → 收施工前快照 → 分批 `/fill` `/setblock` → 抽查 → 撤 forceload。
+ * 命令模式执行：forceload → 收施工前快照 → 分批发送 → 按世界状态校验该批目标方块 → 撤 forceload。
  *
- * 命令是异步执行的，回执里的“抽查”只能说明“命令发出后世界大致对了”，
- * 真正的验收仍由服务器执行；`snapshot()` 必须在区块加载后、施工前调用。
+ * 世界校验是唯一成败判据（去文本匹配 B 阶段）：不再读服务器回执文本——回执依赖
+ * 服务端措辞版本，世界状态不会说谎。命令是异步执行的，每批之后等一拍再校验，
+ * 否则读到的是上一帧的区块。`snapshot()` 必须在区块加载后、施工前调用。
  */
 async function runCommandPlan(
   bot: AnyBot,
   plan: EmitPlan,
   context: ActionContext,
   deps: BuildDeps,
-  startBatch: number,
+  start: number,
   snapshot: () => void,
-): Promise<string> {
+): Promise<CommandRunOutcome> {
   if (plan.stats.tooLong > 0) {
-    throw new Error(`有 ${plan.stats.tooLong} 条命令超过 256 字符，服务器会拒绝；先拆小蓝图`);
+    throw new Error(`有 ${plan.stats.tooLong} 条命令超过 256 字符，服务器会拒绝。`);
   }
   const batchSize = deps.batchSize ?? 10;
   const throttle = deps.throttleMs ?? 50;
   const batches = chunk(plan.commands, batchSize);
 
-  let failure: string | null = null;
-  const onMessage = (raw: unknown): void => {
-    const text = String((raw as { toString?: () => string })?.toString?.() ?? raw);
-    if (failure == null && COMMAND_ERRORS.some((prefix) => text.startsWith(prefix))) failure = text;
-  };
-  bot.on('message', onMessage);
   try {
     for (const command of forceloadCommands(plan)) {
       if (context.signal.aborted) throw new Error('aborted');
@@ -203,23 +158,36 @@ async function runCommandPlan(
     // 区块加载之后才能读到原始方块；撤销快照必须在这个点做。
     await sleep(300);
     snapshot();
-    let index = startBatch;
-    for (; index < batches.length; index++) {
+    let verified = 0;
+    for (let index = start; index < batches.length; index++) {
+      if (context.signal.aborted) throw new Error('aborted');
       for (const command of batches[index]) {
-        if (failure != null) break;
-        if (context.signal.aborted) throw new Error('aborted');
-        bot.chat(command);
+        bot.chat(command.text);
         await sleep(throttle);
       }
-      if (failure != null) break;
+      // 命令是异步执行的：等一拍再校验，否则读到的是上一帧的区块。
+      await sleep(200);
+      const check = verifyRegions(bot, batches[index]);
+      verified += check.checked - check.mismatched;
+      if (check.mismatched > 0) {
+        const first = check.first;
+        const detail =
+          first == null
+            ? ''
+            : ` 首个不符：(${first.x},${first.y},${first.z}) 预期 ${first.expected}，实际 ${first.actual}。`;
+        return {
+          ok: false,
+          failedAt: index,
+          report: `命令施工校验失败：第 ${index + 1}/${batches.length} 批，${check.mismatched}/${check.checked} 格与计划不符。${detail}已发批次是 replace 语义，重跑安全。`,
+        };
+      }
       context.checkpoint({ mode: 'command', index: index + 1 } satisfies CommandCheckpoint);
     }
-    if (failure != null) {
-      return `施工中止：已发 ${index} / ${batches.length} 批。服务器回执：${failure}`;
-    }
-    // 命令是异步执行的：等一拍再抽查，否则读到的是上一帧的区块。
-    await sleep(200);
-    return `施工完成：${describePlan(plan)}，共 ${batches.length} 批；${verifySample(bot, plan)}（命令模式）`;
+    return {
+      ok: true,
+      failedAt: -1,
+      report: `施工完成：${describePlan(plan)}，全部 ${batches.length} 批校验通过（${verified} 格，命令模式）`,
+    };
   } finally {
     for (const command of unforceloadCommands(plan)) {
       try {
@@ -228,8 +196,49 @@ async function runCommandPlan(
         // 清理失败不改变施工结果。
       }
     }
-    bot.removeListener?.('message', onMessage);
   }
+}
+
+interface CommandRunOutcome {
+  ok: boolean;
+  /** 失败发生在哪一批（0 起）；无失败为 -1。 */
+  failedAt: number;
+  report: string;
+}
+
+interface RegionCheck {
+  checked: number;
+  mismatched: number;
+  first: { x: number; y: number; z: number; expected: string; actual: string } | null;
+}
+
+/**
+ * 校验一批命令的目标方块与世界是否一致：satisfiesState + stateOf，与 place 模式同一套结构化比较。
+ * blockAt 是区块缓存读取，无网络往返。region 来自 mc-build emit 的结构化字段——不解析命令文本。
+ * 已知真机确认项：重力方块（sand/gravel）放置后会下落 → 原位校验会不符；若成问题，
+ * 应由规划器处理支撑顺序，不在校验层打补丁。
+ */
+function verifyRegions(bot: AnyBot, batch: readonly EmitCommand[]): RegionCheck {
+  let checked = 0;
+  let mismatched = 0;
+  let first: RegionCheck['first'] = null;
+  for (const command of batch) {
+    const { x1, y1, z1, x2, y2, z2 } = command.region;
+    for (let y = y1; y <= y2; y++) {
+      for (let z = z1; z <= z2; z++) {
+        for (let x = x1; x <= x2; x++) {
+          checked += 1;
+          const block = bot.blockAt?.(new Vec3(x, y, z)) ?? null;
+          const actual = block == null ? '区块未加载' : stateOf(block);
+          if (block == null || !satisfiesState(actual, command.state)) {
+            mismatched += 1;
+            first ??= { x, y, z, expected: command.state, actual };
+          }
+        }
+      }
+    }
+  }
+  return { checked, mismatched, first };
 }
 
 /** 命令施工的撤销：用 /setblock 逐格恢复，不依赖背包材料。 */
@@ -277,20 +286,6 @@ async function runCommandUndo(
     }
   }
   return `还原完成：${records.length} 格（命令）`;
-}
-
-/** 抽查全部非空气格：名字对得上就算过；对不上给数量，不逐格刷屏。 */
-function verifySample(bot: AnyBot, plan: EmitPlan): string {
-  if (typeof bot.blockAt !== 'function') return '跳过抽查（假 bot 没有 blockAt）';
-  const nonAir = plan.blocks.filter((block) => block.state !== 'minecraft:air');
-  const sample = nonAir;
-  let mismatch = 0;
-  for (const block of sample) {
-    const found = bot.blockAt(new Vec3(block.x, block.y, block.z));
-    const expected = block.state.replace(/^minecraft:/, '').split('[')[0];
-    if (found == null || found.name !== expected) mismatch += 1;
-  }
-  return mismatch === 0 ? `抽查 ${sample.length} 格全部对上` : `抽查 ${sample.length} 格，有 ${mismatch} 格对不上`;
 }
 
 /** 把放置器适配成规划器认识的只读世界视图。 */
@@ -360,16 +355,14 @@ async function runPlacePlan(
  */
 export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<string, Primitive> {
   const ops = deps.placeOps ?? createPlaceBot(bot);
-  /** 探测一次、记住结果；重连会重建原语，所以不会带着旧权限跑。 */
-  let opState: boolean | null = null;
-  const hasOp = async (): Promise<boolean> => {
-    if (typeof bot?.chat !== 'function' || typeof bot?.on !== 'function') return false;
-    if (opState == null) opState = await probeOp(bot);
-    return opState;
-  };
 
-  /** 施工主流程；`start` 是续做时已经完成的批次数/步骤数。 */
-  const execute = async (args: Record<string, unknown>, context: ActionContext, start: number): Promise<string> => {
+  /** 施工主流程；`start` 是续做时已经完成的批次数/步骤数。`resumeMode` 是检查点记录的模式（降级后续做不得回命令模式）。 */
+  const execute = async (
+    args: Record<string, unknown>,
+    context: ActionContext,
+    start: number,
+    resumeMode?: 'command' | 'place',
+  ): Promise<string> => {
     const version = deps.mc();
     if (version == null) throw new Error('不知道目标 MC 版本：在 bot.json 写 mc.version，或先连上服务器');
     if (!existsSync(deps.blueprintsRoot)) throw new Error(`蓝图目录不存在：${deps.blueprintsRoot}`);
@@ -381,7 +374,9 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     if (![x, y, z].every(Number.isInteger)) throw new Error('x/y/z 必须是整数');
 
     const requested = args.mode === 'command' ? 'command' : args.mode === 'place' ? 'place' : null;
-    const mode = requested ?? ((await hasOp()) ? 'command' : 'place');
+    // 模式选择（去文本匹配 B 阶段）：probeOp 已删除——command 是默认乐观模式，世界校验定成败；
+    // 被拒时自动降级逐块放置。显式 mode 被尊重：显式要 command 就不降级。
+    const mode = resumeMode ?? requested ?? 'command';
     const plan = await emitPlan(deps, id, { x, y, z }, mode === 'command' && args.clearAir === true);
 
     const dir = blueprintDir(deps, id);
@@ -401,27 +396,41 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
       }
     };
 
-    if (mode === 'command') return runCommandPlan(bot, plan, context, deps, start, snapshot);
+    /** 逐块放置分支：planBuild 排步骤 → 执行（材料不足不开工；逐块 alreadyThere 校验）。 */
+    const runPlace = async (placePlan: EmitPlan, placeStart: number): Promise<string> => {
+      const build = planBuild(placePlan.blocks, { world: worldView(ops), inventory: ops.inventory() });
+      if (build.missing.length > 0) {
+        const lines = build.missing.map((entry) => `${entry.item} 需要 ${entry.need}，只有 ${entry.have}`);
+        return `材料不足，未开工：\n${lines.join('\n')}`;
+      }
+      const stop = (): void => ops.stop();
+      context.signal.addEventListener('abort', stop, { once: true });
+      try {
+        return await runPlacePlan(ops, build.steps, context, Math.min(placeStart, build.steps.length), record);
+      } finally {
+        context.signal.removeEventListener('abort', stop);
+      }
+    };
 
-    const build = planBuild(plan.blocks, { world: worldView(ops), inventory: ops.inventory() });
-    if (build.missing.length > 0) {
-      const lines = build.missing.map((entry) => `${entry.item} 需要 ${entry.need}，只有 ${entry.have}`);
-      return `材料不足，未开工：\n${lines.join('\n')}`;
-    }
-    const stop = (): void => ops.stop();
-    context.signal.addEventListener('abort', stop, { once: true });
-    try {
-      return await runPlacePlan(ops, build.steps, context, Math.min(start, build.steps.length), record);
-    } finally {
-      context.signal.removeEventListener('abort', stop);
-    }
+    if (mode === 'place') return runPlace(plan, start);
+
+    const outcome = await runCommandPlan(bot, plan, context, deps, start, snapshot);
+    if (outcome.ok || requested != null) return outcome.report;
+    // 命令被世界拒绝（无权限/命令无效）：自动降级逐块放置。撤销记录保留（前态已记、
+    // seen 去重防重复），只改写模式标记——无 op 时 /setblock 式还原走不通，还原必须走 place 式。
+    setUndoMode(dir, 'place');
+    const placePlan = await emitPlan(deps, id, { x, y, z }, false);
+    const placeReport = await runPlace(placePlan, 0);
+    return `${outcome.report}\n降级为逐块放置：${placeReport}`;
   };
 
   const BuildAt = (args: Record<string, unknown>, context: ActionContext): Promise<string> => execute(args, context, 0);
   const resume = (args: Record<string, unknown>, context: ActionContext, checkpoint: unknown): Promise<string> => {
-    const index =
-      typeof (checkpoint as { index?: unknown })?.index === 'number' ? Number((checkpoint as { index: number }).index) : 0;
-    return execute(args, context, index);
+    const cp = (checkpoint ?? {}) as { mode?: unknown; index?: unknown };
+    const index = typeof cp.index === 'number' ? Number(cp.index) : 0;
+    // 检查点模式优先：command→place 降级后检查点是 {mode:'place'}，续做不得回命令模式。
+    const resumeMode = cp.mode === 'place' || cp.mode === 'command' ? cp.mode : undefined;
+    return execute(args, context, index, resumeMode);
   };
 
   const UndoBuild = async (args: Record<string, unknown>, context: ActionContext): Promise<string> => {

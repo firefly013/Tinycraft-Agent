@@ -6,6 +6,8 @@
  */
 import { spawn, type ChildProcess } from 'node:child_process';
 import { appendFileSync, mkdirSync } from 'node:fs';
+import { actionTiming } from './poll.ts';
+import type { CurrentAction } from '../src/agent/runner.ts';
 
 const args = process.argv.slice(2);
 /** 读 `--name value` 参数；缺失用 fallback。 */
@@ -33,7 +35,7 @@ const log = (line: string): void => {
 
 interface Status {
   describe: string;
-  action: string | null;
+  action: CurrentAction | null;
   budget: { used: number; limit: number; exhausted: boolean } | null;
 }
 
@@ -47,7 +49,11 @@ const getStatus = async (): Promise<Status | null> => {
 };
 const post = async (path: string, body: unknown = {}): Promise<void> => {
   try {
-    await fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    await fetch(base + path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
   } catch {
     // 控制口不通就算了。
   }
@@ -58,7 +64,6 @@ let restarts = 0;
 let lastRestartAt = 0;
 let lastOkAt = Date.now();
 let lastAction = 'idle';
-let lastActionAt = Date.now();
 let lastStopAt = 0;
 let stopped = false;
 let lastUsed = -1;
@@ -67,7 +72,11 @@ let lastProdAt = 0;
 
 /** 起 agent 子进程；stdout/stderr 落盘，退出码只记录，重启由主循环决定。 */
 const start = (): void => {
-  child = spawn(process.execPath, ['src/main.ts'], { cwd: process.cwd(), env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+  child = spawn(process.execPath, ['src/main.ts'], {
+    cwd: process.cwd(),
+    env: process.env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
   child.stdout?.on('data', (chunk: Buffer) => appendFileSync(`${logDir}/agent-console.log`, chunk));
   child.stderr?.on('data', (chunk: Buffer) => appendFileSync(`${logDir}/agent-console.err.log`, chunk));
   child.on('exit', (code) => {
@@ -101,15 +110,15 @@ for (;;) {
     continue;
   }
   lastOkAt = Date.now();
-  const actionText = status.action == null ? '空闲' : String(status.action);
-  const busy = !/^(空闲|idle)/.test(actionText);
-  const actionName = busy ? actionText.split('（')[0]! : '空闲';
-  if (actionName !== lastAction || !busy) {
+  // 忙闲与时长全部来自结构化 action（null = 空闲）；展示文本不参与判定（M2）。
+  const timing = actionTiming(status.action, Date.now());
+  const busy = timing.busy;
+  const actionName = timing.name;
+  if (actionName !== lastAction) {
     lastAction = actionName;
-    lastActionAt = Date.now();
     if (busy) log(`动作变化：${actionName}`);
   }
-  const held = Math.round((Date.now() - lastActionAt) / 1000);
+  const held = timing.heldSec;
   // 空转检测：模型可能只回一段文字、没调工具（小模型常见），这时没人叫醒它。
   // 用 budget.used 是否变化判断它还在干活；空闲超过 90 秒就注入一条「继续」。
   if (status.budget != null && status.budget.used !== lastUsed) {

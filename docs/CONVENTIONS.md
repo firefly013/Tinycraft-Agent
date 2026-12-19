@@ -6,23 +6,23 @@
 
 改动落在哪一层是可以唯一确定的：
 
-| 你要改的                       | 去哪                                                                                     |
-| ------------------------------ | ---------------------------------------------------------------------------------------- |
-| “现在谁可以动身体”             | `src/core/control.ts`                                                                    |
-| “什么时候把模型叫醒、叫多大声” | `src/core/intake.ts` + `src/core/events.ts`                                              |
-| “动作具体怎么做”               | `src/body/primitives.ts`                                                                 |
-| “反射什么时候触发、谁先跑”     | `src/body/reflexes.ts` + `src/core/reflex.ts`                                            |
-| “模型看到什么”                 | `src/body/live_state.ts` + `src/shared/live_state.ts`                                    |
-| “模型听到什么”                 | `src/prompts.ts`                                                                         |
-| “工具叫什么、要什么参数”       | `src/body/catalog.ts`                                                                    |
-| 有害方块/液体                  | `src/body/hazards.ts`                                                                    |
-| 落地垫倍率与选择               | `src/body/landing.ts` + `src/body/mlg.ts`                                                |
-| 下界建门/找要塞/交易脚本       | `src/body/portal.ts` / `fortress.ts` / `trade.ts`                                        |
-| 不占身体的查询工具             | `src/body/ores.ts` + `src/agent/bot.ts` 的 `localTools`                                  |
-| 每轮动态注入项目规范           | `src/agent/project_rules.ts` + `src/agent/bot.ts` 的 `tail`                              |
-| 装配                           | `src/agent/runner.ts` / `src/agent/bot.ts`                                               |
-| 建筑子模型会话与 revision      | `src/agent/build_sessions.ts` / `src/agent/architect.ts` / `src/agent/design_session.ts` |
-| 主模型建筑审稿                 | `src/agent/build_review.ts` / `src/main.ts`                                              |
+| 你要改的                       | 去哪                                                                                       |
+| ------------------------------ | ------------------------------------------------------------------------------------------ |
+| “现在谁可以动身体”             | `src/core/control.ts`                                                                      |
+| “什么时候把模型叫醒、叫多大声” | `src/core/intake.ts` + `src/core/events.ts`                                                |
+| “动作具体怎么做”               | `src/body/primitives.ts`                                                                   |
+| “反射什么时候触发、谁先跑”     | `src/body/reflexes.ts` + `src/core/reflex.ts`                                              |
+| “模型看到什么”                 | `src/body/live_state.ts` + `src/shared/live_state.ts`                                      |
+| “模型听到什么”                 | `src/prompts.ts`                                                                           |
+| “工具叫什么、要什么参数”       | `src/body/catalog.ts`                                                                      |
+| 有害方块/液体                  | `src/body/hazards.ts`                                                                      |
+| 落地垫倍率与选择               | `src/body/landing.ts` + `src/body/mlg.ts`                                                  |
+| 下界建门/找要塞/交易脚本       | `src/body/portal.ts` / `fortress.ts` / `trade.ts`                                          |
+| 不占身体的查询工具             | `src/body/ores.ts` + `src/agent/bot.ts` 的 `localTools`                                    |
+| 每轮动态注入项目规范           | `src/agent/project_rules.ts` + `src/agent/loop.ts` 的 `rulesSection`（system 段，非 tail） |
+| 装配                           | `src/agent/runner.ts` / `src/agent/bot.ts`                                                 |
+| 建筑子模型会话与 revision      | `src/agent/build_sessions.ts` / `src/agent/architect.ts` / `src/agent/design_session.ts`   |
+| 主模型建筑审稿                 | `src/agent/build_review.ts` / `src/main.ts`                                                |
 
 跨层顺手改是最常见的错误来源。先读那一层的头注释——注释里写的是实测过的理由。
 
@@ -134,7 +134,7 @@ PEP 20 全文见根目录的 `AGENTS.md`。这里只写它在这个仓库里的�
 
 - `npm run check` 绿了再提交。
 - 一条提交只做一件事；信息写成 `type(scope): 中文摘要`，`type` 用 feat / fix / refactor / test / docs / tune。
-- 不提交 `bots/`、`state/`、`tmp/`、`.env`（都在 `.gitignore` 里）；`docs/` 是跟踪的私有文档，渲染公开仓时排除。
+- 不提交 `bots/`、`state/`、`tmp/`、`.env`（都在 `.gitignore` 里）。
 
 ## 措辞
 

@@ -39,49 +39,27 @@ export interface DesignSessionDeps {
 /** 单张图片进上下文的硬上限；超过就只回一句错误，避免把模型请求撑爆。 */
 const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
 
-/** 架构师看到的世界。 */
+/**
+ * 架构师看到的世界。
+ *
+ * 工具名与说明不在这里复述——每个工具的 schema 描述自带（runMcBuild 允许哪些
+ * 子命令、finish 会重新校验 SELFCHECK 等）；mc-build 参数与 Builder API 也不写
+ * 静态副本——tutorial 命令是活来源，抄一份只会漂移（2026-12-12 token 审计）。
+ */
 function architectPrompt(vision: boolean): string {
   return [
     '你是 Minecraft 建筑架构师。你的产物是一份能通过自检的蓝图，不是聊天。',
     '',
     '工作目录：当前蓝图目录。script.js 与 plan.schem 归你；其它产物（png / ascii）也写在这里。',
     '',
-    '工具：',
-    '- writeScript / readScript：写/读 script.js（整份覆盖）。',
-    '- runMcBuild(args)：直接调用 mc-build CLI，参数原样透传。只允许 tutorial / build / preview / check / assets。',
-    '    例：["tutorial","--list"] 列出教程章节；["tutorial","preview"] 查完整预览教程。',
-    '    例：["build","script.js","-o","plan.schem","--mc","1.21.4","--views","main,south,top","--json"]',
-    '    例：["preview","plan.schem","-o","door.png","--crop","2,0,2,6,4,6","--persp","--ascii"]',
-    '    例：["check","plan.schem","--json"]',
-    '    例：["assets",".","--json"]',
-    '- listBlueprints(query?)：我们自己的蓝图库（含 reusable 标记）。',
-    vision ? '- viewImage(path)：把生成的 PNG 读进上下文，真的看一眼。' : '- （本次模型不支持图片输入，用 --ascii 与事实栏判断。）',
-    '- finish(summary,tags,reusable)：交卷；内部会重新编译并校验 SELFCHECK。',
-    '',
-    'mc-build 能力速查：',
-    '  build   --mc VERSION --views a,b,c --group-report --timeout MS --json',
-    '  preview --view NAME | --azimuth D --elevation D | --eye x,y,z --target x,y,z',
-    '          --crop x0,y0,z0,x1,y1,z1 --persp [--fov D] --zoom N --ruler [STEP]',
-    '          --orbit N --highlight-group NAME --highlight-unconnected --ascii',
-    '  check   [--json]        逐条校验 palette',
-    '  assets  <dir> [--json]  扫构件库（defineComponent）与 .schem 成品',
-    '',
-    'Builder API（脚本里）：fill/set/get/walls/line/terrain/flattenArea；',
-    '  drawRoofBounds/drawPyramid/drawPolyRoof/setDoor/drawSpiralStairs/drawHanging；',
-    '  drawSphere/drawEllipsoid/drawCylinder/drawTorus/drawPolygon/drawBezier；',
-    '  drawText/drawImage/importMesh/pasteSchem/setSign；',
-    '  defineComponent/placeComponent/beginGroup/endGroup/randomAt/pickAt。',
-    '方块状态可写 \'oak_stairs?facing=east\'，L2 会补全其余属性。',
-    '',
+    ...(vision ? [] : ['（本次模型不支持图片输入，用 --ascii 与事实栏判断。）', '']),
     '工作方式（重要）：',
     '0. 不确定命令参数、Builder API 或错误含义时，先查教程：tutorial --list / tutorial <章节>；不要靠猜。',
     '1. 先写脚本并 build。用 --views 只挑你要看的立面，别每次都渲全部。',
     '2. 读 SELFCHECK 的坐标簇：悬空、不连通、楼梯无支撑。用 preview --crop 放大问题区域，',
     '   用 --persp 看空间感，用 --ruler 看大场地，用 --ascii 拿文本侧影。',
-    '3. 有图片能力就 viewImage 看 PNG；没有就靠 ASCII 与事实栏。',
-    '4. 复杂构件先 assets 扫已有蓝图/构件库，能 pasteSchem/use 就不重写。',
-    '5. finish 之前自检必须通过；finish 会再编译一次，失败就不算交卷。',
-    '6. 小建筑 3~6 次 build 内收尾；大建筑可以多，但每次 build 要解决一个具体问题，不要无限打磨。',
+    '3. 复杂构件先 assets 扫已有蓝图/构件库，能 pasteSchem/use 就不重写。',
+    '4. 小建筑 3~6 次 build 内收尾；大建筑可以多，但每次 build 要解决一个具体问题，不要无限打磨。',
   ].join('\n');
 }
 
@@ -110,7 +88,8 @@ function within(root: string, target: string): boolean {
  * 子命令本身由 `ALLOWED_VERBS` 白名单挡住，不在这里判断语义。
  */
 function guardArgs(args: readonly string[], cwd: string, workspace: string): string | null {
-  const pathLike = (value: string): boolean => /[\\/]/.test(value) || /\.(js|ts|schem|schematic|png|json|txt)$/i.test(value);
+  const pathLike = (value: string): boolean =>
+    /[\\/]/.test(value) || /\.(js|ts|schem|schematic|png|json|txt)$/i.test(value);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
     if (arg === '-o' || arg === '--out') {
@@ -197,7 +176,8 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             const { args } = raw as { args: string[] };
             if (!Array.isArray(args) || args.length === 0) return textResult('args 需要一个非空数组');
             const verb = args[0];
-            if (!ALLOWED_VERBS.has(verb)) return textResult(`不允许的子命令：${verb}（只能是 tutorial / build / preview / check / assets）`);
+            if (!ALLOWED_VERBS.has(verb))
+              return textResult(`不允许的子命令：${verb}（只能是 tutorial / build / preview / check / assets）`);
             const guard = guardArgs(args, dir, workspace);
             if (guard != null) return textResult(guard);
             note(`runMcBuild ${args.join(' ')}`);
@@ -222,11 +202,10 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             const { query } = args as { query?: string };
             const all = listBlueprints(deps.blueprintsRoot, query == null ? {} : { text: query });
             if (all.length === 0) return textResult('（还没有蓝图）');
-            const lines = all
-              .map(
-                (blueprint) =>
-                  `${blueprint.id} ${blueprint.size.x}x${blueprint.size.y}x${blueprint.size.z} · ${blueprint.blocks} 格${blueprint.reusable ? ' 可复用' : ''}${blueprint.tags.length === 0 ? '' : ` [${blueprint.tags.join(',')}]`}`,
-              );
+            const lines = all.map(
+              (blueprint) =>
+                `${blueprint.id} ${blueprint.size.x}x${blueprint.size.y}x${blueprint.size.z} · ${blueprint.blocks} 格${blueprint.reusable ? ' 可复用' : ''}${blueprint.tags.length === 0 ? '' : ` [${blueprint.tags.join(',')}]`}`,
+            );
             return textResult(lines.join('\n'));
           },
         }),

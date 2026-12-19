@@ -23,9 +23,14 @@ export interface ToolOutcome {
 }
 
 export interface ToolParam {
-  type: 'string' | 'int' | 'float' | 'boolean';
+  type: 'string' | 'int' | 'float' | 'boolean' | 'array';
   description?: string;
   optional?: boolean;
+  min?: number; // 数值下界（含），仅 int/float 校验
+  max?: number; // 数值上界（含），仅 int/float 校验
+  enum?: readonly string[]; // 字符串参数允许值
+  default?: string | number | boolean; // 可选参数缺失时填入 args
+  items?: { type: 'string' }; // array 参数元素类型（现在只有 string）
 }
 
 export interface ToolDeclaration {
@@ -46,32 +51,64 @@ export type Validation = { ok: true; args: Record<string, unknown> } | { ok: fal
 /**
  * 只校验输入，不裁决意图。
  *
- * 参数名拼错、类型不对、少必填 —— 报错，模型能自己修。
+ * 参数名拼错、类型不对、少必填、越界、枚举外 —— 报错，模型能自己修。
  * "该不该挖这块石头"不在这里，也不在任何别的地方。
+ *
+ * 通过时把缺失可选参数的 default 填进返回的 args（写副本，不动调用方的对象）：
+ * 身体于是总看到显式值，不必再各自 `?? 默认`。
  */
 export function checkArgs(declaration: ToolDeclaration, args: Record<string, unknown> | null | undefined): Validation {
   const given: Record<string, unknown> = args ?? {};
   const params = declaration.params ?? {};
   const issues: ValidationIssue[] = [];
+  const filled: Record<string, unknown> = { ...given };
 
   for (const key of Object.keys(given)) {
-    if (!(key in params)) issues.push({ path: key, message: '没有这个参数' });
+    // Object.hasOwn 只认声明里真实存在的键：`key in params` 会沿原型链命中
+    // Object.prototype 成员（toString、constructor、__proto__），未知参数被误判为已知。
+    if (!Object.hasOwn(params, key)) issues.push({ path: key, message: '没有这个参数' });
   }
   for (const [key, param] of Object.entries(params)) {
     const value = given[key];
     if (value === undefined || value === null) {
-      if (param.optional !== true) issues.push({ path: key, message: '缺少必填参数' });
+      if (param.optional !== true) {
+        issues.push({ path: key, message: '缺少必填参数' });
+      } else if (param.default !== undefined) {
+        filled[key] = param.default;
+      }
       continue;
     }
     if (!matchesType(param.type, value)) {
       issues.push({ path: key, message: `要 ${param.type}，给的是 ${typeof value}` });
+      continue;
+    }
+    if (param.type === 'int' || param.type === 'float') {
+      const n = value as number;
+      if (param.min !== undefined && n < param.min) {
+        issues.push({ path: key, message: `不能小于 ${param.min}，给的是 ${n}` });
+      }
+      if (param.max !== undefined && n > param.max) {
+        issues.push({ path: key, message: `不能大于 ${param.max}，给的是 ${n}` });
+      }
+    } else if (param.type === 'string' && param.enum !== undefined) {
+      const s = value as string;
+      if (!param.enum.includes(s)) {
+        issues.push({ path: key, message: `只能是 ${param.enum.join('、')} 之一，给的是 ${s}` });
+      }
+    } else if (param.type === 'array' && param.items !== undefined) {
+      const list = value as unknown[];
+      for (let i = 0; i < list.length; i++) {
+        if (!matchesType(param.items.type, list[i])) {
+          issues.push({ path: `${key}[${i}]`, message: `元素要 ${param.items.type}，给的是 ${typeof list[i]}` });
+        }
+      }
     }
   }
 
-  return issues.length === 0 ? { ok: true, args: given } : { ok: false, issues };
+  return issues.length === 0 ? { ok: true, args: filled } : { ok: false, issues };
 }
 
-/** 参数类型校验；int 必须是整数，float 接受任意有限数。 */
+/** 参数类型校验；int 必须是整数，float 接受任意有限数，array 用 Array.isArray。 */
 function matchesType(type: ToolParam['type'], value: unknown): boolean {
   switch (type) {
     case 'string':
@@ -82,6 +119,8 @@ function matchesType(type: ToolParam['type'], value: unknown): boolean {
       return typeof value === 'number' && Number.isInteger(value);
     case 'float':
       return typeof value === 'number' && Number.isFinite(value);
+    case 'array':
+      return Array.isArray(value);
     default:
       return false;
   }

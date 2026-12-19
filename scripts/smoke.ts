@@ -13,6 +13,7 @@ import type { LogEvent } from '../src/core/events.ts';
 
 const hostile = (): LogEvent => ({
   type: 'hostile',
+  phase: 'enter',
   kind: 'World',
   level: 5,
   payload: {},
@@ -44,7 +45,12 @@ const body = {
     });
   },
   canResume: (name: string): boolean => name === 'collectBlock',
-  resume: async (name: string, args: Record<string, unknown>, context: ActionContext, checkpoint: unknown): Promise<string> => {
+  resume: async (
+    name: string,
+    args: Record<string, unknown>,
+    context: ActionContext,
+    checkpoint: unknown,
+  ): Promise<string> => {
     console.log(`   身体续做：${name}，检查点 ${JSON.stringify(checkpoint)}`);
     const result = await body.execute(name, args, context);
     return result.text;
@@ -96,7 +102,9 @@ console.log(`   状态：${runner.describe()}`);
 
 const resumedFromCheckpoint = delivered.some((text) => text.includes('收了 4 个铁') && text.includes('已从断点续做'));
 const okAttempts = attempts === 2;
-const okTrace = runner.traceLines.some((line) => line.includes('preempt')) && runner.traceLines.some((line) => line.includes('resume'));
+const okTrace =
+  runner.traceLines.some((line) => line.includes('preempt')) &&
+  runner.traceLines.some((line) => line.includes('resume'));
 // accepted 回执必须结束本轮：否则框架会立刻再问模型，模型只能空转一轮。
 const okTerminate = receipt.terminate === true;
 if (!okAttempts || !resumedFromCheckpoint || !okTrace || !okTerminate) {

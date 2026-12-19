@@ -13,6 +13,7 @@ import type { CompactionSettings } from '@earendil-works/pi-durable';
 import { assertUniquePriorities } from '../core/reflex.ts';
 import type { ReflexSpec } from '../core/reflex.ts';
 import type { TraceNote } from '../core/trace.ts';
+import type { LogEvent } from '../core/events.ts';
 import type { Body } from '../shared/body.ts';
 import type { ToolOutcome } from '../shared/tools.ts';
 import { createIntakeDeps } from './bridge.ts';
@@ -85,19 +86,23 @@ export interface BaselineOptions {
   /** 身体。必须能出每轮快照；有反射的话顺便提供执行体。 */
   body: BodyWithReflex;
   systemPrompt: string;
-  /** 项目规范根目录；给了就每轮重新读取 AGENTS.md/CLAUDE.md 并附在请求末尾。 */
-  projectRoot?: string;
+  /** 项目规范根目录；给了就每轮重新读取 AGENTS.md/CLAUDE.md/docs/CONVENTIONS.md，作为 system 段注入（不在请求末尾）。 */
+  projectRoot?: string | null;
   goal: GoalStore;
   /** 把一句话发到游戏公聊（模型正文自动公聊用）。 */
   say: (text: string) => void;
   /** 每次工具调用时回调（用于在聊天框逐条打印）。 */
   onToolCall?: (name: string, args: Record<string, unknown>) => void;
+  /** 事件落盘观测出口：每条进入装配线的事件都过一次（含 tool.done / design.*，B7/B8）。 */
+  onEventLog?: (event: LogEvent) => void;
   /** 反射表。空数组表示没装反射。 */
   reflexes?: readonly ReflexSpec[];
   /** 建筑：设计任务与蓝图查询；不给就隐藏这 8 个工具。 */
   building?: BuildingBridge;
   /** 控制面转移的观测出口（TRACE=1 时接到日志）。 */
   onTrace?: (note: TraceNote) => void;
+  /** 反射武装了但没跑的观测出口（装配方接落日志；反射触发频率的盲区补口）。 */
+  onReflexBlocked?: (spec: ReflexSpec, reason: string) => void;
   /** 结构化日志。不给就完全不打日志（测试默认）。 */
   logger?: Logger;
   /** 交给模型的工具名子集（小模型/精简模式）；不给就是全部 CATALOG。 */
@@ -123,23 +128,6 @@ export function withToolChoice(payload: unknown, choice: 'auto' | 'required'): u
   const body = payload as { tools?: unknown };
   if (!Array.isArray(body.tools) || body.tools.length === 0) return undefined;
   return { ...body, tool_choice: choice };
-}
-
-/**
- * DeepSeek 的 thinkingLevelMap.off=null 会让 pi-ai 省略 thinking 字段，
- * 但 OpenCode Go 默认仍可能启用思考。off 必须显式发送 disabled。
- */
-export function withThinkingOff(
-  payload: unknown,
-  model: { reasoning?: boolean; compat?: unknown },
-  thinkingLevel: ModelThinkingLevel | undefined,
-): unknown {
-  const thinkingFormat = (model.compat as { thinkingFormat?: unknown } | undefined)?.thinkingFormat;
-  if (thinkingLevel !== 'off' || model.reasoning !== true || thinkingFormat !== 'deepseek') {
-    return undefined;
-  }
-  if (payload == null || typeof payload !== 'object' || Array.isArray(payload)) return undefined;
-  return { ...(payload as Record<string, unknown>), thinking: { type: 'disabled' } };
 }
 
 export interface Baseline {
@@ -174,14 +162,6 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     afterResponse: () => {
       runner?.requestFinished();
       return undefined;
-    },
-  });
-
-  // DeepSeek 的 off 映射为 null，pi-ai 会省略字段；这里补成显式 disabled。
-  const thinkingOffHook = hook(GenerationTask, {
-    beforeProviderRequest: ({ model, payload }) => {
-      const replaced = withThinkingOff(payload, model, options.thinkingLevel);
-      return replaced === undefined ? undefined : { payload: replaced };
     },
   });
 
@@ -247,7 +227,6 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.compaction == null ? {} : { compaction: options.compaction }),
     hooks: [
       requestHooks,
-      thinkingOffHook,
       toolChoiceHook,
       chatHook,
       ...(options.extraHooks ?? []),
@@ -288,7 +267,9 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.reflexes == null ? {} : { reflexes: options.reflexes }),
     ...(runReflex == null ? {} : { runReflex }),
     ...(options.onToolCall == null ? {} : { onToolCall: options.onToolCall }),
+    ...(options.onEventLog == null ? {} : { onEventLog: options.onEventLog }),
     ...(options.onTrace == null ? {} : { onTrace: options.onTrace }),
+    ...(options.onReflexBlocked == null ? {} : { onReflexBlocked: options.onReflexBlocked }),
     localTools: {
       ...(options.building == null
         ? {}
@@ -297,18 +278,11 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
               text: options.building!.design(String(args.brief), args.tags == null ? undefined : String(args.tags)),
               terminate: true,
             }),
-            ReviewBuild: (args: Record<string, unknown>) => {
-              if (args.preview == null) return options.building!.review(String(args.sessionId));
-              try {
-                const parsed = JSON.parse(String(args.preview)) as unknown;
-                if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === 'string')) {
-                  return { text: 'preview 必须是 JSON 字符串数组' };
-                }
-                return options.building!.review(String(args.sessionId), parsed);
-              } catch (error: unknown) {
-                return { text: `preview JSON 解析失败：${error instanceof Error ? error.message : String(error)}` };
-              }
-            },
+            // preview 已是真数组（元素类型由 checkArgs 把关）；旧的手工 JSON.parse 分支随约束数据撤除。
+            ReviewBuild: (args: Record<string, unknown>) =>
+              args.preview == null
+                ? options.building!.review(String(args.sessionId))
+                : options.building!.review(String(args.sessionId), args.preview as string[]),
             SendToSubagent: (args: Record<string, unknown>) => ({
               text: options.building!.send(String(args.sessionId), String(args.instructions)),
               terminate: true,
@@ -321,16 +295,11 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
             ListBlueprints: (args: Record<string, unknown>) =>
               options.building!.list(args.query == null ? undefined : String(args.query)),
           }),
-      findBlock: (args: Record<string, unknown>) => {
-        const name = String(args.name ?? '')
-          .replace(/^minecraft:/, '')
-          .trim();
-        if (name === '') return 'findBlock 需要方块 id，例如 nether_bricks / spawner';
-        const raw = args.radius == null ? 64 : Math.floor(Number(args.radius));
-        const radius = Number.isFinite(raw) ? Math.max(8, Math.min(128, raw)) : 64;
-        return options.body.locateBlock?.(name, radius) ?? '身体还没准备好，等一下再查';
-      },
-      Finish: () => ({ text: '本轮结束：没有动作。等下一次事件或定时唤醒再继续。', terminate: true }),
+      // 约束由 checkArgs 把关（radius∈[8,128] 含两端、缺省填 64、越界已拒），所以这里直接透传；
+      // 方块名归一化唯一真源在身体 locateBlock（minecraft: 前缀由它剥），大脑侧不再剥、不再钳位。
+      findBlock: (args: Record<string, unknown>) =>
+        options.body.locateBlock?.(String(args.name ?? ''), Number(args.radius)) ?? '身体还没准备好，等一下再查',
+      Finish: () => ({ text: '本轮结束。', terminate: true }),
       Stop: () => runner?.stop() ?? '还没准备好',
       UpdateGoal: async (args) => {
         const goal = String(args.goal);

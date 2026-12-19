@@ -31,13 +31,9 @@ export function readProjectRules(repoRoot: string): ProjectRule[] {
   return rules;
 }
 
-/** 拼成一段动态上下文；没有规范文件时返回空串。 */
+/** 拼成一段动态上下文；没有规范文件时返回空串。标题自带"每轮重新读取"，不再解释注入机制。 */
 export function projectRulesMessage(repoRoot: string): string {
   const rules = readProjectRules(repoRoot);
   if (rules.length === 0) return '';
-  return [
-    '## 项目规范（每轮重新读取）',
-    '以下内容来自仓库里的规范文件；它们可能随时更新，以本轮读取到的内容为准：',
-    ...rules.map((rule) => `### ${rule.name}\n${rule.text}`),
-  ].join('\n');
+  return ['## 项目规范（每轮重新读取）', ...rules.map((rule) => `### ${rule.name}\n${rule.text}`)].join('\n');
 }

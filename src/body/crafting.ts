@@ -3,6 +3,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
+import { findInventoryItemByName } from './items.ts';
 
 const require = createRequire(import.meta.url);
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
@@ -22,10 +23,7 @@ export function closeContainer(bot: any): void {
  *
  * `place` 由调用方给（它知道取消信号/超时）；放下不回收（少一个真正的多步脚本）。
  */
-export async function findCraftingTable(
-  bot: any,
-  place: (reference: any) => Promise<void>,
-): Promise<any | null> {
+export async function findCraftingTable(bot: any, place: (reference: any) => Promise<void>): Promise<any | null> {
   try {
     const blockId = bot.registry?.blocksByName?.crafting_table?.id;
     if (blockId != null) {
@@ -35,11 +33,16 @@ export async function findCraftingTable(
   } catch {
     // 没有 findBlock（假 bot）就继续往下试放一个。
   }
-  const tableItem = bot.inventory.items().find((entry: any) => entry.name === 'crafting_table');
+  const tableItem = findInventoryItemByName(bot, ['crafting_table']);
   if (tableItem == null) return null;
   const base = bot.entity?.position?.floored?.();
   if (base == null) return null;
-  for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+  for (const [dx, dz] of [
+    [1, 0],
+    [-1, 0],
+    [0, 1],
+    [0, -1],
+  ] as const) {
     const ground = bot.blockAt(new Vec3(base.x + dx, base.y - 1, base.z + dz));
     const above = bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
     if (ground == null || ground.name === 'air' || above == null || above.name !== 'air') continue;

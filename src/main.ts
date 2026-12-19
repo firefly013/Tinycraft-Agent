@@ -9,7 +9,7 @@
  *   BOT            选哪个 Bot 目录（默认取 MC_USERNAME，再默认 BaselineBot）
  *   MC_HOST / MC_PORT / MC_USERNAME / MC_AUTH / MC_VERSION   Bot 配置没写时用
  *   MODEL_PROVIDER / MODEL_ID     bot.json 没写时用
- *   DEEPSEEK_API_KEY 等          由对应 provider 自己读
+ *   供应商 API key                由对应 provider 自己读
  *   SYSTEM_PROMPT / INIT_MESSAGE  覆盖 Bot 的文件（最高优先级）
  *   CONFIG_ROOT    配置/人设从哪个目录读（自我修复时指向主仓库；默认当前目录）
  *   TRACE=1        把控制面每次转移打到控制台
@@ -20,7 +20,7 @@ import { dirname, resolve } from 'node:path';
 import { ensureViewerEntityTextures } from './body/vision/assets.ts';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
-import { BUILDING_WORKFLOW, INIT_MESSAGE, NETHER_WORKFLOW, SYSTEM_PROMPT } from './prompts.ts';
+import { BUILDING_WORKFLOW, INIT_MESSAGE, SYSTEM_PROMPT } from './prompts.ts';
 import { startAdmin } from './agent/admin.ts';
 import type { AdminServer } from './agent/admin.ts';
 import { createArchitecture } from './agent/architect.ts';
@@ -70,7 +70,11 @@ const botName = env.BOT ?? env.MC_USERNAME ?? 'BaselineBot';
 const bot = loadBot(configRoot, botName);
 
 // 供应商：Bot 引用哪个就用哪个；每个供应商一个 providers/<id>.json。
-const providerId = bot.config.provider ?? env.MODEL_PROVIDER ?? 'deepseek';
+const providerId = bot.config.provider ?? env.MODEL_PROVIDER;
+if (providerId == null || providerId === '') {
+  console.error(`缺少供应商：Bot ${botName} 的 bot.json 没写 provider，环境变量 MODEL_PROVIDER 也没有。`);
+  process.exit(1);
+}
 const providerConfig = loadProvider(configRoot, providerId);
 const modelId = bot.config.model ?? env.MODEL_ID ?? providerConfig.defaultModel;
 if (modelId == null || modelId === '') {
@@ -154,10 +158,8 @@ const rawBudget =
       : Number(rawBudgetText);
 const tokenLimit = Number.isFinite(rawBudget) && rawBudget >= 0 ? Math.floor(rawBudget) : DEFAULT_TOKEN_BUDGET;
 
-const basePrompt = `${systemPrompt}\n\n${NETHER_WORKFLOW}`;
-let prompt = basePrompt;
-// 公开版用当前目录；自我进化在 worktree 里工作时由上面的私有区覆盖。
-let projectRoot = process.cwd();
+let prompt = systemPrompt;
+let projectRoot: string | null = null;
 
 // 结构化日志：bots/<name>/logs/agent-YYYYMMDD.log + request-<页>.log
 const logger = createLogger({ dir: `./${bot.dir}/logs` });
@@ -262,6 +264,7 @@ if (mcBuildDir != null && mcBuildDir !== '') {
     onEvent: (event) => {
       runnerRef?.notify({
         type: `design.${event.kind}`,
+        phase: 'point',
         kind: 'Model',
         level: 3,
         payload: { sessionId: event.sessionId, blueprintId: event.blueprintId, revision: event.revision },
@@ -279,12 +282,12 @@ const building: BuildingBridge | null =
     : {
         design: (brief, tags) => {
           const task = architecture!.start(brief, tags == null ? undefined : [tags]);
-          return `accepted：会话 ${task.sessionId}（蓝图 ${task.blueprintId}）已开始；完成后会用事件叫你。`;
+          return `accepted：会话 ${task.sessionId}（蓝图 ${task.blueprintId}）已开始。`;
         },
         send: (sessionId, instructions) => {
           try {
             const task = architecture!.send(sessionId, instructions);
-            return `accepted：已打回会话 ${task.sessionId}，目标 revision ${task.revision + 1}；完成后会用事件叫你。`;
+            return `accepted：已打回会话 ${task.sessionId}，目标 revision ${task.revision + 1}。`;
           } catch (error: unknown) {
             return `打回没开始：${error instanceof Error ? error.message : String(error)}`;
           }
@@ -369,20 +372,14 @@ const body = createBody({
   ...(blueprintsRoot == null || mcBuild == null
     ? {}
     : { build: { blueprintsRoot, mcBuild, mcVersion: () => buildVersion } }),
+  // 身体事件只转发；落盘统一在 Runner.notify 的 onEventLog 单点（tool.done/design.* 也从那里走）。
   onEvent: (event) => {
-    // 结构化事件流：死亡/重生/维度/反射/拾取都带时间戳落盘，供事后还原。
-    logger.with('event').info({
-      type: event.type,
-      kind: event.kind,
-      level: event.level,
-      silent: event.silent === true,
-      text: event.text,
-      payload: event.payload ?? null,
-      eventTs: event.ts,
-    });
     if (notify == null) inbox.push(event);
     else notify(event);
   },
+  // 守卫观测：每次守卫拒绝/避开目标落一条结构化记录。纯观测——不进事件链、
+  // 不占模型上下文；事后能回答"哪道守卫触发得少"。
+  onGuard: (note) => logger.with('guard').info({ guard: note.guard, detail: note.detail }),
 });
 
 const say = (text: string): void => {
@@ -408,10 +405,27 @@ const baseline: Baseline = await startBaseline({
   ...(building == null ? {} : { building }),
   ...(toolSubset.length === 0 ? {} : { tools: toolSubset }),
   compaction,
+  // 结构化事件流单点：每条进入装配线的事件（含 tool.done、design.*）都带 phase/key 落盘，供事后还原。
+  onEventLog: (event) => {
+    logger.with('event').info({
+      type: event.type,
+      phase: event.phase,
+      ...(event.key == null ? {} : { key: event.key }),
+      kind: event.kind,
+      level: event.level,
+      silent: event.silent === true,
+      text: event.text,
+      payload: event.payload ?? null,
+      eventTs: event.ts,
+    });
+  },
   onTrace: (note) => {
     logger.with('trace').debug({ kind: note.kind, detail: note.detail });
     if (verbose) console.log(`[控制面] ${note.kind.padEnd(9)} ${note.detail}`);
   },
+  // 反射武装了但没跑（让给更高优先级/已在跑）：落观测。反射触发频率的盲区补口——
+  // enter 事件有、控制面 trace 没有，不落就说不清"是没人武装，还是武装了总被占着"。
+  onReflexBlocked: (spec, reason) => logger.with('reflex').info({ event: 'blocked', reflex: spec.name, reason }),
   ...(toolChat
     ? {
         onToolCall: (name: string, callArgs: Record<string, unknown>) => {
@@ -442,7 +456,7 @@ if (Number.isFinite(adminPort) && adminPort > 0) {
     ...(env.ADMIN_TOKEN == null ? {} : { token: env.ADMIN_TOKEN }),
     username: botName,
     describe: () => baseline.runner.describe(),
-    action: () => baseline.runner.actionSummary(),
+    action: () => baseline.runner.currentAction(),
     vision: () => body.visionState(),
     trace: () => baseline.runner.traceLines,
     screenshot: () => body.lastScreenshot(),
