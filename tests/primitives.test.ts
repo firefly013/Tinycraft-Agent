@@ -2911,6 +2911,33 @@ test('背包 consume：指定槽食物生效；非食物回执列出可吃物品
   assert.deepEqual(equipped, ['bread'], '非食物不触发 equip');
 });
 
+test('背包 consume：原版可食用物品（生鸡肉）不再被误判为非食物', async () => {
+  const chicken = { name: 'chicken', count: 2, slot: 38 };
+  const slots: Array<any> = new Array(46).fill(null);
+  slots[38] = chicken;
+  let consumed = 0;
+  const equipped: string[] = [];
+  const bot = baseBot({
+    inventory: { items: () => [chicken], slots },
+    equip: async (item: any) => {
+      equipped.push(item.name);
+    },
+    consume: async () => {
+      consumed += 1;
+      chicken.count -= 1;
+    },
+  });
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations });
+  const { ctx } = context();
+
+  const eaten = (await prims.inventory?.({ op: 'consume', slot: 'inv:38' }, ctx)) ?? '';
+  assert.match(eaten, /吃\/喝了 inv:38 chicken/);
+  assert.deepEqual(equipped, ['chicken'], '吃之前先换到手上');
+  assert.equal(consumed, 1);
+});
+
 test('背包 discard：整叠与部分数量；count 越界执行前报错且 tossStack/clickWindow 未调用', async () => {
   const dirt = makeSlotItem({ name: 'dirt', count: 5 });
   const slots: Array<any> = new Array(46).fill(null);
@@ -3201,6 +3228,58 @@ test('守卫观测：consume 非食物拒绝落 non-food 记录', async () => {
     notes.some((n) => n.guard === 'non-food'),
     '非食物 → non-food',
   );
+});
+
+test('mineBlock：水在更上方隔着空气柱，挖开后也会流到头上时拒绝', async () => {
+  const stone = { name: 'stone', boundingBox: 'block', position: { x: 0, y: 66, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+    heldItem: null,
+    lookAt: async () => {},
+    dig: async () => {},
+    blockAt: (pos: any) => {
+      const x = Math.floor(pos.x);
+      const y = Math.floor(pos.y);
+      const z = Math.floor(pos.z);
+      if (x === 0 && y === 66 && z === 0) return stone; // 目标
+      if (x === 0 && y === 68 && z === 0) return { name: 'water', boundingBox: 'empty' }; // 隔一格空气的上方水源
+      if (y <= 63) return { name: 'stone', boundingBox: 'block' }; // 地面
+      return { name: 'air', boundingBox: 'empty' };
+    },
+  });
+  const prims = makePrimitives(bot);
+  const { ctx } = context();
+  const text = await prims.mineBlock?.({ x: 0, y: 66, z: 0 }, ctx);
+  assert.match(text ?? '', /水会流到你头上/);
+  assert.match(text ?? '', /会被淹/);
+});
+
+test('下潜：站立层旁边有水也会在挖前拒绝', async () => {
+  const mod = (await import('../src/body/primitives.ts')) as unknown as Record<string, unknown>;
+  const descendShaft = mod.descendShaft as
+    | ((bot: any, context: any, targetY: number, timeoutMs: number) => Promise<{ ok: boolean; message: string }>)
+    | undefined;
+  assert.equal(typeof descendShaft, 'function', '下潜步骤应可单独验证');
+  const stone = { name: 'stone', boundingBox: 'block', diggable: true, hardness: 1.5 };
+  const air = { name: 'air', boundingBox: 'empty' };
+  const water = { name: 'water', boundingBox: 'empty' };
+  let digs = 0;
+  const bot: any = {
+    entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      if (pos.x === 1 && pos.y === 64 && pos.z === 0) return water;
+      if (pos.x === 0 && pos.z === 0 && (pos.y === 64 || pos.y === 65)) return air;
+      return stone;
+    },
+    dig: async () => {
+      digs += 1;
+      bot.entity.position = { x: 0.5, y: 63, z: 0.5 };
+    },
+    stopDigging: () => {},
+  };
+  const result = await descendShaft!(bot, { signal: new AbortController().signal }, 63, 1000);
+  assert.equal(result.ok, false, '站立层旁边有水，挖下去落水前就应中止');
+  assert.equal(digs, 0, '未通过液体判定不应发起 dig');
 });
 
 test('守卫观测：观测钩子失败不影响动作本身', async () => {

@@ -16,7 +16,7 @@ import { closeContainer, findCraftingTable } from './crafting.ts';
 import { isFood } from './food.ts';
 import { findFortress, stopFindFortress, type FortressCheckpoint } from './fortress.ts';
 import { liquidKind } from './hazards.ts';
-import { digLiquidRisk } from './liquid_risk.ts';
+import { digLiquidRisk, liquidRiskLabels } from './liquid_risk.ts';
 import {
   countInventoryByName,
   findInventoryItemByName,
@@ -283,12 +283,12 @@ function ingredientPotential(bot: any, name: string, need: number, table: any, d
 }
 
 /**
- * 竖直挖下去（深目标专用）：只在自己这一柱往下，逐格检查水/岩浆。
+ * 竖直挖下去（深目标专用）：只在自己这一柱往下，逐格用共享液体判定检查。
  *
  * pathfinder 的"斜着挖"会撞进局部水层（实测掉进密封水洞后出不来），
  * 所以深目标改成先走到一个干柱子，再竖着往下挖。
  */
-async function descendShaft(
+export async function descendShaft(
   bot: any,
   context: any,
   targetY: number,
@@ -307,16 +307,10 @@ async function descendShaft(
     if (liquidKind(below) != null) {
       return { ok: false, message: `脚下是 ${below.name}（y=${feetY - 1}）` };
     }
-    for (const [dx, dz] of [
-      [1, 0],
-      [-1, 0],
-      [0, 1],
-      [0, -1],
-    ]) {
-      const side = bot.blockAt(new Vec3(colX + dx, feetY - 1, colZ + dz));
-      if (side != null && liquidKind(side) != null) {
-        return { ok: false, message: `旁边有 ${side.name}（y=${feetY - 1}）` };
-      }
+    const risk = digLiquidRisk(bot, { x: colX, y: feetY - 1, z: colZ });
+    if (risk != null) {
+      const { what, target } = liquidRiskLabels(risk);
+      return { ok: false, message: `往下挖会让${what}流到${target}（y=${feetY - 1}）` };
     }
     if (below.name !== 'air' && below.name !== 'cave_air') {
       await ensureHarvestTool(bot, below);
@@ -377,7 +371,7 @@ function findDryColumn(
   const yTop = Math.floor(origin.y) - 2;
   const yBottom = yTop - 24;
   const dryColumn = (x: number, z: number): boolean => {
-    for (let y = yTop; y >= yBottom; y -= 4) {
+    for (let y = yTop; y >= yBottom; y -= 1) {
       const block = bot.blockAt(new Vec3(x, y, z));
       if (block == null) return false;
       if (liquidKind(block) != null) return false;
@@ -972,9 +966,10 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
             const risk = digLiquidRisk(bot, target.position);
             if (risk != null) {
               skipped += 1;
+              const { what, target: where } = liquidRiskLabels(risk);
               noteGuard(
                 'dig-liquid',
-                `collectBlock ${name} 目标 (${target.position.x},${target.position.y},${target.position.z})：挖开之后${risk.kind === 'lava' ? '岩浆' : '水'}会流到${risk.where}`,
+                `collectBlock ${name} 目标 (${target.position.x},${target.position.y},${target.position.z})：挖开之后${what}会流到${where}`,
               );
               continue;
             }
@@ -1949,9 +1944,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       // 会流到脚下/头部就默认拒绝；确认安全用 force:true 显式放行。
       const risk = digLiquidRisk(bot, position);
       if (risk != null && args.force !== true) {
-        const what = risk.kind === 'lava' ? '岩浆' : '水';
-        const danger = risk.kind === 'lava' ? '会烧死' : '会被淹';
-        const target = risk.where === '头部' ? '头上' : '脚下';
+        const { what, danger, target } = liquidRiskLabels(risk);
         noteGuard(
           'dig-liquid',
           `mineBlock 目标 (${position.x},${position.y},${position.z}) ${block.name}：挖开之后${what}会流到${target}（force:true 可显式放行）`,

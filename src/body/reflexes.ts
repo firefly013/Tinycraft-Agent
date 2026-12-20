@@ -27,7 +27,7 @@ export const REFLEXES: readonly ReflexSpec[] = [
   { name: FLEE_REFLEX, priority: 35, interruptible: true, types: ['flee'] },
   // 战斗：只在身体扫描判定"该动手"时收到 combat enter（L5 静默），所以优先级不高。
   { name: COMBAT_REFLEX, priority: 30, interruptible: true, types: ['combat'] },
-  // 进食：低血自动吃。优先级低于战斗——打架时抢身体只会被伤害打断，没意义。
+  // 进食：饱食低于自然回血门槛（18）开始吃，吃到满 20。优先级低于战斗——打架时抢身体只会被伤害打断，没意义。
   { name: EAT_REFLEX, priority: 20, interruptible: true, types: ['eat'] },
   // 拾取：最低优先级，身体空闲时才由扫描触发；可被任何反射抢占，
   // 且 `yieldToModel`——模型一发动作它就让位（它只是模型思考时的填充活动）。

@@ -18,10 +18,11 @@ import type { PlaceOps } from './place_bot.ts';
 import { assessCombat, armorPoints, combatPower, isInWaterLike, mobPower, scanTargets } from './combat.ts';
 import { runSafeRetreat, type RetreatDeps, type RetreatObservation } from './retreat.ts';
 import { createRetreatWalker } from './retreat_pathfinder.ts';
-import { isFood } from './food.ts';
+import { isAutoEatFood } from './food.ts';
 import { inventoryItems } from './items.ts';
 import { ConditionTracker, type StateObservation } from './conditions.ts';
 import { isLiquidBlock, pathfinderAvoidNames } from './hazards.ts';
+import { blockOpensLiquidRisk } from './liquid_risk.ts';
 import { describeFindBlock } from './ores.ts';
 import { makePrimitives } from './primitives.ts';
 import { ObservationStore } from './slots.ts';
@@ -133,49 +134,36 @@ function reflexContext(signal: AbortSignal): ActionContext {
 }
 
 /**
- * 进食循环的硬上限（0.6-2）：一次反射内循环吃到不饿或没食物；
- * "不饿"判定与 consume 实际结果不一致时（判定说饿、吃完全没用），到这个上限就停，不空转。
+ * 进食循环的硬上限（0.6-2）：一次反射内循环吃到满 20 或没食物；
+ * "满"判定与 consume 实际结果不一致时（判定说没满、吃完全没用），到这个上限就停，不空转。
  */
 export const EAT_MAX_ROUNDS = 16;
 
+/** 自然回血门槛：饱食 ≥18 才自然回血；自动进食以此作为启动门槛。 */
+const REGEN_FOOD_MIN = 18;
+/** 饱食上限：一旦开始吃就吃到满，拿饱和度并进入 20 满饱食的快速回血。 */
+const FULL_FOOD = 20;
+
 /**
- * 挖开这个方块之后，两格内的液体会不会经一个空气格流进来？
+ * 挖开这个方块之后，液体能不能经周围通道流到挖开的格子上？
  *
- * 库自带的 `dontCreateFlow` 只查紧邻一格（正上方 + 四个侧面）；这里补第二步：
- * 紧邻格可流通、下方有支撑时，再看它外侧一格有没有液体。固定约 20 次 blockAt，
- * 常数开销，可以放进 A* 的 safeToBreak 里反复调用。
+ * 统一走共享的液体安全判定（反向连通 + 洪水填充）；A* 会对候选挖掘反复调用，
+ * 给一个收紧的搜索预算。
  */
-function indirectLiquidRisk(bot: AnyBot, block: any): boolean {
+function breakOpensLiquidRisk(bot: AnyBot, block: any): boolean {
   const position = block?.position;
   if (position == null) return false;
-  const at = (x: number, y: number, z: number): any => {
-    try {
-      return bot.blockAt(new Vec3(x, y, z), false);
-    } catch {
-      return null;
-    }
-  };
-  const directions = [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ];
-  for (const [dx, dz] of directions) {
-    const nx = position.x + dx;
-    const nz = position.z + dz;
-    const neighbor = at(nx, position.y, nz);
-    if (neighbor == null || isLiquidBlock(neighbor)) continue;
-    if (String(neighbor.boundingBox ?? '') !== 'empty') continue; // 中间格不通
-    const below = at(nx, position.y - 1, nz);
-    if (below == null) continue;
-    if (String(below.boundingBox ?? '') !== 'block' && !isLiquidBlock(below)) continue; // 没有底，水会往下落
-    for (const [ex, ez] of directions) {
-      if (ex === -dx && ez === -dz) continue; // 不回头
-      if (isLiquidBlock(at(nx + ex, position.y, nz + ez))) return true;
-    }
-  }
-  return false;
+  return blockOpensLiquidRisk(
+    (x, y, z) => {
+      try {
+        return bot.blockAt(new Vec3(x, y, z), false);
+      } catch {
+        return null;
+      }
+    },
+    position,
+    { maxVisited: 256, maxUp: 12, maxHorizontal: 7 },
+  );
 }
 
 /**
@@ -245,10 +233,10 @@ export function createMovements(bot: AnyBot): MovementProfile | null {
       if (block?.id != null) reach.blocksToAvoid.add(block.id);
     }
 
-    // 库的 `dontCreateFlow` 默认开，但只挡紧邻一格；再补一层"隔一格"的间接流动：
-    // 水可以先流进旁边那格空气，再灌进刚挖开的洞（历史"斜着挖穿水层"就是这样）。
+    // 库的 `dontCreateFlow` 只挡紧邻一格；共享液体判定负责更远的连通水流：
+    // 水可以先流进旁边空气格、再灌进刚挖开的洞（历史"斜着挖穿水层"就是这样）。
     const baseSafeToBreak = reach.safeToBreak.bind(reach);
-    reach.safeToBreak = (block: any): boolean => baseSafeToBreak(block) && !indirectLiquidRisk(bot, block);
+    reach.safeToBreak = (block: any): boolean => baseSafeToBreak(block) && !breakOpensLiquidRisk(bot, block);
 
     // A* 默认只思考 5 秒；长距离/复杂洞穴里会假性 NoPath。给核心工具足够预算。
     if (bot.pathfinder != null) {
@@ -847,8 +835,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     exit: () => ({ level: 5, silent: true, text: '撤退结束：身体已安全。', payload: {} }),
   });
   /**
-   * eat 是活动条件（A2）：enter/exit 都静默——进食不是极其重要的保命动作，
-   * 不应无条件打断模型；记录照常写上下文。执行体一次循环吃到不饿或没食物（0.6-2）。
+   * eat 是活动条件（A2）：enter/exit 都静默——平时维护饱食度，不应无条件打断模型；
+   * 记录照常写上下文。执行体一次循环吃到饱食满 20 或没食物（0.6-2）。
    */
   conditions.add({
     name: EAT_REFLEX,
@@ -913,9 +901,6 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     plan: ReturnType<typeof assessCombat>,
   ): void => {
     noteDanger(self, hostiles, plan);
-    // 饥饿 ≤6 时根本不能疾跑，跑也跑不掉：先吃（有食物的话），吃完再撤。
-    const food = Number(bot.food ?? 20);
-    if (food <= 6 && findFood() != null) return;
     conditions.begin(FLEE_REFLEX, { reason: plan.reason });
   };
 
@@ -970,7 +955,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     }
     dangerObs = { key: 'danger', active: false };
     // **只打和自己同一层（水/陆）的目标**：岸上别下水追鱼/溺尸，水里也别去够岸上的怪。
-    // 否则模型走在河边时身体会被抢去追水里的目标，最后被溺水反射接管。
+    // 否则模型走在河边时身体会被抢去追水里的目标，在水里耽误撤离。
     const wet = selfInWater();
     const sameSurface = targets.filter((target) => (target.inWater === true) === wet);
     // 同层里优先打敌人；同层没有敌人时就打同层的食物动物（狩猎补给）。
@@ -987,21 +972,22 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     });
   };
 
-  /** 背包里第一件“能直接吃”的食物；没有就 null。 */
+  /** 背包里第一件自动进食候选；没有就 null。 */
   const findFood = (): { slot: number; name: string } | null => {
-    const food = inventoryItems(bot).find((item: any) => isFood(item.name));
+    const food = inventoryItems(bot).find((item: any) => isAutoEatFood(item.name));
     return food == null ? null : { slot: food.slot, name: food.name };
   };
 
-  /** 饿判定（单一真源）：扫描的 begin 与执行体的循环用同一判据。 */
-  const isHungry = (): boolean => {
-    const health = Number(bot.health ?? 20);
-    const food = Number(bot.food ?? 20);
-    // 自然回血要饱食 ≥18：血少且饱食不够时才吃；饿到 6 以下无条件吃。
-    return (health < 14 && food < 18) || food <= 6;
-  };
+  /**
+   * 启动进食的判定：饱食低于自然回血门槛（18）就开始吃；执行体接管后继续吃到满 20 才停。
+   * 回血门槛负责“什么时候启动”，满饱食负责让这一顿拿到饱和度和快速回血；不再等低血或饿到 6。
+   */
+  const isHungry = (): boolean => Number(bot.food ?? FULL_FOOD) < REGEN_FOOD_MIN;
 
-  /** 低血且饱食不足以自然回血（或饿到 6 以下）时，武装静默进食条件。 */
+  /** 吃饱判定：吃到满 20 才停，不在 18–19（只够慢速回血）的位置停。 */
+  const isFull = (): boolean => Number(bot.food ?? FULL_FOOD) >= FULL_FOOD;
+
+  /** 饱食低于自然回血门槛且背包有可食用物品时，武装静默进食条件。 */
   const scanEat = (): void => {
     if (!isHungry()) return;
     const item = findFood();
@@ -1114,10 +1100,10 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     }
     if (name === EAT_REFLEX) {
       try {
-        // 一次反射内循环吃到不饿或没食物（0.6-2）：边沿化后没有周期重发，
+        // 一次反射内循环吃到满 20 或没食物（0.6-2）：边沿化后没有周期重发，
         // 只吃一口会退化成"进入一次、再也不吃"。EAT_MAX_ROUNDS 兜住判定与 consume 不一致的空转。
         for (let round = 0; round < EAT_MAX_ROUNDS; round += 1) {
-          if (context.signal.aborted || !isHungry()) break;
+          if (context.signal.aborted || isFull()) break;
           const food = findFood();
           if (food == null) break;
           await runPrimitive('inventory', { op: 'consume', slot: `inv:${food.slot}` }, context);

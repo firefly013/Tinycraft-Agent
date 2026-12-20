@@ -6,7 +6,7 @@
 import { createRequire } from 'node:module';
 import { satisfiesState } from './build_planner.ts';
 import { liquidKind } from './hazards.ts';
-import { digLiquidRisk } from './liquid_risk.ts';
+import { digLiquidRisk, liquidRiskLabels } from './liquid_risk.ts';
 import { findInventoryItemByName, inventoryItems } from './items.ts';
 
 const require = createRequire(import.meta.url);
@@ -107,7 +107,10 @@ export function createPlaceBot(bot: AnyBot): PlaceOps {
       if (String(block.boundingBox ?? '') === 'block') {
         // 挖前一刻、人已就位：挖开会引液到身上就不挖——失败由调用方消化。
         const risk = digLiquidRisk(bot, pos);
-        if (risk != null) throw new Error(risk.kind === 'lava' ? '挖开会引岩浆到身上' : '挖开会引水到身上');
+        if (risk != null) {
+          const { what } = liquidRiskLabels(risk);
+          throw new Error(`挖开会引${what}到身上`);
+        }
       }
       if (block.boundingBox != null) await bot.dig(block, true);
     },

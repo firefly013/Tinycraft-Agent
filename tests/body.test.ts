@@ -647,10 +647,10 @@ test('KillAura：信号已打断就立即返回，不碰任何生物', async () 
   assert.equal((raw.bot.entities['7'] as { name?: string }).name, 'zombie');
 });
 
-test('进食条件：血少且饱食不够 → eat enter（L5 静默）；执行体循环吃到不饿', async () => {
+test('进食条件：饱食低于自然回血门槛（17）→ 满血也吃，吃到满 20', async () => {
   const { raw, body, events } = wired();
-  raw.bot.health = 10;
-  raw.bot.food = 10;
+  raw.bot.health = 20;
+  raw.bot.food = 17;
   // 把食物挪到 40 号槽钉死地址：反射必须传 inv:40——传数字会在地址解析就失败，
   // 传错地址会读到空槽，两种回归都到不了 equip/consume。
   raw.bot.inventory.slots[38] = null;
@@ -659,19 +659,45 @@ test('进食条件：血少且饱食不够 → eat enter（L5 静默）；执行
 
   body.scan();
   const enters = events.filter((event) => event.type === 'eat' && event.phase === 'enter');
-  assert.equal(enters.length, 1);
+  assert.equal(enters.length, 1, '满血时饱食跌破 18 也要吃，维持持续回血');
   assert.equal(enters[0]?.level, 5);
   assert.equal(enters[0]?.silent, true, 'A2：进食不是极其重要的保命动作，不应无条件打断');
 
   await body.reflex('eat', new AbortController().signal);
   assert.deepEqual(raw.equipped, ['bread'], '吃之前把 inv:40 的食物换到手上');
-  assert.ok(raw.bot.consumed >= 1, '执行体真的去吃');
-  assert.ok(raw.bot.food >= 18, '一次反射内循环吃到不饿（0.6-2），不再靠周期重发');
+  assert.equal(raw.bot.consumed, 1, '执行体真的去吃');
+  assert.equal(raw.bot.food, 20, '吃到满 20 才停');
   assert.equal(
     events.filter((event) => event.type === 'eat' && event.phase === 'exit').length,
     1,
     '执行体 finally 发 exit',
   );
+});
+
+test('进食边界：满血饱食 18/19 不吃；16 开始吃要一直吃到满 20', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.health = 20;
+  for (const food of [19, 18]) {
+    raw.bot.food = food;
+    events.length = 0;
+    body.scan();
+    assert.equal(events.filter((event) => event.type === 'eat').length, 0, `饱食 ${food} 不低于回血门槛，不用吃`);
+  }
+
+  raw.bot.food = 16;
+  raw.bot.inventory.slots[38] = null;
+  raw.bot.inventory.slots[40] = { name: 'mutton', count: 2, slot: 40 };
+  raw.bot.consume = async () => {
+    raw.bot.consumed += 1;
+    raw.bot.food = Math.min(20, raw.bot.food + 2);
+  };
+  events.length = 0;
+  body.scan();
+  assert.equal(events.filter((event) => event.type === 'eat' && event.phase === 'enter').length, 1);
+
+  await body.reflex('eat', new AbortController().signal);
+  assert.equal(raw.bot.consumed, 2, '16 -> 18 还没满，继续吃到 20');
+  assert.equal(raw.bot.food, 20);
 });
 
 test('进食条件：活跃期间不重复武装；执行结束后仍饿 → 下一轮扫描重新武装', async () => {
@@ -688,7 +714,7 @@ test('进食条件：活跃期间不重复武装；执行结束后仍饿 → 下
     'begin 幂等：活跃期间不重复发',
   );
 
-  await body.reflex('eat', new AbortController().signal); // 吃一口饱食 18 → 不饿 → exit
+  await body.reflex('eat', new AbortController().signal); // 吃到满 20 → exit
   assert.equal(events.filter((event) => event.type === 'eat' && event.phase === 'exit').length, 1);
 
   raw.bot.food = 5; // 又饿了
@@ -723,6 +749,118 @@ test('不能吃的东西：consume 直接拒绝，不会等到超时', async () 
   );
   assert.match(result.text, /inv:40 brown_mushroom 不能直接吃/);
   assert.equal(raw.bot.consumed, 0, '没有真的去调用 consume');
+});
+
+test('进食条件：原版可食用物品（生鸡肉）可被扫描识别并被执行体吃掉', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.health = 16;
+  raw.bot.food = 0;
+  raw.bot.inventory.slots[38] = null;
+  raw.bot.inventory.slots[42] = { name: 'chicken', count: 1, slot: 42 };
+  raw.bot.consume = async () => {
+    raw.bot.consumed += 1;
+    raw.bot.food = Math.min(20, raw.bot.food + 8);
+    raw.bot.inventory.slots[42] = null; // 只有一块，吃完背包里没有别的食物
+  };
+  events.length = 0;
+
+  body.scan();
+  const enters = events.filter((event) => event.type === 'eat' && event.phase === 'enter');
+  assert.equal(enters.length, 1, '饱食 0 且背包只有生鸡肉时也要武装进食');
+  assert.match(enters[0]?.text ?? '', /背包有 chicken/);
+
+  await body.reflex('eat', new AbortController().signal);
+  assert.equal(raw.bot.consumed, 1, '执行体真的吃生鸡肉');
+  assert.equal(raw.bot.food, 8, '饱食从 0 回升到 8');
+  assert.match(
+    events.find((event) => event.type === 'eat' && event.phase === 'exit')?.text ?? '',
+    /进食结束：血 16、饱食 8。/,
+  );
+});
+
+test('自动进食不选紫颂果：只有紫颂果不武装，混有面包时选面包', () => {
+  const { raw, body, events } = wired();
+  raw.bot.health = 20;
+  raw.bot.food = 10;
+  raw.bot.inventory.slots[38] = null;
+  raw.bot.inventory.slots[40] = { name: 'chorus_fruit', count: 1, slot: 40 };
+  events.length = 0;
+
+  body.scan();
+  assert.equal(
+    events.filter((event) => event.type === 'eat' && event.phase === 'enter').length,
+    0,
+    '紫颂果是传送道具，不是自动进食候选',
+  );
+
+  raw.bot.inventory.slots[41] = { name: 'bread', count: 1, slot: 41 };
+  body.scan();
+  const enters = events.filter((event) => event.type === 'eat' && event.phase === 'enter');
+  assert.equal(enters.length, 1);
+  assert.match(enters[0]?.text ?? '', /背包有 bread/);
+});
+
+test('饥饿 ≤6 且有食物：扫描仍先按威胁武装逃跑，不设开逃前先吃特例', () => {
+  const { raw, body, events } = wired({ canStartReflex: (type) => type === 'flee' });
+  raw.bot.health = 4;
+  raw.bot.food = 6;
+  events.length = 0;
+
+  body.scan();
+
+  assert.equal(events.filter((event) => event.type === 'flee' && event.phase === 'enter').length, 1);
+  assert.equal(events.filter((event) => event.type === 'eat' && event.phase === 'enter').length, 0);
+});
+
+test('逃跑途中饱食跌破 6：继续撤到安全，结束后才进食', async () => {
+  const observations: RetreatObservation[] = [];
+  const { raw, body, events } = wired({
+    onRetreat: (note) => {
+      observations.push(note);
+      if (note.event === 'walk') raw.bot.food = 6;
+    },
+  });
+  raw.bot.health = 4;
+  raw.bot.food = 20;
+  raw.bot.entity.position = makePos(0.5, 64, 0.5);
+  (raw.bot.entities as Record<string, any>)['7'].position = makePos(3.5, 64, 0.5);
+  raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => ({
+    name: pos.y <= 63 ? 'stone' : 'air',
+    boundingBox: pos.y <= 63 ? 'block' : 'empty',
+    position: pos,
+  });
+  raw.bot.pathfinder.goto = async (goal: { x: number; y: number; z: number }) => {
+    raw.moves.push({ x: goal.x, y: goal.y, z: goal.z });
+    // 只走这一腿就远离到安全距离外；逃跑途中即使饱食跌破 6 也不能停下来吃。
+    raw.bot.entity.position = makePos(goal.x + 0.5, goal.y, goal.z + 0.5);
+  };
+  events.length = 0;
+
+  body.scan();
+  assert.equal(
+    events.filter((event) => event.type === 'flee' && event.phase === 'enter').length,
+    1,
+    '饱食 20 时先开撤',
+  );
+  assert.equal(events.filter((event) => event.type === 'eat' && event.phase === 'enter').length, 0);
+
+  await body.reflex('flee', new AbortController().signal);
+
+  const end = observations.find(
+    (o): o is Extract<RetreatObservation, { event: 'retreat.end' }> => o.event === 'retreat.end',
+  );
+  assert.equal(end?.outcome, 'safe', '饱食跌破 6 也要先撤到安全');
+  assert.equal(raw.moves.length, 1);
+  assert.equal(events.filter((event) => event.type === 'flee' && event.phase === 'exit').length, 1);
+  assert.equal(
+    events.filter((event) => event.type === 'eat' && event.phase === 'enter').length,
+    0,
+    '逃跑途中不切换到进食',
+  );
+
+  events.length = 0;
+  body.scan();
+  assert.equal(events.filter((event) => event.type === 'eat' && event.phase === 'enter').length, 1, '安全后才进食');
 });
 
 test('跨任务集成：wireBody 快照写观察 → 模拟反射换手 → 模型槽位操作被拒且状态未变', async () => {
@@ -761,7 +899,7 @@ test('跨任务集成：wireBody 快照写观察 → 模拟反射换手 → 模�
 test('吃饱了不发进食事件', () => {
   const { raw, body, events } = wired();
   raw.bot.health = 10;
-  raw.bot.food = 19; // 饱食够，能自然回血 → 不用吃
+  raw.bot.food = 19; // 饱食 ≥18，能自然回血 → 不用吃
   events.length = 0;
   body.scan();
   assert.equal(events.filter((event) => event.type === 'eat').length, 0);
@@ -1118,6 +1256,43 @@ test('玩家靠近/远离：enter ≤24 L3、迟滞带内不翻转、离开感�
     'exit 后再进入发新的 enter',
   );
   body.close();
+});
+
+test('寻路：支撑通道更远处的水也拒绝挖掘（连通性而非只看隔一格）', () => {
+  const require = createRequire(import.meta.url);
+  const mcData = require('minecraft-data')('1.21.4');
+  const waterId = mcData.blocksByName.water.id;
+  const stoneId = mcData.blocksByName.stone.id;
+  const airId = mcData.blocksByName.air.id;
+  const world = new Map<string, string>();
+  const key = (x: number, y: number, z: number): string => `${x},${y},${z}`;
+  const set = (x: number, y: number, z: number, name: string): void => {
+    world.set(key(x, y, z), name);
+  };
+  set(0, 64, 0, 'stone'); // 要挖的方块
+  for (let x = 1; x <= 5; x += 1) {
+    set(x, 64, 0, 'air'); // 支撑通道
+    set(x, 63, 0, 'stone'); // 通道底（有支撑，水才会水平流）
+  }
+  set(6, 64, 0, 'water');
+  const bot = {
+    version: '1.21.4',
+    registry: mcData,
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    pathfinder: { setMovements: () => {}, thinkTimeout: 0, searchRadius: 0 },
+    collectBlock: {},
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const name = world.get(key(pos.x, pos.y, pos.z)) ?? 'air';
+      const type = name === 'water' ? waterId : name === 'stone' ? stoneId : airId;
+      return { name, type, boundingBox: name === 'stone' ? 'block' : 'empty', shapes: [], position: pos };
+    },
+  };
+  const profile = createMovements(bot as any);
+  const stone = { type: stoneId, position: { x: 0, y: 64, z: 0 }, boundingBox: 'block', shapes: [] };
+  const reach = profile?.reach as { safeToBreak: (block: unknown) => boolean };
+  assert.equal(reach.safeToBreak(stone), false, '六格通道尽头的水也会流向挖开的格');
+  set(6, 64, 0, 'air');
+  assert.equal(reach.safeToBreak(stone), true, '水没了就能挖');
 });
 
 test('寻路：两格内的间接流动也会拒绝挖掘', () => {
