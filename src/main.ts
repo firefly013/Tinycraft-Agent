@@ -367,6 +367,8 @@ const body = createBody({
   auth,
   goal: () => goal.value,
   action: () => runnerRef?.actionSummary() ?? null,
+  // 反射准入：Runner 就绪前一律拒绝，避免没有执行体认领的条件进入 active。
+  canStartReflex: (type) => runnerRef?.canStartReflex(type) ?? false,
   combat,
   ...(snapshotSections == null ? {} : { snapshotSections }),
   ...(blueprintsRoot == null || mcBuild == null
@@ -380,6 +382,8 @@ const body = createBody({
   // 守卫观测：每次守卫拒绝/避开目标落一条结构化记录。纯观测——不进事件链、
   // 不占模型上下文；事后能回答"哪道守卫触发得少"。
   onGuard: (note) => logger.with('guard').info({ guard: note.guard, detail: note.detail }),
+  // 逃跑观测：每轮/候选/受控行走结构化记录。纯观测——不进事件链、不占模型上下文。
+  onRetreat: (note) => logger.with('retreat').info({ ...note }),
 });
 
 const say = (text: string): void => {

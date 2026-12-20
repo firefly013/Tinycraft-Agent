@@ -246,6 +246,25 @@ export class Runner {
     return (await this.tool(name, args)).text;
   }
 
+  /**
+   * 事件发出前的反射准入：当前能否启动 `type` 对应的反射。
+   *
+   * 与 `notify` 同源（`selectReflex` + 当前占用 + 停机/在飞守卫）；身体扫描器在
+   * `conditions.begin` 前调用，被更高优先级反射占用等情形直接拒绝——不发条件事件、
+   * 不进入 active，不靠超时兜底清理。
+   */
+  canStartReflex(type: string): boolean {
+    if (this.stopping) return false;
+    const verdict = selectReflex(this.reflexes, { type, phase: 'enter' }, this.activeReflex());
+    if (verdict.kind !== 'run') return false;
+    // 与 startReflex 的守卫一致：已有反射在跑时，只有更高优先级且对方可中断才允许抢占。
+    if (this.reflexWorks.size > 0) {
+      const active = this.activeReflex();
+      if (active == null || !active.interruptible || verdict.spec.priority <= active.priority) return false;
+    }
+    return true;
+  }
+
   /** 一条事件进来：先落日志（单点），再给反射层（它可能抢占），最后投递（L5 写记录、不唤醒）。 */
   notify(event: LogEvent): void {
     try {

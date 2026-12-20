@@ -364,6 +364,26 @@ test('武装了但跑不了：blocked 观测落下来（让给更高优先级 / 
   await h.runner.settleReflexes();
 });
 
+test('canStartReflex：空闲允许，被高优先级/已在跑/停机中直接拒绝，释放后恢复', async () => {
+  let release = (): void => {};
+  const h = harness({
+    reflexes: [FALL, COMBAT],
+    runReflex: async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  assert.equal(h.runner.canStartReflex('hostile'), true, '空闲允许');
+  h.runner.notify(event('fall'));
+  await waitFor(() => h.runner.control.body?.by === 'reflex');
+  assert.equal(h.runner.canStartReflex('hostile'), false, '被更高优先级占用时直接拒绝');
+  assert.equal(h.runner.canStartReflex('fall'), false, '同一反射已在跑也拒绝');
+  release();
+  await h.runner.settleReflexes();
+  assert.equal(h.runner.canStartReflex('hostile'), true, '释放后恢复准入');
+});
+
 test('静默事件：触发反射，写进上下文但不唤醒', async () => {
   const h = harness();
   h.runner.notify({ ...event('hostile'), silent: true });

@@ -15,16 +15,9 @@ import { classifyChat } from '../core/chat.ts';
 import { createBuildPrimitives } from './build.ts';
 import type { McBuild } from './mcbuild.ts';
 import type { PlaceOps } from './place_bot.ts';
-import {
-  assessCombat,
-  armorPoints,
-  combatPower,
-  isInWaterLike,
-  isSafeFrom,
-  mobPower,
-  rankFleeDirections,
-  scanTargets,
-} from './combat.ts';
+import { assessCombat, armorPoints, combatPower, isInWaterLike, mobPower, scanTargets } from './combat.ts';
+import { runSafeRetreat, type RetreatDeps, type RetreatObservation } from './retreat.ts';
+import { createRetreatWalker } from './retreat_pathfinder.ts';
 import { isFood } from './food.ts';
 import { inventoryItems } from './items.ts';
 import { ConditionTracker, type StateObservation } from './conditions.ts';
@@ -59,12 +52,6 @@ const customPvpModule = require('@nxg-org/mineflayer-custom-pvp') as {
 };
 const customPvp = customPvpModule.default ?? (customPvpModule as unknown as (bot: AnyBot) => void);
 const Movements = (require('mineflayer-pathfinder') as { Movements: new (bot: AnyBot) => AnyMovements }).Movements;
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
-const goals = (
-  require('mineflayer-pathfinder') as {
-    goals: { GoalNear: new (x: number, y: number, z: number, range?: number) => unknown };
-  }
-).goals;
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -84,6 +71,12 @@ export interface BodyOptions {
   goal: () => string | null;
   /** 当前控制面动作（给快照的 currentAction；不提供就是 null）。 */
   action?: () => string | null;
+  /**
+   * 反射准入：在 `conditions.begin` 发 enter 前，由装配方按当前控制面状态判定能否启动。
+   * 高优先级反射占用 / 已在跑 / 停机中 → false，条件直接拒绝（不发事件、不占 active）。
+   * 不提供时默认允许（单测直接驱动身体）。
+   */
+  canStartReflex?: (type: string) => boolean;
   /** 视觉是强制依赖：不再提供关闭开关；缺依赖/资产会直接启动失败。 */
   /** 快照只渲染这些段落（给上下文小的模型做精简）；不给就全渲染。 */
   snapshotSections?: readonly string[];
@@ -102,6 +95,8 @@ export interface BodyOptions {
   onEvent: (event: LogEvent) => void;
   /** 守卫观测出口：每次守卫拒绝/避开目标都过一次；纯观测，不进事件链、不占模型上下文。 */
   onGuard?: (note: GuardNote) => void;
+  /** 逃跑观测出口：每轮/候选/受控行走结构化记录；纯观测，不进事件链、不占模型上下文。 */
+  onRetreat?: (observation: RetreatObservation) => void;
   /** 断线后多久重连（毫秒），默认 2000。 */
   reconnectDelayMs?: number;
   /** 测试注入：造一个新 bot。默认 mineflayer.createBot。 */
@@ -433,18 +428,21 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   };
 
   /* ── 统一条件监测器：持续状态成对（enter/exit），见 conditions.ts ── */
-  const conditions = new ConditionTracker((name, phase, key, draft) => {
-    emit({
-      type: name,
-      phase,
-      ...(key == null ? {} : { key }),
-      kind: 'World',
-      level: draft.level,
-      text: draft.text,
-      payload: draft.payload,
-      silent: draft.silent,
-    });
-  });
+  const conditions = new ConditionTracker(
+    (name, phase, key, draft) => {
+      emit({
+        type: name,
+        phase,
+        ...(key == null ? {} : { key }),
+        kind: 'World',
+        level: draft.level,
+        text: draft.text,
+        payload: draft.payload,
+        silent: draft.silent,
+      });
+    },
+    { ...(options.canStartReflex == null ? {} : { canBegin: options.canStartReflex }) },
+  );
 
   /** 守卫观测出口：每次守卫拒绝/避开目标留一条结构化记录；观测失败不影响动作。 */
   const noteGuard = (note: GuardNote): void => {
@@ -822,8 +820,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   /**
    * combat/flee 是活动条件：**检测器 `begin`、执行体 `finally` `end`**，一轮执行一对。
-   * begin 幂等——条件持续期间不重复武装；执行体收尾后下一轮扫描重新触发（再触发由
-   * 每轮武装负责，不再靠秒级节流重发）。enter 后没人认领时认领超时兜底 end。
+   * begin 幂等——条件持续期间不重复武装；执行体收尾后下一轮扫描重新触发。
+   * 更高优先级反射占着身体时，`canStartReflex` 在 begin 前直接拒绝，不进入条件。
    */
   conditions.add({
     name: COMBAT_REFLEX,
@@ -865,7 +863,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       };
     },
     exit: (data) => {
-      // 认领超时兜底的 end 没有执行数据；执行体 finally 的 end 带收尾读数。
+      // 执行体 finally 总会带收尾读数；无数据的直接调用只报结束。
       const d = data as { health: number; food: number } | undefined;
       return {
         level: 5,
@@ -878,7 +876,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   /**
    * pickup 是活动条件：enter/exit 均静默 L5。执行体 finally 发 end——
-   * "附近无威胁 + 有掉落"与"身体正在捡"从此分开表达；没人认领时认领超时兜底 end（B13）。
+   * "附近无威胁 + 有掉落"与"身体正在捡"从此分开表达；被更高优先级占用时在 begin 前直接拒绝。
    */
   conditions.add({
     name: PICKUP_REFLEX,
@@ -926,42 +924,34 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     scanTargets(bot, FLEE_SCAN_RADIUS).filter((target) => target.kind !== 'food');
 
   /**
-   * 撤退执行：**一直跑到安全为止**。每轮重新扫描、重算“怪物最少”的方向，
-   * 走一段（6 秒上限）就重评；直到 20 格内没有敌人，或被抢占/停机。
+   * 撤退执行：交给独立的安全撤退模块——每轮重新扫描敌对目标、全局按安全间距
+   * 排序真实可站立干点、逐个精确节点受控行走（超时/无路/中止先停稳），直到
+   * 所有敌对目标都超出各自安全距离，或被抢占/停机。
    */
   const fleeFromDanger = async (signal: AbortSignal): Promise<void> => {
     if (bot.pathfinder?.goto == null) return;
-    while (!signal.aborted) {
-      const hostiles = nearbyHostiles();
-      // 安全 = 每只怪都超出它自己的仇恨距离 × 1.25；不是固定的 20 格。
-      if (isSafeFrom(hostiles)) return;
-      const self = bot.entity?.position;
-      if (self == null) return;
-      const ranked = rankFleeDirections({ x: self.x, y: self.y, z: self.z }, hostiles, {
-        // 不往水里跑：候选点的脚/头/脚下是液体就换方向。
-        avoid: (point) => {
-          for (const dy of [0, 1, -1]) {
-            if (
-              isLiquidBlock(bot.blockAt(new Vec3(Math.floor(point.x), Math.floor(point.y) + dy, Math.floor(point.z))))
-            ) {
-              return true;
-            }
-          }
-          return false;
-        },
-      });
-      const choice = ranked[0];
-      if (choice == null) return;
-      try {
-        await Promise.race([
-          bot.pathfinder.goto(new goals.GoalNear(choice.to.x, Math.floor(choice.to.y), choice.to.z, 2)),
-          sleep(6_000),
-        ]);
-      } catch {
-        // 走不通就下一轮重新选方向。
-      }
-      await sleep(150);
-    }
+    const deps: RetreatDeps = {
+      selfPosition: () => {
+        const position = bot.entity?.position;
+        return position == null ? null : { x: position.x, y: position.y, z: position.z };
+      },
+      hostiles: () =>
+        nearbyHostiles().map((mob) => ({
+          name: mob.name,
+          position: { x: mob.position.x, y: mob.position.y, z: mob.position.z },
+        })),
+      blockAt: (x, y, z) => {
+        try {
+          return bot.blockAt(new Vec3(x, y, z), false);
+        } catch {
+          // 区块不可读按不可用干点处理：绝不把未知方块当成可站立干点。
+          return null;
+        }
+      },
+      walker: createRetreatWalker(bot),
+      ...(options.onRetreat == null ? {} : { observe: options.onRetreat }),
+    };
+    await runSafeRetreat(deps, signal);
   };
 
   /** 每秒一次战斗扫描：危险判定落进观测格（成对事件由监测器发）；安全时按同层目标发起战斗接管。 */
@@ -1038,8 +1028,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     if (hostiles.length > 0) return;
     const drops = nearbyDrops(bot, PICKUP_RADIUS, now);
     if (drops.length === 0) return;
-    // begin 幂等：拾取活跃期间不重复武装；执行体收尾（或认领超时兜底）后，
-    // 掉落仍在就下一轮扫描重新武装——"附近有掉落"与"身体正在捡"由 enter/exit 分开表达（B13）。
+    // begin 幂等：拾取活跃期间不重复武装；执行体收尾后，掉落仍在就下一轮扫描重新武装——
+    // "附近有掉落"与"身体正在捡"由 enter/exit 分开表达（B13）。
     lastPickupAt = now;
     conditions.begin(PICKUP_REFLEX, { count: drops.length });
   };
@@ -1104,8 +1094,6 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   /** 反射分发：按名字选执行体；每个都自带硬超时，避免 pathfinder 卡住锁死身体。 */
   const reflex = async (name: string, signal: AbortSignal): Promise<void> => {
-    // 执行体认领：取消认领超时；此后的 exit 只能由执行体 finally 发（abort 路径也走 finally）。
-    conditions.claimed(name);
     const context = reflexContext(signal);
     if (name === MLG_REFLEX) {
       try {

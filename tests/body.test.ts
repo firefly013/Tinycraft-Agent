@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { EAT_MAX_ROUNDS, createBody, createMovements, wireBody } from '../src/body/index.ts';
 import type { BodyOptions, GameBody } from '../src/body/index.ts';
+import type { RetreatObservation } from '../src/body/retreat.ts';
 import type { LogEvent } from '../src/core/events.ts';
 
 interface Raw {
@@ -511,6 +512,64 @@ test('低血遇到怪：danger enter（L3、无进行时文案）+ 静默触发�
   );
 });
 
+test('逃跑反射：安全撤退模块走精确节点，观测出口完整记录并安全退出', async () => {
+  const observations: RetreatObservation[] = [];
+  const { raw, body, events } = wired({ onRetreat: (note) => observations.push(note) });
+  raw.bot.entity.position = makePos(0.5, 64, 0.5);
+  (raw.bot.entities as Record<string, any>)['7'].position = makePos(10.5, 64, 0.5);
+  raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => ({
+    name: pos.y <= 63 ? 'stone' : 'air',
+    boundingBox: pos.y <= 63 ? 'block' : 'empty',
+    position: pos,
+  });
+  raw.bot.pathfinder.goto = async (goal: any) => {
+    raw.moves.push({ x: goal.x, y: goal.y, z: goal.z });
+    raw.bot.entity.position = makePos(goal.x + 0.5, goal.y, goal.z + 0.5);
+  };
+  raw.bot.health = 4;
+  events.length = 0;
+  body.scan();
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'enter').length, 1);
+  await body.reflex('flee', new AbortController().signal);
+
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'exit').length, 1);
+  assert.equal(raw.moves.length, 1);
+  const move = raw.moves[0]!;
+  assert.ok(move.x < -12, '默认阶梯选中 12 格以外远距');
+  assert.deepEqual([move.x, move.y, move.z], [Math.floor(move.x), move.y, Math.floor(move.z)]);
+  const walks = observations.filter((o): o is Extract<RetreatObservation, { event: 'walk' }> => o.event === 'walk');
+  assert.equal(walks.length, 1);
+  assert.equal(walks[0]?.outcome, 'reached');
+  const ends = observations.filter(
+    (o): o is Extract<RetreatObservation, { event: 'round.end' }> => o.event === 'round.end',
+  );
+  assert.deepEqual(
+    ends.map((o) => o.result),
+    ['advanced', 'safe'],
+  );
+  assert.ok(observations.some((o) => o.event === 'retreat.end' && o.outcome === 'safe'));
+  assert.equal(
+    events.some((e) => e.type.includes('retreat')),
+    false,
+    '观测不进事件链/模型上下文',
+  );
+});
+
+test('逃跑反射：方块读取抛错按不可用处理，不崩溃并仍发 flee exit', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.entity.position = makePos(0.5, 64, 0.5);
+  (raw.bot.entities as Record<string, any>)['7'].position = makePos(10.5, 64, 0.5);
+  raw.bot.blockAt = () => {
+    throw new Error('chunk unloaded');
+  };
+  raw.bot.health = 4;
+  events.length = 0;
+  body.scan();
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'enter').length, 1);
+  await body.reflex('flee', new AbortController().signal);
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'exit').length, 1);
+});
+
 test('KillAura 打到一半发现打不过：停手 + 危险进入 + 武装撤退（A3：与扫描同一路径）', async () => {
   const { raw, body, events } = wired();
   raw.bot.health = 4;
@@ -981,6 +1040,34 @@ test('combat/flee 的 abort 路径也发 exit：执行体 finally 收尾，状�
     1,
     'flee 执行体 abort 路径（finally）发 exit',
   );
+});
+
+test('准入拒绝：canStartReflex=false 时条件直接拒绝，不发事件、不占 active', async () => {
+  let allow = false;
+  const { body, events } = wired({ canStartReflex: (type) => (type === 'combat' ? allow : true) });
+  events.length = 0;
+  body.scan();
+  assert.equal(
+    events.filter((event) => event.type === 'combat').length,
+    0,
+    '被更高优先级占用时直接拒绝，不发 combat enter/exit',
+  );
+  allow = true;
+  body.scan();
+  assert.equal(
+    events.filter((event) => event.type === 'combat' && event.phase === 'enter').length,
+    1,
+    '准入放开后下一轮扫描才武装',
+  );
+  const aborter = new AbortController();
+  aborter.abort();
+  await body.reflex('combat', aborter.signal);
+  assert.equal(
+    events.filter((event) => event.type === 'combat' && event.phase === 'exit').length,
+    1,
+    '执行体 finally 正常收尾',
+  );
+  body.close();
 });
 
 test('玩家靠近/远离：enter ≤24 L3、迟滞带内不翻转、离开感知发 exit L2、key=player:<name>', () => {

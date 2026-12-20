@@ -10,7 +10,6 @@ import {
   isInWaterLike,
   isSafeFrom,
   mobPower,
-  rankFleeDirections,
   safeDistanceFor,
   scanTargets,
   weaponDamage,
@@ -253,29 +252,6 @@ test('水里/陆上：扫描结果带 inWater', () => {
   assert.equal(isInWaterLike(bot, { x: 3, y: 64, z: 0 }, null), false);
 });
 
-test('逃跑方向：朝敌人最少的一侧跑，不往怪堆里扎', () => {
-  const self = { x: 0, y: 64, z: 0 };
-  // 东侧（x+）一群僵尸，西侧（x-）一只。
-  const hostiles = [
-    mob('zombie', { position: { x: 10, y: 64, z: 0 } }),
-    mob('zombie', { position: { x: 11, y: 64, z: 2 } }),
-    mob('zombie', { position: { x: 9, y: 64, z: -2 } }),
-    mob('zombie', { position: { x: -10, y: 64, z: 0 } }),
-  ];
-  const ranked = rankFleeDirections(self, hostiles);
-  assert.ok(ranked.length > 0);
-  // 最优方向必须远离东侧怪堆（北/西/南都行，只要不是朝东扎）。
-  assert.ok(ranked[0]!.dx <= 0.01, `不应该朝怪堆跑，实际 dx=${ranked[0]!.dx}`);
-  assert.equal(ranked[0]!.threats, 0);
-  assert.ok(ranked[0]!.threats <= ranked.at(-1)!.threats);
-});
-
-test('逃跑方向：没有敌人时返回空；食物动物不算威胁', () => {
-  assert.deepEqual(rankFleeDirections({ x: 0, y: 64, z: 0 }, []), []);
-  const food = [mob('cow', { kind: 'food', position: { x: 5, y: 64, z: 0 } })];
-  assert.deepEqual(rankFleeDirections({ x: 0, y: 64, z: 0 }, food), []);
-});
-
 test('无敌帧：有效 DPS 受 0.5s 受击冷却封顶', () => {
   assert.equal(effectiveDps(null, 1), 2); // 空手 1 伤害 × 每秒最多 2 次
   assert.equal(effectiveDps('stone_sword', 1), 8); // 5 × 1.6，低于 5/0.5 = 10，不受限
@@ -310,15 +286,4 @@ test('安全距离：按怪的跟随距离 × 1.25，而不是固定 20 格', ()
   assert.equal(isSafeFrom([zombie]), false, '僵尸 30 格仍在安全线内');
   assert.equal(isSafeFrom([mob('zombie', { distance: 50 })]), true);
   assert.equal(isSafeFrom([]), true);
-});
-
-test('逃跑方向：avoid 跳过的方向不会被选（例如水域）', () => {
-  const self = { x: 0, y: 64, z: 0 };
-  const hostiles = [mob('zombie', { position: { x: 10, y: 64, z: 0 } })];
-  const ranked = rankFleeDirections(self, hostiles, { avoid: (point) => point.x < 0 });
-  assert.ok(ranked.length > 0);
-  assert.ok(
-    ranked.every((choice) => choice.to.x >= 0),
-    '被 avoid 的方向不应出现',
-  );
 });

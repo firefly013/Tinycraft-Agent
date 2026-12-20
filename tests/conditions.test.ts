@@ -1,4 +1,4 @@
-/** 统一条件监测器：状态条件回差、活动条件幂等与认领超时、多 key 互不影响。 */
+/** 统一条件监测器：状态条件回差、活动条件幂等与准入拒绝、多 key 互不影响。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ConditionTracker } from '../src/body/conditions.ts';
@@ -11,7 +11,10 @@ interface Emitted {
   draft: ConditionDraft;
 }
 
-function harness(options?: { claimTimeoutMs?: number }): { tracker: ConditionTracker; emitted: Emitted[] } {
+function harness(options?: { canBegin?: (name: string) => boolean }): {
+  tracker: ConditionTracker;
+  emitted: Emitted[];
+} {
   const emitted: Emitted[] = [];
   const tracker = new ConditionTracker((name, phase, key, draft) => {
     emitted.push({ name, phase, ...(key == null ? {} : { key }), draft });
@@ -138,29 +141,43 @@ test('活动条件：begin/end 幂等，一轮执行一对', () => {
   tracker.end('combat');
 });
 
-test('认领超时：enter 后没人认领兜底 end；claimed 后不超时', async () => {
-  const { tracker, emitted } = harness({ claimTimeoutMs: 20 });
+test('准入拒绝：canBegin=false 时 begin 直接拒绝，不发事件、不占 active', () => {
+  let allow = false;
+  const { tracker, emitted } = harness({ canBegin: (name) => (name === 'eat' ? allow : true) });
+  tracker.add({
+    name: 'eat',
+    mode: 'activity',
+    enter: () => ({ level: 5, silent: true, text: '进食' }),
+    exit: () => ({ level: 5, silent: true, text: '吃完' }),
+  });
+
+  assert.equal(tracker.begin('eat'), false, '被更高优先级占用：直接拒绝');
+  assert.equal(emitted.length, 0, '拒绝时不发 enter/exit');
+
+  allow = true;
+  assert.equal(tracker.begin('eat'), true, '准入放开后正常武装');
+  assert.equal(phases(emitted, 'enter').length, 1);
+  tracker.end('eat');
+  assert.equal(phases(emitted, 'exit').length, 1);
+});
+
+test('没有认领超时兜底：begin 后只能由 end 结束', async () => {
+  const { tracker, emitted } = harness();
   tracker.add({
     name: 'pickup',
     mode: 'activity',
     enter: () => ({ level: 5, silent: true, text: '自动拾取接管' }),
     exit: () => ({ level: 5, silent: true, text: '自动拾取结束' }),
   });
-
   tracker.begin('pickup');
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(phases(emitted, 'exit').length, 1, '没人认领：超时兜底 end，状态不永久 active');
-
-  tracker.begin('pickup'); // 兜底 end 之后可以再次武装
-  tracker.claimed('pickup'); // 执行体认领：取消超时
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(phases(emitted, 'exit').length, 1, '已认领：超时不代替执行体发 exit');
-  tracker.end('pickup'); // 执行体 finally 发
-  assert.equal(phases(emitted, 'exit').length, 2);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(phases(emitted, 'exit').length, 0, '不存在自动超时退出');
+  tracker.end('pickup');
+  assert.equal(phases(emitted, 'exit').length, 1, '执行体 finally 发 exit');
 });
 
-test('close：取消所有待决认领超时，不再发事件', async () => {
-  const { tracker, emitted } = harness({ claimTimeoutMs: 20 });
+test('close 后拒绝再 begin', () => {
+  const { tracker, emitted } = harness();
   tracker.add({
     name: 'mlg',
     mode: 'activity',
@@ -169,8 +186,8 @@ test('close：取消所有待决认领超时，不再发事件', async () => {
   });
   tracker.begin('mlg');
   tracker.close();
-  await new Promise((resolve) => setTimeout(resolve, 60));
-  assert.equal(emitted.length, 1, 'close 后只剩已发的那条 enter');
+  assert.throws(() => tracker.begin('mlg'), /已关闭/);
+  assert.equal(emitted.length, 1, 'close 后不再发事件');
 });
 
 test('名字打错就抛：不静默吞掉未登记的条件', () => {

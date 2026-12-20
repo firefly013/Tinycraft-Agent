@@ -399,67 +399,6 @@ export function mobPower(mob: MobSighting): number {
   });
 }
 
-export interface FleeDirectionOptions {
-  /** 候选方向数（默认 12，30° 一档）。 */
-  directions?: number;
-  /** 候选点离自己的水平距离（默认 12 格）。 */
-  distance?: number;
-  /** 统计候选点周围敌人的半径（默认 10 格）。 */
-  threatRadius?: number;
-  /** 不可走的候选点（例如水域）：返回 true 就跳过这个方向。 */
-  avoid?: (point: { x: number; y: number; z: number }) => boolean;
-}
-
-export interface FleeDirection {
-  /** 水平单位方向。 */
-  dx: number;
-  dz: number;
-  /** 候选目标点（沿用当前高度；实际可走性由寻路负责）。 */
-  to: { x: number; y: number; z: number };
-  /** 候选点 threatRadius 内的敌人数。 */
-  threats: number;
-  /** 候选点到最近敌人的距离；没有敌人时 Infinity。 */
-  nearest: number;
-}
-
-/**
- * 逃跑方向：朝**敌人最少**的方向跑，不朝怪堆扎。
- *
- * 纯几何排序，不考虑地形/水——能不能走过去由 pathfinder 判断（水已经被
- * 极高代价排除）。排序规则：威胁半径内敌人少者优先；并列时离最近敌人更远者优先。
- */
-export function rankFleeDirections(
-  self: { x: number; y: number; z: number },
-  hostiles: readonly MobSighting[],
-  options: FleeDirectionOptions = {},
-): FleeDirection[] {
-  const count = Math.max(4, Math.min(24, Math.floor(options.directions ?? 12)));
-  const distance = Math.max(4, Math.floor(options.distance ?? 12));
-  const threatRadius = Math.max(2, Math.floor(options.threatRadius ?? 10));
-  const threats = hostiles.filter((mob) => (mob.kind ?? 'hostile') !== 'food');
-  if (threats.length === 0) return [];
-  const ranked: FleeDirection[] = [];
-  for (let i = 0; i < count; i += 1) {
-    const angle = (Math.PI * 2 * i) / count;
-    const dx = Math.cos(angle);
-    const dz = Math.sin(angle);
-    const px = self.x + dx * distance;
-    const pz = self.z + dz * distance;
-    let nearby = 0;
-    let nearest = Number.POSITIVE_INFINITY;
-    for (const mob of threats) {
-      const d = Math.hypot(mob.position.x - px, mob.position.z - pz);
-      if (d <= threatRadius) nearby += 1;
-      if (d < nearest) nearest = d;
-    }
-    const to = { x: px, y: self.y, z: pz };
-    if (options.avoid?.(to) === true) continue;
-    ranked.push({ dx, dz, to, threats: nearby, nearest });
-  }
-  ranked.sort((a, b) => a.threats - b.threats || b.nearest - a.nearest);
-  return ranked;
-}
-
 /**
  * `mobs` 是 `scanTargets` 的结果（按 kind 区分会还手的怪与食物动物）。
  * 只有食物动物时直接判"打"：它们不还手，打猎不需要战力比较。
