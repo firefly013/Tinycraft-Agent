@@ -30,35 +30,37 @@
     "manual": "node scripts/manual.ts"
   },
   "dependencies": {
-    "@earendil-works/chord": "^1.5.0",
-    "@earendil-works/pi-ai": "^1.5.0",
-    "@earendil-works/pi-durable": "^1.5.0",
+    "@earendil-works/chord": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-durable": "^1.10.0",
     "@nxg-org/mineflayer-custom-pvp": "^1.7.16",
-    "canvas": "3.2.3",
+    "canvas": "3.2.5",
     "gl": "8.1.6",
-    "mineflayer": "^4.39.0",
+    "mineflayer": "^4.39.1",
     "mineflayer-collectblock": "^1.6.0",
     "mineflayer-pathfinder": "^2.4.5",
     "node-canvas-webgl": "0.3.0",
     "prismarine-viewer": "1.33.0",
-    "three": "0.128.0",
+    "three": "0.158.0",
     "vec3": "^0.2.0",
     "ws": "^8.21.0"
   },
   "devDependencies": {
-    "@types/node": "^22.20.5",
+    "@types/node": "^26.6.12",
     "ajv": "^8.20.0",
-    "prettier": "^3.10.2",
-    "typescript": "^5.9.3"
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2",
+    "minecraft-data": "^3.120.0"
   },
   "overrides": {
-    "canvas": "3.2.3",
-    "gl": "8.1.6"
+    "canvas": "3.2.5",
+    "gl": "8.1.6",
+    "three": "0.158.0"
   },
   "allowScripts": {
-    "canvas@3.2.3": true,
     "gl@8.1.6": true,
     "protobufjs@7.6.6": true,
-    "@google/genai@2.21.0": true
+    "canvas@3.2.5": true,
+    "@google/genai@3.6.1": true
   }
 }

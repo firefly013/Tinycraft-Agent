@@ -1,5 +1,5 @@
-# 依赖：由 package-lock.json 精确复现，不入库。
-node_modules/
+# 依赖：由 package-lock.json 精确复现，不入库（含 worktree 里的软链，不能写尾斜杠）。
+node_modules
 
 /bots/
 /state/

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { CATALOG } from '../src/body/catalog.ts';
-import { REFLEXES } from '../src/body/reflexes.ts';
+import { REFLEXES, MLG_REFLEX, FLEE_REFLEX, COMBAT_REFLEX, EAT_REFLEX, PICKUP_REFLEX } from '../src/body/reflexes.ts';
 import { initialState } from '../src/core/control.ts';
 import { assertUniquePriorities } from '../src/core/reflex.ts';
 
@@ -51,5 +51,13 @@ test('反射表：优先级唯一，每条都有名字与匹配类型', () => {
   for (const reflex of REFLEXES) {
     assert.ok(reflex.name.length > 0);
     assert.ok(reflex.types.length > 0, `${reflex.name} 没有匹配类型`);
+  }
+});
+
+test('反射表：落地垫不可覆盖，其余反射声明可覆盖', () => {
+  const byName = new Map(REFLEXES.map((reflex) => [reflex.name, reflex]));
+  assert.equal(byName.get(MLG_REFLEX)?.overridable, false);
+  for (const name of [FLEE_REFLEX, COMBAT_REFLEX, EAT_REFLEX, PICKUP_REFLEX]) {
+    assert.equal(byName.get(name)?.overridable, true, `${name} 应可覆盖`);
   }
 });

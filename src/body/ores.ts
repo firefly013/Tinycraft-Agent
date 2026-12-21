@@ -5,8 +5,17 @@
  * （此时 block 没有 position），所以这里只按名字扫，坐标拿到后再补名字。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { createRequire } from 'node:module';
 import { compassOf } from '../shared/live_state.ts';
 import { stripNamespace } from './items.ts';
+
+const require = createRequire(import.meta.url);
+const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
+/**
+ * `bot.blockAt` 与 chunk 的读取接口按 Vec3 工作：区块已加载时会调 `pos.floored()`，
+ * 传普通 `{x,y,z}` 会抛 TypeError（真机 `scope: loaded` 就因此报 `pos.floored is not a function`）。
+ */
+const vec3Of = (p: { x: number; y: number; z: number }): any => new Vec3(p.x, p.y, p.z);
 
 const COMPASS_ZH: Readonly<Record<string, string>> = {
   N: '北',
@@ -106,7 +115,7 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number): any[
             const position = { x: cx * 16 + dx, y: baseY + dy, z: cz * 16 + dz };
             let stateId: number;
             try {
-              stateId = Number(column.getBlockStateId(position));
+              stateId = Number(column.getBlockStateId(vec3Of(position)));
             } catch {
               continue;
             }
@@ -125,7 +134,13 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number): any[
   return found
     .sort((a, b) => a.distance - b.distance)
     .slice(0, count)
-    .map((item) => bot.blockAt(item.position))
+    .map((item) => {
+      try {
+        return bot.blockAt(vec3Of(item.position));
+      } catch {
+        return null;
+      }
+    })
     .filter((block: any) => block != null);
 }
 

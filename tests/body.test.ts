@@ -5,7 +5,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
-import { EAT_MAX_ROUNDS, createBody, createMovements, wireBody } from '../src/body/index.ts';
+import { EAT_MAX_ROUNDS, createBody, wireBody } from '../src/body/index.ts';
+import { navigatorFor } from '../src/body/navigator.ts';
 import type { BodyOptions, GameBody } from '../src/body/index.ts';
 import type { RetreatObservation } from '../src/body/retreat.ts';
 import type { LogEvent } from '../src/core/events.ts';
@@ -341,7 +342,7 @@ test('死亡不再从措辞猜死因：death/respawn 不携带 cause，原文仍
 
 test('寻路统一拦截：目标点是液体就拒绝，非液体照常走', async () => {
   const { raw } = wired();
-  raw.fire('spawn'); // 触发 initMovements → 安装液体目标拦截
+  raw.fire('spawn'); // 液体守卫在 wireBody 装配（attachNavigator）时已装好；spawn 只完成 Movements 初始化
   const baseAt = raw.bot.blockAt;
   raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => {
     if (pos.x === 5 && pos.z === 5 && (pos.y === 64 || pos.y === 65)) {
@@ -490,7 +491,7 @@ test('扫描：真该动手时发 combat enter（L5 静默）；活动期间不�
   );
 });
 
-test('低血遇到怪：danger enter（L3、无进行时文案）+ 静默触发撤退反射，不战斗', () => {
+test('低血遇到怪：danger enter（L2 记录、无进行时文案）+ 静默触发撤退反射，不战斗', () => {
   const { raw, body, events } = wired();
   raw.bot.health = 4; // 低血 → 打不过
   events.length = 0;
@@ -499,7 +500,7 @@ test('低血遇到怪：danger enter（L3、无进行时文案）+ 静默触发�
 
   const danger = events.filter((event) => event.type === 'danger' && event.phase === 'enter');
   assert.equal(danger.length, 1, '应该发一条危险进入');
-  assert.equal(danger[0]?.level, 3, '危险进入是 L3：空闲叫醒，忙就整流');
+  assert.equal(danger[0]?.level, 2, '危险进入是记录级：逃跑反射处理，不唤醒模型');
   assert.doesNotMatch(danger[0]?.text ?? '', /正在往怪物最少的方向撤/, 'B2：撤退由 flee 成对表达，文案去进行时');
   const flee = events.filter((event) => event.type === 'flee' && event.phase === 'enter');
   assert.equal(flee.length, 1, '应该武装撤退反射');
@@ -581,7 +582,7 @@ test('KillAura 打到一半发现打不过：停手 + 危险进入 + 武装撤�
   assert.equal(raw.moves.length, 0, '不做无效的 10 格逃跑');
   const danger = events.filter((event) => event.type === 'danger' && event.phase === 'enter');
   assert.equal(danger.length, 1);
-  assert.equal(danger[0]?.level, 3);
+  assert.equal(danger[0]?.level, 2);
   assert.equal(
     events.filter((event) => event.type === 'flee' && event.phase === 'enter').length,
     1,
@@ -1004,6 +1005,14 @@ test('重连代理：canResume/resume/stop 必须转发给内层身体', async (
   assert.equal(body.canResume?.('goTo'), true);
   assert.equal(body.canResume?.('placeBlock'), true);
   assert.equal(body.canResume?.('Finish'), false);
+  assert.equal(body.canSuspend?.('RunScript'), true);
+  assert.equal(body.canSuspend?.('goTo'), false);
+  assert.equal(
+    body.actionTimeoutMs?.('RunScript', { timeoutSeconds: 10 }),
+    null,
+    '脚本超时由模型指定，Runner 不再设独立硬超时',
+  );
+  assert.equal(typeof body.suspend, 'function');
   assert.equal(typeof body.resume, 'function');
   assert.equal(typeof body.stop, 'function');
   body.close();
@@ -1275,11 +1284,18 @@ test('寻路：支撑通道更远处的水也拒绝挖掘（连通性而非只�
     set(x, 63, 0, 'stone'); // 通道底（有支撑，水才会水平流）
   }
   set(6, 64, 0, 'water');
+  let installed: unknown = null;
   const bot = {
     version: '1.21.4',
     registry: mcData,
     entity: { position: { x: 0, y: 64, z: 0 } },
-    pathfinder: { setMovements: () => {}, thinkTimeout: 0, searchRadius: 0 },
+    pathfinder: {
+      setMovements: (value: unknown) => {
+        installed = value;
+      },
+      thinkTimeout: 0,
+      searchRadius: 0,
+    },
     collectBlock: {},
     blockAt: (pos: { x: number; y: number; z: number }) => {
       const name = world.get(key(pos.x, pos.y, pos.z)) ?? 'air';
@@ -1287,9 +1303,10 @@ test('寻路：支撑通道更远处的水也拒绝挖掘（连通性而非只�
       return { name, type, boundingBox: name === 'stone' ? 'block' : 'empty', shapes: [], position: pos };
     },
   };
-  const profile = createMovements(bot as any);
+  assert.equal(navigatorFor(bot as any).ensureMovements(), true, 'Movements 应该装好');
   const stone = { type: stoneId, position: { x: 0, y: 64, z: 0 }, boundingBox: 'block', shapes: [] };
-  const reach = profile?.reach as { safeToBreak: (block: unknown) => boolean };
+  const reach = installed as { safeToBreak: (block: unknown) => boolean };
+  assert.ok(reach != null, 'Movements 已安装');
   assert.equal(reach.safeToBreak(stone), false, '六格通道尽头的水也会流向挖开的格');
   set(6, 64, 0, 'air');
   assert.equal(reach.safeToBreak(stone), true, '水没了就能挖');
@@ -1310,11 +1327,18 @@ test('寻路：两格内的间接流动也会拒绝挖掘', () => {
   set(1, 64, 0, 'air'); // 中间格：可流通
   set(1, 63, 0, 'stone'); // 中间格的底（有支撑，水才会水平流）
   set(2, 64, 0, 'water'); // 隔一格的液体
+  let installed: unknown = null;
   const bot = {
     version: '1.21.4',
     registry: mcData,
     entity: { position: { x: 0, y: 64, z: 0 } },
-    pathfinder: { setMovements: () => {}, thinkTimeout: 0, searchRadius: 0 },
+    pathfinder: {
+      setMovements: (value: unknown) => {
+        installed = value;
+      },
+      thinkTimeout: 0,
+      searchRadius: 0,
+    },
     collectBlock: {},
     blockAt: (pos: { x: number; y: number; z: number }) => {
       const name = world.get(key(pos.x, pos.y, pos.z)) ?? 'air';
@@ -1322,9 +1346,10 @@ test('寻路：两格内的间接流动也会拒绝挖掘', () => {
       return { name, type, boundingBox: name === 'stone' ? 'block' : 'empty', shapes: [], position: pos };
     },
   };
-  const profile = createMovements(bot as any);
+  const nav = navigatorFor(bot as any);
+  assert.equal(nav.ensureMovements(), true, 'Movements 应该装好');
   const stone = { type: stoneId, position: { x: 0, y: 64, z: 0 }, boundingBox: 'block', shapes: [] };
-  const reach = profile?.reach as { safeToBreak: (block: unknown) => boolean };
+  const reach = installed as { safeToBreak: (block: unknown) => boolean };
   assert.equal(reach.safeToBreak(stone), false, '隔一格有水，不能挖');
   set(2, 64, 0, 'air');
   assert.equal(reach.safeToBreak(stone), true, '水没了就能挖');
@@ -1404,4 +1429,216 @@ test('守卫观测：goto 目标在液体里落 goto-liquid 记录', async () =>
     notes.some((n) => n.detail.includes('(5, 64, 0)')),
     '记录带目标坐标',
   );
+});
+
+test('goTo：分段中转点落在水里不按“目的地不能在水里”拒绝', async () => {
+  const notes: Array<{ guard: string; detail: string }> = [];
+  const { raw, body } = wired({ onGuard: (note) => notes.push(note) });
+  const goals: Array<{ x: number; y: number; z: number; allowWaypoint: boolean }> = [];
+  raw.bot.pathfinder.goto = async (
+    goal: { x: number; y: number; z: number },
+    options?: { allowLiquidWaypoint?: boolean },
+  ) => {
+    goals.push({ x: goal.x, y: goal.y, z: goal.z, allowWaypoint: options?.allowLiquidWaypoint === true });
+    raw.bot.entity.position = { x: goal.x, y: goal.y, z: goal.z };
+  };
+  raw.bot.blockAt = (position: { x: number; y: number; z: number }) => ({
+    name: position.x === 24 && position.y === 64 && position.z === 0 ? 'water' : 'air',
+    position,
+    boundingBox: 'empty',
+  });
+  raw.fire('spawn');
+
+  const result = await body.execute(
+    'goTo',
+    { x: 100, y: 64, z: 0 },
+    { signal: new AbortController().signal, checkpoint: () => {} },
+  );
+
+  assert.ok(goals.length > 1, '长距离应该分段推进');
+  const middle = goals.find((goal) => goal.x === 24 && goal.y === 64 && goal.z === 0);
+  assert.ok(middle, '第一段中转点应该走到 (24,64,0)');
+  assert.equal(middle.allowWaypoint, true, '中转点要明确按“路途中转点”放行');
+  assert.match(result.text, /目标/);
+  assert.equal(notes.filter((note) => note.guard === 'goto-liquid').length, 0);
+  body.close();
+});
+
+test('goTo：最终目的地在液体里，即使人已在水里也拒绝', async () => {
+  const notes: Array<{ guard: string; detail: string }> = [];
+  const { raw, body } = wired({ onGuard: (note) => notes.push(note) });
+  const goals: unknown[] = [];
+  raw.bot.pathfinder.goto = async (goal: unknown) => {
+    goals.push(goal);
+  };
+  raw.bot.blockAt = (position: { x: number; y: number; z: number }) => ({
+    name: 'water',
+    position,
+    boundingBox: 'empty',
+  });
+  raw.fire('spawn');
+
+  const result = await body.execute(
+    'goTo',
+    { x: 5, y: 64, z: 0 },
+    { signal: new AbortController().signal, checkpoint: () => {} },
+  );
+
+  assert.equal(goals.length, 0, '最终目的地在液体里不能发起寻路');
+  assert.match(result.text, /液体/);
+  assert.ok(notes.some((note) => note.guard === 'goto-liquid'));
+  body.close();
+});
+
+test('威胁判定：墙后锁不到仇恨的怪不触发危险与撤退，视线打开后才触发', () => {
+  const { raw, body, events } = wired();
+  raw.bot.health = 4;
+  const baseAt = raw.bot.blockAt;
+  const wallOn = { on: true };
+  raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => {
+    if (wallOn.on && pos.x === 1 && pos.y >= 64 && pos.y <= 66) {
+      return { name: 'stone', boundingBox: 'block', position: pos };
+    }
+    return { ...baseAt(pos), boundingBox: 'empty' };
+  };
+  events.length = 0;
+
+  body.scan();
+  assert.equal(events.filter((e) => e.type === 'danger' || e.type === 'flee' || e.type === 'combat').length, 0);
+
+  wallOn.on = false;
+  body.scan();
+  assert.equal(events.filter((e) => e.type === 'danger' && e.phase === 'enter').length, 1);
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'enter').length, 1);
+  body.close();
+});
+
+test('威胁判定：16 格外但仍能锁定仇恨的怪也进入危险计算', () => {
+  const { raw, body, events } = wired();
+  raw.bot.health = 4;
+  raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(20, 64, 0.5) };
+  events.length = 0;
+
+  body.scan();
+  assert.equal(
+    events.filter((e) => e.type === 'danger' && e.phase === 'enter').length,
+    1,
+    '僵尸仇恨范围 35 格，20 格处无遮挡能锁定 → 算威胁',
+  );
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'enter').length, 1);
+  body.close();
+});
+
+test('撤退失败：退出如实说找不到路线并唤醒模型，不在原地立刻重触发', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.health = 4;
+  raw.bot.entity.position = makePos(0.5, 64, 0.5);
+  (raw.bot.entities as Record<string, any>)['7'].position = makePos(10.5, 64, 0.5);
+  raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => ({
+    name: pos.y <= 63 ? 'stone' : 'air',
+    boundingBox: pos.y <= 63 ? 'block' : 'empty',
+    position: pos,
+  });
+  raw.bot.pathfinder.goto = async () => {
+    throw new Error('NoPath');
+  };
+  events.length = 0;
+
+  body.scan();
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'enter').length, 1);
+  await body.reflex('flee', new AbortController().signal);
+  const exit = events.find((e) => e.type === 'flee' && e.phase === 'exit');
+  assert.ok(exit != null);
+  assert.doesNotMatch(exit.text, /身体已安全/, '找不到路不能谎报安全');
+  assert.match(exit.text, /找不到|无路|失败/);
+  assert.equal(exit.level, 3, '撤退失败要唤醒模型处理');
+  assert.equal((exit.payload as { outcome?: string }).outcome, 'no-way');
+
+  events.length = 0;
+  body.scan();
+  assert.equal(
+    events.filter((e) => e.type === 'flee' && e.phase === 'enter').length,
+    0,
+    '同一威胁、同一位置不立刻重触发注定失败的撤退',
+  );
+
+  // 局面变化（怪靠近/移动）后允许重新尝试
+  (raw.bot.entities as Record<string, any>)['7'].position = makePos(5.5, 64, 0.5);
+  body.scan();
+  assert.equal(events.filter((e) => e.type === 'flee' && e.phase === 'enter').length, 1);
+  body.close();
+});
+
+test('战斗点检：攻击过程中血量骤降，不等当前目标死就转入撤退', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(3, 64, 0), health: 20 };
+  raw.bot.swordpvp = { attack: async () => {}, stop: () => {} };
+  let targetDiedAt = 0;
+  const lowHealthTimer = setTimeout(() => {
+    raw.bot.health = 4;
+  }, 50);
+  const deathTimer = setTimeout(() => {
+    targetDiedAt = Date.now();
+    raw.bot.entities['7'].health = 0;
+  }, 1200);
+  events.length = 0;
+
+  await body.reflex('combat', new AbortController().signal);
+  clearTimeout(lowHealthTimer);
+  clearTimeout(deathTimer);
+  const flee = events.find((e) => e.type === 'flee' && e.phase === 'enter');
+  assert.ok(flee != null, '应该转入撤退');
+  assert.ok(targetDiedAt === 0 || flee.ts < targetDiedAt, '应在目标死之前就因自身低血撤退');
+  body.close();
+});
+
+test('战斗点检：攻击过程中新敌人进入威胁集合，不等当前目标死就重新评估', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(3, 64, 0), health: 20 };
+  raw.bot.swordpvp = { attack: async () => {}, stop: () => {} };
+  let targetDiedAt = 0;
+  const creeperTimer = setTimeout(() => {
+    raw.bot.entities['8'] = { id: 8, name: 'creeper', position: makePos(4, 64, 0) };
+  }, 50);
+  const deathTimer = setTimeout(() => {
+    targetDiedAt = Date.now();
+    raw.bot.entities['7'].health = 0;
+  }, 1200);
+  events.length = 0;
+
+  await body.reflex('combat', new AbortController().signal);
+  clearTimeout(creeperTimer);
+  clearTimeout(deathTimer);
+  const flee = events.find((e) => e.type === 'flee' && e.phase === 'enter');
+  assert.ok(flee != null, '苦力怕出现应转入撤退');
+  assert.ok(targetDiedAt === 0 || flee.ts < targetDiedAt, '应在当前目标死之前就撤退');
+  body.close();
+});
+
+test('RunScript：身体原语可执行脚本、观测世界，登记续做/挂起，超时由模型指定', async () => {
+  const { body } = wired();
+  try {
+    assert.equal(body.canResume?.('RunScript'), true);
+    assert.equal(body.canSuspend?.('RunScript'), true);
+    assert.equal(body.actionTimeoutMs?.('RunScript', { timeoutSeconds: 10 }), null);
+    const ctx = { signal: new AbortController().signal, origin: 'model' as const, checkpoint: () => {} };
+    const result = await body.execute(
+      'RunScript',
+      {
+        code: [
+          'const state = await observe();',
+          'const moved = await goTo({ x: 1, y: 64, z: 0 });',
+          'return { health: state.body.health, moved };',
+        ].join('\n'),
+        timeoutSeconds: 30,
+        descriptions: '测试脚本',
+      },
+      ctx,
+    );
+    assert.match(result.text, /返回值：/);
+    assert.match(result.text, /"health": 20/);
+    assert.match(result.text, /"moved":/);
+  } finally {
+    body.close();
+  }
 });

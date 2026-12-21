@@ -16,6 +16,7 @@ import type {
   ToolRegistration,
 } from '@earendil-works/pi-durable';
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
+import { createCompactionSummaryHook, resolveCompactionSettings } from './compaction.ts';
 import { rulesSection, systemSection, tailHook } from './loop.ts';
 
 export interface RuntimeOptions {
@@ -38,8 +39,10 @@ export interface RuntimeOptions {
   tools?: readonly ToolRegistration[];
   /** 额外 hook（请求标志、日志）。 */
   hooks?: readonly HookRegistration[];
-  /** 上下文压缩策略（小上下文模型要更早压缩）；不给用 pi-durable 默认。 */
+  /** 上下文压缩策略（小上下文模型要更早压缩）；不给按模型窗口推导。 */
   compaction?: CompactionSettings;
+  /** 压缩摘要失败上报出口；不给写控制台错误。 */
+  onCompactionError?: (error: Error) => void;
   /** 执行环境（编码工具需要；不给则这些工具执行时报错）。 */
   env?: HarnessOptions['env'];
   /** 扩展名，只影响日志与选择。 */
@@ -59,6 +62,9 @@ export interface AgentRuntime {
  * `outputLimits` 决定（这里不裁剪）。
  */
 export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime> {
+  const modelInfo = options.models.getModel(options.model.provider, options.model.modelId);
+  const derived = resolveCompactionSettings(modelInfo?.contextWindow);
+  const compaction: CompactionSettings = { ...derived, ...(options.compaction ?? {}) };
   const sections: PromptSection[] = [
     systemSection(options.systemPrompt),
     ...(options.rules == null ? [] : [rulesSection(options.rules)]),
@@ -66,6 +72,13 @@ export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime
   const hooks: HookRegistration[] = [
     ...(options.tail == null ? [] : [tailHook(options.tail, options.image)]),
     ...(options.hooks ?? []),
+    createCompactionSummaryHook({
+      models: options.models,
+      model: options.model,
+      ...(options.thinkingLevel == null ? {} : { thinkingLevel: options.thinkingLevel }),
+      reserveTokens: compaction.reserveTokens ?? derived.reserveTokens ?? 4_096,
+      ...(options.onCompactionError == null ? {} : { onError: options.onCompactionError }),
+    }),
   ];
 
   const registry = createRegistry();
@@ -83,6 +96,7 @@ export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime
     {
       models: options.models,
       registry,
+      settings: { compaction },
       ...(options.env == null ? {} : { env: options.env }),
     },
     BACKGROUND_CONTEXT,

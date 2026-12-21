@@ -3,6 +3,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
+import { liquidKind } from './hazards.ts';
 import { findInventoryItemByName } from './items.ts';
 
 const require = createRequire(import.meta.url);
@@ -37,21 +38,40 @@ export async function findCraftingTable(bot: any, place: (reference: any) => Pro
   if (tableItem == null) return null;
   const base = bot.entity?.position?.floored?.();
   if (base == null) return null;
-  for (const [dx, dz] of [
-    [1, 0],
-    [-1, 0],
-    [0, 1],
-    [0, -1],
-  ] as const) {
-    const ground = bot.blockAt(new Vec3(base.x + dx, base.y - 1, base.z + dz));
-    const above = bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
-    if (ground == null || ground.name === 'air' || above == null || above.name !== 'air') continue;
+  // 贴身 4 格放不下（竖井/窄隧道）时再向外找 2 格内的合法空位；仍按距离由近到远。
+  const candidates: Array<{ x: number; y: number; z: number; dx: number; dz: number; dy: number }> = [];
+  for (let dx = -2; dx <= 2; dx += 1) {
+    for (let dz = -2; dz <= 2; dz += 1) {
+      if (dx === 0 && dz === 0) continue;
+      for (const dy of [0, -1]) {
+        candidates.push({ x: base.x + dx, y: base.y + dy, z: base.z + dz, dx, dz, dy });
+      }
+    }
+  }
+  candidates.sort(
+    (a, b) => Math.hypot(a.dx, a.dz) - Math.hypot(b.dx, b.dz) || Math.abs(a.dy) - Math.abs(b.dy) || a.dy - b.dy,
+  );
+  const self = bot.entity?.position;
+  for (const candidate of candidates) {
+    if (self != null) {
+      const reach = Math.hypot(
+        candidate.x + 0.5 - Number(self.x),
+        candidate.y + 0.5 - Number(self.y),
+        candidate.z + 0.5 - Number(self.z),
+      );
+      if (Number.isFinite(reach) && reach > 4.5) continue;
+    }
+    const ground = bot.blockAt(new Vec3(candidate.x, candidate.y - 1, candidate.z));
+    const above = bot.blockAt(new Vec3(candidate.x, candidate.y, candidate.z));
+    if (ground == null || ground.name === 'air' || ground.boundingBox === 'empty' || liquidKind(ground) != null)
+      continue;
+    if (above == null || !['air', 'cave_air', 'void_air'].includes(String(above.name))) continue;
     try {
       await bot.equip(tableItem, 'hand');
       await place(ground);
-      return bot.blockAt(new Vec3(base.x + dx, base.y, base.z + dz));
+      return bot.blockAt(new Vec3(candidate.x, candidate.y, candidate.z));
     } catch {
-      return null;
+      continue;
     }
   }
   return null;

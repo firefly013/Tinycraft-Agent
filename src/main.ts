@@ -30,6 +30,7 @@ import { buildSessionStoragePath } from './agent/build_sessions.ts';
 import { reviewBuild } from './agent/build_review.ts';
 import { createDesignSession } from './agent/design_session.ts';
 import { createTokenBudget, DEFAULT_TOKEN_BUDGET } from './agent/budget.ts';
+import { resolveCompactionSettings } from './agent/compaction.ts';
 import { splitChatText, startBaseline } from './agent/bot.ts';
 import type { Baseline, BuildingBridge } from './agent/bot.ts';
 import { createMcBuild } from './body/mcbuild.ts';
@@ -43,6 +44,7 @@ import {
   resolveThinkingLevel,
 } from './agent/config.ts';
 import { createLogger, startMemorySampler } from './agent/log.ts';
+import { startupKickoff } from './agent/goal.ts';
 import type { Runner } from './agent/runner.ts';
 import { createBody } from './body/index.ts';
 import { REFLEXES } from './body/reflexes.ts';
@@ -117,19 +119,8 @@ const snapshotSections =
       : env.SNAPSHOT_SECTIONS.split(',')
           .map((name) => name.trim())
           .filter((name) => name !== '');
-const numEnv = (name: string, fallback: number): number => {
-  const raw = Number(env[name]);
-  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : fallback;
-};
-const compaction =
-  env.COMPACT === 'off'
-    ? { enabled: false }
-    : {
-        enabled: true,
-        reserveTokens: numEnv('COMPACT_RESERVE_TOKENS', 4_096),
-        keepRecentTokens: numEnv('COMPACT_KEEP_RECENT_TOKENS', 8_000),
-        backgroundTokens: numEnv('COMPACT_BACKGROUND_TOKENS', 0),
-      };
+const mainModelInfo = models.getModel(providerId, modelId);
+const compaction = resolveCompactionSettings(mainModelInfo?.contextWindow, env);
 // 在游戏聊天框里逐条打印模型工具调用（默认关，避免吵）。
 const toolChat = bot.config.toolChat ?? env.TOOL_CHAT === '1';
 let thinkingLevel;
@@ -260,6 +251,7 @@ if (mcBuildDir != null && mcBuildDir !== '') {
         workspaceRoot: resolve(`./${bot.dir}`, 'build'),
         mcBuild: mcBuild as ReturnType<typeof createMcBuild>,
         mc: () => buildVersion,
+        onCompactionError: (error) => logger.with('compact').error({ error: error.message, sessionId }),
       }),
     onEvent: (event) => {
       runnerRef?.notify({
@@ -489,7 +481,9 @@ await waitSpawn(30_000);
   const raw = body.raw() as { version?: unknown } | null;
   if (typeof raw?.version === 'string' && raw.version !== '') buildVersion = raw.version;
 }
-let kickoff = initMessage;
+// 会话历史跨重启持久化：已有历史时只发短唤醒/回滚通知，不再重复注入完整初始目标。
+let rollbackNotice: string | null = null;
+const kickoff = startupKickoff({ initMessage, resumed: baseline.hasHistory, rollbackNotice });
 await baseline.kick(kickoff);
 console.log(
   `[${botName}] ${username} 已连上 ${host}:${port}，供应商 ${providerId}/${modelId}，会话在 ${dbPath}${verbose ? '（TRACE 已开）' : ''}`,

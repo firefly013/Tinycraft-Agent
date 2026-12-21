@@ -63,13 +63,13 @@ const runner = new Runner({
   tools: CATALOG,
   body,
   deps: {
-    submit: async (text) => {
-      delivered.push(text);
-      console.log(`   叫醒模型：${text.split('\n')[0]}`);
-    },
     write: async (_events, text) => {
       delivered.push(text);
-      console.log(`   只记录：${text.split('\n')[0]}`);
+      console.log(`   写入上下文：${text.split('\n')[0]}`);
+    },
+    wake: async () => {
+      console.log('   叫醒模型（事件已在上下文）');
+      return { started: true, settled: Promise.resolve('done' as const) };
     },
     abort: async () => {
       console.log('   打断正在生成的请求');

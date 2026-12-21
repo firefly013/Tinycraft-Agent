@@ -37,7 +37,11 @@ test('反射认领空闲身体', () => {
 });
 
 test('反射抢占可续做的模型动作：存下进度', () => {
-  const claimed = reduce(model('collectBlock', { type: 'iron_ore' }), { kind: 'checkpoint', value: { got: 3 } }, NOW).state;
+  const claimed = reduce(
+    model('collectBlock', { type: 'iron_ore' }),
+    { kind: 'checkpoint', value: { got: 3 } },
+    NOW,
+  ).state;
   const r = reduce(claimed, { kind: 'claim-reflex', name: 'combat', priority: 30 }, NOW + 2000);
   assert.equal(r.outcome, 'applied');
   assert.equal(r.state.body?.name, 'combat');
@@ -61,7 +65,11 @@ test('没上报检查点的可续做动作：重新开始', () => {
 });
 
 test('有检查点的动作续做：检查点原样送回去', () => {
-  const claimed = reduce(model('collectBlock', { type: 'iron_ore' }), { kind: 'checkpoint', value: { got: 3 } }, NOW).state;
+  const claimed = reduce(
+    model('collectBlock', { type: 'iron_ore' }),
+    { kind: 'checkpoint', value: { got: 3 } },
+    NOW,
+  ).state;
   const preempted = reduce(claimed, { kind: 'claim-reflex', name: 'combat', priority: 30 }, NOW + 1_000).state;
   const r = reduce(preempted, { kind: 'reflex-done', name: 'combat' }, NOW + 8_000);
 
@@ -74,7 +82,11 @@ test('有检查点的动作续做：检查点原样送回去', () => {
 });
 
 test('不可续做的动作：被抢占后不续做', () => {
-  const manual = reduce(initialState(), { kind: 'claim-model', tool: 'mineTunnel', args: {}, resumable: false }, NOW).state;
+  const manual = reduce(
+    initialState(),
+    { kind: 'claim-model', tool: 'mineTunnel', args: {}, resumable: false },
+    NOW,
+  ).state;
   const preempted = reduce(manual, { kind: 'claim-reflex', name: 'combat', priority: 30 }, NOW + 1).state;
   assert.equal(preempted.pendingResume, null);
   const done = reduce(preempted, { kind: 'reflex-done', name: 'combat' }, NOW + 2);
@@ -100,7 +112,11 @@ test('不让位的反射仍然拒模型动作（战斗/进食）', () => {
 
 test('有等着续做的模型动作时不让位（否则它永远等不到续做）', () => {
   const goto = model('goTo');
-  const pickup = reduce(goto, { kind: 'claim-reflex', name: 'pickup', priority: 10, yieldToModel: true }, NOW + 1).state;
+  const pickup = reduce(
+    goto,
+    { kind: 'claim-reflex', name: 'pickup', priority: 10, yieldToModel: true },
+    NOW + 1,
+  ).state;
   assert.notEqual(pickup.pendingResume, null);
   const r = reduce(pickup, { kind: 'claim-model', tool: 'mineBlock', args: {} }, NOW + 2);
   assert.equal(r.outcome, 'rejected');
@@ -131,7 +147,10 @@ test('Stop：作废代次、清续做、打断动作', () => {
   assert.equal(r.state.epoch, claimed.epoch + 1);
   assert.equal(r.state.body, null);
   assert.equal(r.state.pendingResume, null);
-  assert.deepEqual(r.effects.map((effect) => effect.kind), ['cancel-action', 'resolve-tool']);
+  assert.deepEqual(
+    r.effects.map((effect) => effect.kind),
+    ['cancel-action', 'resolve-tool'],
+  );
 });
 
 test('过期的动作结果被丢弃，不改状态', () => {
@@ -161,4 +180,50 @@ test('describe 一行能读', () => {
 
   const reflex = run({ kind: 'claim-reflex', name: 'landing_water', priority: 100 }).state;
   assert.equal(describeState(reflex, NOW + 500), 'body=reflex:landing_water(0.5s, prio 100) epoch=0');
+});
+
+test('可挂起动作被反射抢占：发 suspend-action，挂起标记与覆盖随 pendingResume 保留', () => {
+  const claimed = reduce(
+    initialState(),
+    { kind: 'claim-model', tool: 'RunScript', args: { code: 'x' }, resumable: true, suspendable: true },
+    NOW,
+  ).state;
+  const overridden = reduce(claimed, { kind: 'overrides', names: ['combat', 'combat', 'flee'] }, NOW + 1);
+  assert.equal(overridden.outcome, 'applied');
+  assert.deepEqual(overridden.state.body?.overrides, ['combat', 'flee']);
+
+  const preempted = reduce(overridden.state, { kind: 'claim-reflex', name: 'combat', priority: 30 }, NOW + 2);
+  assert.equal(preempted.outcome, 'applied');
+  assert.deepEqual(preempted.effects, [{ kind: 'suspend-action' }]);
+  assert.equal(preempted.state.pendingResume?.suspendable, true);
+  assert.deepEqual(preempted.state.pendingResume?.overrides, ['combat', 'flee']);
+
+  const resumed = reduce(preempted.state, { kind: 'reflex-done', name: 'combat' }, NOW + 3);
+  assert.equal(resumed.state.body?.by, 'model');
+  assert.equal(resumed.state.body?.suspendable, true);
+  assert.deepEqual(resumed.state.body?.overrides, ['combat', 'flee']);
+  assert.deepEqual(resumed.effects, [{ kind: 'resume', tool: 'RunScript', args: { code: 'x' } }]);
+});
+
+test('覆盖只写在模型动作上：空闲或被反射占用时拒绝', () => {
+  const idle = reduce(initialState(), { kind: 'overrides', names: ['combat'] }, NOW);
+  assert.equal(idle.outcome, 'rejected');
+  assert.equal(idle.state.body, null);
+
+  const reflex = reduce(initialState(), { kind: 'claim-reflex', name: 'flee', priority: 35 }, NOW).state;
+  const rejected = reduce(reflex, { kind: 'overrides', names: ['combat'] }, NOW + 1);
+  assert.equal(rejected.outcome, 'rejected');
+  assert.equal(rejected.state.body?.overrides, undefined);
+});
+
+test('Stop 清掉模型动作上的覆盖声明', () => {
+  const claimed = reduce(
+    initialState(),
+    { kind: 'claim-model', tool: 'RunScript', args: {}, resumable: true, suspendable: true },
+    NOW,
+  ).state;
+  const overridden = reduce(claimed, { kind: 'overrides', names: ['eat'] }, NOW + 1).state;
+  const stopped = reduce(overridden, { kind: 'stop' }, NOW + 2);
+  assert.equal(stopped.state.body, null);
+  assert.equal(stopped.state.pendingResume, null);
 });

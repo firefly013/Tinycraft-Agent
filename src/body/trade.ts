@@ -15,6 +15,7 @@ import {
   normalizeItemName,
   resolveItem,
 } from './items.ts';
+import { navigatorFor } from './navigator.ts';
 import { pickupDrops } from './pickup.ts';
 
 export interface TradeCheckpoint {
@@ -204,10 +205,6 @@ export async function tradeWithPiglin(
 }
 
 export async function stopTradeWithPiglin(bot: any, checkpoint?: TradeCheckpoint): Promise<string> {
-  try {
-    bot.pathfinder?.stop?.();
-  } catch {
-    // 没寻路就算了。
-  }
+  navigatorFor(bot).stop();
   return `TradeWithPiglin 已停手：已交易 ${checkpoint?.barters ?? 0} 次，拿到 ${checkpoint?.got ?? 0} 个 ${checkpoint?.target ?? DEFAULT_TARGET}`;
 }

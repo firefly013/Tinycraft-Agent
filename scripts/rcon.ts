@@ -33,7 +33,7 @@ export function rconCommand(command: string, options: RconOptions = {}): Promise
     };
     socket.on('connect', () => socket.write(packet(nextId++, 3, password)));
     socket.on('data', (chunk) => {
-      buffer = Buffer.concat([buffer, chunk]);
+      buffer = Buffer.concat([buffer, typeof chunk === 'string' ? Buffer.from(chunk) : chunk]);
       while (buffer.length >= 4) {
         const length = buffer.readInt32LE(0);
         if (buffer.length < 4 + length) break;

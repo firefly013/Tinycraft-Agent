@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import { MemoryStorage } from '@earendil-works/pi-durable';
+import { CompactionTask, MemoryStorage, UsageDoc, hook } from '@earendil-works/pi-durable';
 import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import { openRuntime } from '../src/agent/runtime.ts';
@@ -180,5 +180,147 @@ test('端到端：模型调工具 → 控制面 → 身体 → 结果回模型 �
   }
   assert.equal(faux.state.callCount, 2);
   assert.match(runner.describe(), /body=idle/);
+  await runtime.close();
+});
+
+test('压缩设置确实接入会话：小窗口触发自定义摘要并保留摘要；COMPACT=off 关闭压缩', async () => {
+  const run = async (compaction: { enabled: boolean }) => {
+    const faux = fauxProvider({ models: [{ id: 'faux-small', contextWindow: 1_000, maxTokens: 200 }] });
+    const models = createModels();
+    models.setProvider(faux.provider);
+    let compacted = false;
+    const runtime = await openRuntime({
+      models,
+      model: { provider: 'faux', modelId: 'faux-small' },
+      storage: new MemoryStorage(),
+      systemPrompt: () => '你是机器人。',
+      compaction: { enabled: compaction.enabled, reserveTokens: 200, keepRecentTokens: 100, backgroundTokens: 0 },
+      hooks: [
+        hook(CompactionTask, {
+          beforeCompact: () => {
+            compacted = true;
+            return undefined;
+          },
+        }),
+      ],
+    });
+    const seen: string[] = [];
+    faux.setResponses([
+      fauxAssistantMessage('第一轮完成'),
+      fauxAssistantMessage('SUMMARY-MARKER'),
+      (context) => {
+        seen.push(JSON.stringify(context.messages));
+        return fauxAssistantMessage('第二轮完成');
+      },
+    ]);
+    await (
+      await runtime.conversation.submit({ type: 'input', content: '第一句' }, BACKGROUND_CONTEXT)
+    ).wait(BACKGROUND_CONTEXT);
+    await (
+      await runtime.conversation.submit({ type: 'input', content: '长'.repeat(4000) }, BACKGROUND_CONTEXT)
+    ).wait(BACKGROUND_CONTEXT);
+    const usage = await runtime.harness.snapshot(UsageDoc, runtime.conversation.id, BACKGROUND_CONTEXT);
+    await runtime.close();
+    return { compacted, seen, calls: faux.state.callCount, usage };
+  };
+
+  const on = await run({ enabled: true });
+  assert.equal(on.compacted, true, '压缩设置生效并触发压缩');
+  assert.equal(on.calls, 3, '摘要模型调用一次 + 两轮正常回答');
+  assert.match(on.seen[0] ?? '', /SUMMARY-MARKER/, '摘要进入后续模型上下文');
+  assert.ok(on.usage?.models['faux/faux-small'] != null, '摘要用量记入会话用量账本');
+
+  const off = await run({ enabled: false });
+  assert.equal(off.compacted, false, 'COMPACT=off 关闭压缩');
+  assert.equal(off.calls, 2);
+});
+
+test('压缩摘要失败：返回拒绝、上报错误且不回落内置截断摘要器', async () => {
+  const faux = fauxProvider({ models: [{ id: 'faux-small', contextWindow: 1_000, maxTokens: 200 }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const errors: string[] = [];
+  const runtime = await openRuntime({
+    models,
+    model: { provider: 'faux', modelId: 'faux-small' },
+    storage: new MemoryStorage(),
+    systemPrompt: () => '你是机器人。',
+    compaction: { enabled: true, reserveTokens: 200, keepRecentTokens: 100, backgroundTokens: 0 },
+    onCompactionError: (error) => errors.push(error.message),
+  });
+  let seen = '';
+  faux.setResponses([
+    fauxAssistantMessage('第一轮完成'),
+    fauxAssistantMessage('半截摘要', { stopReason: 'length' }),
+    (context) => {
+      seen = JSON.stringify(context.messages);
+      return fauxAssistantMessage('第二轮完成');
+    },
+  ]);
+  await (
+    await runtime.conversation.submit({ type: 'input', content: '第一句' }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
+  await (
+    await runtime.conversation.submit({ type: 'input', content: '长'.repeat(4000) }, BACKGROUND_CONTEXT)
+  ).wait(BACKGROUND_CONTEXT);
+  await runtime.close();
+  assert.equal(errors.length, 1);
+  assert.match(errors[0] ?? '', /上限|不完整/);
+  assert.ok(!seen.includes('The conversation history before this point was compacted'), '没有落半截摘要');
+  assert.ok(seen.includes('第一轮完成'), '压缩被拒绝后原上下文保持原样');
+});
+
+test('桥接：写入不唤醒；唤醒用继续运行且事件文本只出现一次', async () => {
+  const { runtime, faux } = await setup();
+  const deps = createIntakeDeps(runtime.conversation);
+  let seen = '';
+  faux.setResponses([
+    (context) => {
+      seen = JSON.stringify(context.messages);
+      return fauxAssistantMessage('收到');
+    },
+  ]);
+  await deps.write([], '事件甲');
+  assert.equal(faux.state.callCount, 0, '写入本身不唤醒模型');
+  const attempt = await deps.wake();
+  assert.equal(attempt?.started, true);
+  assert.equal(await attempt?.settled, 'done');
+  assert.equal(faux.state.callCount, 1);
+  assert.equal((seen.match(/事件甲/g) ?? []).length, 1, '事件只出现一次');
+  await runtime.close();
+});
+
+test('桥接：会话忙时唤醒等待空闲；空闲后重试可看到排队写入的事件', async () => {
+  const { runtime, faux } = await setup();
+  const deps = createIntakeDeps(runtime.conversation);
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  faux.setResponses([
+    async () => {
+      await gate;
+      return fauxAssistantMessage('忙完了');
+    },
+    (context) => {
+      const text = JSON.stringify(context.messages);
+      assert.equal((text.match(/事件乙/g) ?? []).length, 1);
+      return fauxAssistantMessage('看到了');
+    },
+  ]);
+  const running = await runtime.conversation.submit({ type: 'input', content: '第一轮' }, BACKGROUND_CONTEXT);
+  const writePromise = deps.write([], '事件乙');
+  await Promise.race([
+    writePromise,
+    new Promise<void>((_, reject) => setTimeout(() => reject(new Error('写入在请求进行中被阻塞')), 500)),
+  ]);
+  const attempt = await deps.wake();
+  assert.equal(attempt?.started, false, '会话忙时不强行继续运行');
+  release();
+  await running.wait(BACKGROUND_CONTEXT);
+  assert.equal(await attempt?.settled, 'idle');
+  const second = await deps.wake();
+  assert.equal(second?.started, true);
+  assert.equal(await second?.settled, 'done');
   await runtime.close();
 });

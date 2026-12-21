@@ -16,10 +16,10 @@ export interface LiveBody {
   health: number | null;
   food: number | null;
   saturation: number | null;
-  oxygen: number | null;
+  /** 当前是否在水里（这个版本的氧气数值不可用，只报告这个事实）。 */
+  inWater: boolean | null;
   xpLevel: number | null;
   xpProgress: number | null;
-  pose: string | null;
   onGround: boolean | null;
   /** 药水效果，形如 `strength II 45s`；空数组=身上没有任何效果。 */
   effects: string[];
@@ -95,7 +95,6 @@ export interface LivePosition {
   yaw: number | null;
   pitch: number | null;
   dimension: string | null;
-  biome: string | null;
   /** 水平速度（格/秒，粗估）；站着不动是 0。 */
   speed: number | null;
 }
@@ -428,7 +427,7 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
       `饱食 ${fmt(b.food)}/20`,
       `饱和度 ${fmt(b.saturation)}`,
       `经验 ${fmt(b.xpLevel)}`,
-      `姿势 ${b.pose ?? UNKNOWN}`,
+      b.inWater == null ? '在水?' : b.inWater ? '在水里' : '不在水里',
       b.onGround == null ? '着地?' : b.onGround ? '着地' : '悬空',
       b.effects.length > 0 ? `效果 ${b.effects.join('、')}` : '无效果',
       `战力 ${s.selfPower}`,
@@ -459,7 +458,7 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
     const speed = p.speed == null ? UNKNOWN : fmt(p.speed);
     return [
       `位置：(${fmt(p.x)}, ${fmt(p.y)}, ${fmt(p.z)})，朝向 ${yaw}°/${pitch}°，速度 ${speed} 格/秒，` +
-        `${dimensionName(p.dimension)}，${p.biome ?? UNKNOWN}`,
+        `${dimensionName(p.dimension)}`,
     ];
   },
   environment: (s) => {

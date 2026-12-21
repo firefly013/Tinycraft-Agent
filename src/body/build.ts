@@ -323,7 +323,7 @@ async function runPlacePlan(
     if (current != null) record(step, current);
     try {
       if (step.clear) await ops.dig(step);
-      await ops.reach(step);
+      await ops.reach(step, context);
       // 走到位再拿物品：pathfinder 移动时会换手持槽，先装备会被它覆盖。
       await ops.equip(step.item);
       await ops.place(step, step.state);
@@ -461,7 +461,7 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
             if (current != null && alreadyThere(current, record.state)) continue;
             if (current != null && !isAirState(current)) await ops.dig(record);
             await ops.equip(itemForState(record.state));
-            await ops.reach(record);
+            await ops.reach(record, context);
             await ops.place(record, record.state);
           }
           restored += 1;

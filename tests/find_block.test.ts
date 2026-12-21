@@ -49,3 +49,41 @@ test('minecraft: 前缀名与不带前缀回执一致', () => {
   const bot = makeBot([{ x: 10, y: 64, z: 0 }]);
   assert.equal(describeFindBlock(bot, 'minecraft:nether_bricks', 32), describeFindBlock(bot, 'nether_bricks', 32));
 });
+
+test('loaded 扫描：传给 blockAt/getBlockStateId 的坐标必须是 Vec3（mineflayer 会调 pos.floored）', async () => {
+  const { nearestBlocksLoaded } = await import('../src/body/ores.ts');
+  const logId = 20;
+  const logState = 100;
+  const logPos = { x: 85, y: 3, z: 3 };
+  const bot: any = {
+    registry: {
+      blocksByName: { oak_log: { id: logId } },
+      blocksByStateId: { [logState]: { id: logId }, 0: { id: 0 } },
+    },
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    game: { minY: 0 },
+    world: {
+      getColumns: () => [
+        {
+          chunkX: 5,
+          chunkZ: 0,
+          column: {
+            sections: [{ palette: [logState] }],
+            getBlockStateId: (pos: any) => {
+              if (typeof pos.floored !== 'function') throw new TypeError('pos.floored is not a function');
+              return pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z ? logState : 0;
+            },
+          },
+        },
+      ],
+    },
+    blockAt: (pos: any) => {
+      if (typeof pos.floored !== 'function') throw new TypeError('pos.floored is not a function');
+      return pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z ? { name: 'oak_log', position: pos } : null;
+    },
+  };
+
+  const blocks = nearestBlocksLoaded(bot, 'oak_log', 1);
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].name, 'oak_log');
+});

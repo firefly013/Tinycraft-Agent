@@ -149,6 +149,11 @@ const DECLARATIONS: readonly Declaration[] = [
     },
   },
   {
+    name: 'RunScript',
+    action: true,
+    params: { code: { type: 'string' }, timeoutSeconds: { type: 'int', min: 1 } },
+  },
+  {
     name: 'findBlock',
     action: false,
     // 边界含两端；缺省 64 与原 bot.ts 钳位默认一致。方块名归一化唯一真源在身体 locateBlock。
@@ -237,7 +242,71 @@ const DECLARATIONS: readonly Declaration[] = [
   },
 ];
 
-/** 把 prompts.ts 里的文字贴到结构上。 */
+const PARAM_TYPE_TEXT: Readonly<Record<string, string>> = {
+  string: '字符串',
+  int: '整数',
+  float: '数字',
+  boolean: '布尔',
+  array: '数组',
+};
+
+/** 单个参数的紧凑类型/约束说明：类型、必填/可选、默认值、范围、枚举、数组元素。 */
+function paramConstraint(
+  param: NonNullable<ToolDeclaration['params']>[string],
+  description: string | undefined,
+): string {
+  const parts: string[] = [PARAM_TYPE_TEXT[param.type] ?? param.type];
+  const conditionallyRequired = description?.includes('必填') === true;
+  parts.push(param.optional === true ? (conditionallyRequired ? '条件必填' : '可选') : '必填');
+  if (param.default !== undefined) parts.push(`默认 ${JSON.stringify(param.default)}`);
+  if (param.min !== undefined && param.max !== undefined) parts.push(`范围 ${param.min}–${param.max}`);
+  else if (param.min !== undefined) parts.push(`最小 ${param.min}`);
+  else if (param.max !== undefined) parts.push(`最大 ${param.max}`);
+  if (param.enum != null) parts.push(`取值 ${param.enum.join(' / ')}`);
+  if (param.type === 'array' && param.items != null)
+    parts.push(`元素 ${PARAM_TYPE_TEXT[param.items.type] ?? param.items.type}`);
+  return parts.join('；');
+}
+
+/**
+ * RunScript 的「动作函数」章节由 catalog 声明 + prompts.ts 文案生成：
+ * 新加动作或参数只改声明与 prompts，RunScript 的模型可见参考自动跟上，不另写一份副本。
+ */
+function renderScriptActionReference(): string {
+  const lines: string[] = [];
+  for (const declaration of DECLARATIONS) {
+    if (declaration.name === 'RunScript' || declaration.action !== true) continue;
+    const text = TOOL_TEXT[declaration.name];
+    if (text == null) throw new Error(`工具 ${declaration.name} 缺提示词（src/prompts.ts）`);
+    const params = declaration.params ?? {};
+    const paramNames = Object.keys(params).filter((key) => key !== 'descriptions');
+    const signature =
+      paramNames.length === 0
+        ? '()'
+        : `({ ${paramNames.map((key) => `${key}${params[key]?.optional === true ? '?' : ''}`).join(', ')} })`;
+    lines.push(`### await ${declaration.name}${signature} → Promise<string>`);
+    lines.push(text.description);
+    if (declaration.name === 'BuildAt' || declaration.name === 'UndoBuild') {
+      lines.push('（仅当配置了建筑工具时可用。）');
+    }
+    for (const key of paramNames) {
+      const param = params[key];
+      if (param == null) continue;
+      const rawDescription = text.params?.[key];
+      const description =
+        rawDescription != null && param.optional === true && rawDescription.startsWith('可选；')
+          ? rawDescription.slice('可选；'.length)
+          : rawDescription;
+      lines.push(
+        `- \`${key}\`（${paramConstraint(param, rawDescription)}）${description == null ? '' : `：${description}`}`,
+      );
+    }
+    lines.push('');
+  }
+  return lines.join('\n').trimEnd();
+}
+
+/** 把 prompts.ts 里的文字贴到结构上；RunScript 的 `{{SCRIPT_ACTIONS}}` 由声明生成的动作参考替换。 */
 function withText(declaration: Declaration): ToolDeclaration {
   const text = TOOL_TEXT[declaration.name];
   if (text == null) throw new Error(`工具 ${declaration.name} 缺提示词（src/prompts.ts）`);
@@ -250,7 +319,11 @@ function withText(declaration: Declaration): ToolDeclaration {
             text.params?.[key] == null ? param : { ...param, description: text.params[key] },
           ]),
         );
-  return { ...declaration, description: text.description, ...(params == null ? {} : { params }) };
+  const description =
+    declaration.name === 'RunScript'
+      ? text.description.replace('{{SCRIPT_ACTIONS}}', renderScriptActionReference())
+      : text.description;
+  return { ...declaration, description, ...(params == null ? {} : { params }) };
 }
 
 /** 所有模型可见工具都必须带这个参数：解释这一次调用是为了干什么。 */

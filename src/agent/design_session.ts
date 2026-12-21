@@ -15,8 +15,10 @@ import type { HookRegistration, ModelRef, ToolRegistration } from '@earendil-wor
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
 import type { BuildSummary, McBuild } from '../body/mcbuild.ts';
 import { listBlueprints } from './blueprints.ts';
+import type { CompactionSettings } from '@earendil-works/pi-durable';
 import { UNLIMITED_OUTPUT } from '../shared/output.ts';
 import type { BuildDelivery, DesignInput, DesignSession } from './architect.ts';
+import { resolveCompactionSettings } from './compaction.ts';
 import { openRuntime } from './runtime.ts';
 
 /** 一次设计会话的装配依赖；`workspaceRoot` 是工具路径检查的边界。 */
@@ -34,6 +36,10 @@ export interface DesignSessionDeps {
   mcBuild: McBuild;
   mc: () => string | null;
   hooks?: readonly HookRegistration[];
+  /** 上下文压缩设置；不给按本会话模型窗口推导。 */
+  compaction?: CompactionSettings;
+  /** 压缩摘要失败上报出口；不给写控制台错误。 */
+  onCompactionError?: (error: Error) => void;
 }
 
 /** 单张图片进上下文的硬上限；超过就只回一句错误，避免把模型请求撑爆。 */
@@ -295,6 +301,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
       else input.signal.addEventListener('abort', abort, { once: true });
 
       try {
+        const modelInfo = deps.models.getModel(deps.model.provider, deps.model.modelId);
         runtime = await openRuntime({
           models: deps.models,
           model: deps.model,
@@ -303,6 +310,8 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
           systemPrompt: () => architectPrompt(vision),
           tools: fullTools,
           hooks: deps.hooks ?? [],
+          compaction: deps.compaction ?? resolveCompactionSettings(modelInfo?.contextWindow),
+          ...(deps.onCompactionError == null ? {} : { onCompactionError: deps.onCompactionError }),
           name: `architect:${deps.sessionId}`,
         });
         // 进程异常退出会留下 running 任务；重开同一会话时先清理陈旧忙碌状态。

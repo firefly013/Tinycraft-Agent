@@ -12,6 +12,8 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import { splitChatText, startBaseline, withToolChoice } from '../src/agent/bot.ts';
 import type { Baseline, BuildingBridge } from '../src/agent/bot.ts';
+import { startupKickoff } from '../src/agent/goal.ts';
+import type { ReflexSpec } from '../src/core/reflex.ts';
 
 class FakeBody {
   calls: Array<{ name: string; args: Record<string, unknown> }> = [];
@@ -36,6 +38,7 @@ class FakeBody {
 async function setup(
   storage: Storage = new MemoryStorage(),
   building?: BuildingBridge,
+  reflexes?: readonly ReflexSpec[],
 ): Promise<{
   faux: ReturnType<typeof fauxProvider>;
   body: FakeBody;
@@ -59,11 +62,20 @@ async function setup(
       goal,
       say: (text) => said.push(text),
       ...(building == null ? {} : { building }),
+      ...(reflexes == null ? {} : { reflexes }),
     });
   return { faux, body, said, goal, start };
 }
 
 const idle = (baseline: Baseline): Promise<void> => baseline.conversation.waitForIdle(BACKGROUND_CONTEXT);
+
+const waitFor = async (check: () => boolean, timeoutMs = 2000): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (!check()) {
+    if (Date.now() > deadline) throw new Error('waitFor 超时');
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+};
 
 test('完整装配：模型调工具 → 身体 → 结果回模型 → 第二轮回答', async () => {
   const { faux, body, start } = await setup();
@@ -80,6 +92,7 @@ test('完整装配：模型调工具 → 身体 → 结果回模型 → 第二�
   ]);
 
   await baseline.kick('挖一块石头');
+  await waitFor(() => faux.state.callCount === 2);
   await idle(baseline);
 
   assert.equal(body.calls.length, 1);
@@ -263,7 +276,7 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
   };
   const { start } = await setup(new MemoryStorage(), building);
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 29);
+  assert.equal(baseline.toolNames.length, 30);
   assert.match(await baseline.runner.toolText('DesignBuild', { brief: '小塔', descriptions: '设计小塔' }), /session-1/);
   assert.deepEqual(calls, ['小塔:-']);
   assert.match(
@@ -298,8 +311,83 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
 test('建筑：没配置 mc-build 时，8 个建筑工具不出现在工具表里', async () => {
   const { start } = await setup();
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 21);
+  assert.equal(baseline.toolNames.length, 22);
   assert.ok(!baseline.toolNames.includes('DesignBuild'));
   assert.ok(!baseline.toolNames.includes('BuildAt'));
+  await baseline.close();
+});
+
+test('启动消息：已有会话历史时不再重复注入完整初始目标', () => {
+  assert.equal(
+    startupKickoff({ initMessage: '目标：挖钻石', resumed: false }),
+    '目标：挖钻石',
+    '首次启动仍注入完整目标',
+  );
+  assert.equal(
+    startupKickoff({ initMessage: '目标：挖钻石', resumed: true }),
+    '继续当前目标。',
+    '重启只发短唤醒，完整目标已在历史里',
+  );
+  assert.equal(
+    startupKickoff({ initMessage: '目标：挖钻石', resumed: true, rollbackNotice: '上一版被回滚了' }),
+    '上一版被回滚了',
+    '回滚通知本身就是唤醒消息，不叠短唤醒也不重发目标',
+  );
+  assert.equal(
+    startupKickoff({ initMessage: '目标：挖钻石', resumed: false, rollbackNotice: '上一版被回滚了' }),
+    '上一版被回滚了\n\n目标：挖钻石',
+  );
+});
+
+test('hasHistory：同一会话重启后为真', async () => {
+  const dbPath = join(tmpdir(), `baseline-history-${process.pid}-${Date.now()}.db`);
+  try {
+    const first = await setup(await openNodeSqliteStorage(dbPath));
+    const one = await first.start();
+    assert.equal(one.hasHistory, false, '新会话还没有历史');
+    first.faux.setResponses([fauxAssistantMessage('收到')]);
+    await one.kick('开始');
+    await idle(one);
+    await one.close();
+
+    const second = await setup(await openNodeSqliteStorage(dbPath));
+    const two = await second.start();
+    assert.equal(two.hasHistory, true, '重启后会话已有历史');
+    await two.close();
+  } finally {
+    for (const suffix of ['', '-wal', '-shm']) rmSync(`${dbPath}${suffix}`, { force: true });
+  }
+});
+
+test('用户输入触发的运行失败结束后清活跃：反射抢占不再多余 abort', async () => {
+  const { faux, start } = await setup(undefined, undefined, [
+    { name: 'combat', priority: 30, interruptible: true, types: ['hostile'] },
+  ]);
+  const baseline = await start();
+  let aborts = 0;
+  const conversation = baseline.conversation as unknown as {
+    abort: (...args: unknown[]) => Promise<void>;
+  };
+  const original = conversation.abort.bind(conversation);
+  conversation.abort = async (...args: unknown[]): Promise<void> => {
+    aborts += 1;
+    return original(...args);
+  };
+  faux.setResponses([fauxAssistantMessage('', { stopReason: 'error', errorMessage: 'boom' })]);
+  await baseline.kick('失败一次');
+  await idle(baseline);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  baseline.runner.notify({
+    type: 'hostile',
+    phase: 'enter',
+    kind: 'World',
+    level: 5,
+    silent: true,
+    payload: {},
+    text: '干扰',
+    ts: 0,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(aborts, 0, '失败运行落定后不应残留活跃标志');
   await baseline.close();
 });

@@ -107,7 +107,7 @@ export interface BaselineOptions {
   logger?: Logger;
   /** 交给模型的工具名子集（小模型/精简模式）；不给就是全部 CATALOG。 */
   tools?: readonly string[];
-  /** 上下文压缩策略；不给用 pi-durable 默认。 */
+  /** 上下文压缩策略；不给按模型窗口推导。 */
   compaction?: CompactionSettings;
   /** 每轮强制模型调用工具（required）；默认 auto。小模型靠这个不再"只回文字"。 */
   toolChoice?: 'auto' | 'required';
@@ -135,6 +135,8 @@ export interface Baseline {
   conversation: Conversation;
   /** 真正交给模型注册表的工具名；用于自检与测试。 */
   toolNames: readonly string[];
+  /** 会话里是否已有模型可见的历史（用于重启时不重复注入完整初始目标）。 */
+  readonly hasHistory: boolean;
   /** 起一轮：发一条用户消息。 */
   kick(content: string): Promise<void>;
   close(): Promise<void>;
@@ -151,16 +153,21 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
   if (options.reflexes != null) assertUniquePriorities(options.reflexes);
   let runner: Runner | null = null;
 
-  // 请求标志：整流只看 provider 请求是否在飞。
-  //   一次 assistant 响应结束（afterResponse）就是投递边界；
-  //   不能挂 afterRun——工具连招可以让一个 run 持续很久，L3 会永远攒着。
+  // 请求生命周期：beforeRequest/afterResponse 推进已读唤醒并记录运行活跃；
+  // afterRun 在运行正常结束（answer/terminate）后清除活跃，运行中的本地工具间隙仍算活跃。
   const requestHooks = hook(GenerationTask, {
     beforeRequest: () => {
       runner?.requestStarted();
       return undefined;
     },
-    afterResponse: () => {
-      runner?.requestFinished();
+    afterResponse: (message) => {
+      runner?.requestFinished(
+        !(message.stopReason === 'error' || message.stopReason === 'aborted' || message.errorMessage != null),
+      );
+      return undefined;
+    },
+    afterRun: () => {
+      runner?.runEnded();
       return undefined;
     },
   });
@@ -225,6 +232,9 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.body.captureBase64 == null ? {} : { image: options.body.captureBase64 }),
     tools,
     ...(options.compaction == null ? {} : { compaction: options.compaction }),
+    ...(options.logger == null
+      ? {}
+      : { onCompactionError: (error: Error) => options.logger!.with('compact').error({ error: error.message }) }),
     hooks: [
       requestHooks,
       toolChoiceHook,
@@ -254,6 +264,8 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
   // 从文档里恢复目标：重启后模型还记得自己要干什么。
   const saved = await runtime.harness.snapshot(GoalDoc, runtime.conversation.id, BACKGROUND_CONTEXT);
   if (saved != null && saved.goal != null) options.goal.value = saved.goal;
+  const contextView = await runtime.conversation.context(BACKGROUND_CONTEXT);
+  const hasHistory = contextView.messages.some((message) => message.role !== 'system');
 
   const bodyReflex = options.body.reflex;
   const runReflex = bodyReflex == null ? undefined : (name: string, signal: AbortSignal) => bodyReflex(name, signal);
@@ -316,8 +328,17 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     runner,
     conversation: runtime.conversation,
     toolNames: tools.map((tool) => tool.name),
+    hasHistory,
     kick: async (content) => {
-      await runtime.conversation.submit({ type: 'input', content, whenBusy: 'steer' }, BACKGROUND_CONTEXT);
+      const submission = await runtime.conversation.submit(
+        { type: 'input', content, whenBusy: 'steer' },
+        BACKGROUND_CONTEXT,
+      );
+      // 输入触发的运行同样在落定后清活跃（包括 model_error 等不会触发 afterRun 的失败结束）。
+      void submission.wait(BACKGROUND_CONTEXT).then(
+        () => runner?.runEnded(),
+        () => runner?.runEnded(),
+      );
     },
     close: () => runtime.close(),
   };

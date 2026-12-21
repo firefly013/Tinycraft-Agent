@@ -24,19 +24,27 @@ const TOOLS: readonly ToolDeclaration[] = [
     params: { x: { type: 'int' }, y: { type: 'int' }, z: { type: 'int' } },
   },
   { name: 'attack', description: '打实体', action: true, params: { entityId: { type: 'int' } } },
+  { name: 'RunScript', description: '跑脚本', action: true, params: { code: { type: 'string' } } },
 ];
 
 const COMBAT: ReflexSpec = { name: 'combat', priority: 30, interruptible: true, types: ['hostile'] };
 const FALL: ReflexSpec = { name: 'landing_water', priority: 100, interruptible: false, types: ['fall'] };
 
 /** 夹具事件默认是反射触发事件（enter）；不触发反射的事件用字面量构造。 */
-const event = (type: string, level: 2 | 3 | 4 | 5 = 5): LogEvent => ({
+const event = (
+  type: string,
+  level: 2 | 3 | 4 | 5 = 5,
+  text = type,
+  extra: Partial<Pick<LogEvent, 'phase' | 'key' | 'kind' | 'silent'>> = {},
+): LogEvent => ({
   type,
-  phase: 'enter',
-  kind: 'World',
+  phase: extra.phase ?? 'enter',
+  ...(extra.key == null ? {} : { key: extra.key }),
+  kind: extra.kind ?? 'World',
   level,
   payload: {},
-  text: type,
+  text,
+  ...(extra.silent === true ? { silent: true } : {}),
   ts: 0,
 });
 
@@ -52,6 +60,11 @@ class FakeBody implements Body {
   /** 清理钩子收到的每个 context（断言清理来源标记用）。 */
   stopContexts: ActionContext[] = [];
   stopText = '';
+  suspendable = new Set<string>();
+  suspendCalls = 0;
+  resumes: Array<{ name: string; args: Record<string, unknown>; checkpoint: unknown }> = [];
+  timeoutOverrides = new Map<string, number | null>();
+  timeoutArgs = new Map<string, Record<string, unknown>>();
   private context: ActionContext | null = null;
   private pending: { resolve: (value: { text: string }) => void; reject: (error: Error) => void } | null = null;
 
@@ -65,12 +78,48 @@ class FakeBody implements Body {
     return this.resumable.has(name);
   }
 
+  canSuspend(name: string): boolean {
+    return this.suspendable.has(name);
+  }
+
+  async suspend(_name: string, _args: Record<string, unknown>, _context: ActionContext): Promise<void> {
+    this.suspendCalls += 1;
+    const pending = this.pending;
+    this.pending = null;
+    pending?.resolve({ text: '（已挂起）' });
+  }
+
+  actionTimeoutMs(name: string, args: Record<string, unknown>): number | null | undefined {
+    this.timeoutArgs.set(name, args);
+    return this.timeoutOverrides.get(name);
+  }
+
+  setOverrides(names: readonly string[]): void {
+    this.context?.overrides?.(names);
+  }
+
   async resume(
     name: string,
     args: Record<string, unknown>,
     context: ActionContext,
     checkpoint: unknown,
   ): Promise<string> {
+    if (this.suspendable.has(name)) {
+      this.resumes.push({ name, args, checkpoint });
+      this.context = context;
+      this.contexts.push(context);
+      return new Promise<{ text: string }>((resolve, reject) => {
+        this.pending = { resolve, reject };
+        context.signal.addEventListener(
+          'abort',
+          () => {
+            this.cancels += 1;
+            reject(new Error('aborted'));
+          },
+          { once: true },
+        );
+      }).then((result) => result.text);
+    }
     const result = await this.execute(name, args, context, checkpoint);
     return result.text;
   }
@@ -116,17 +165,18 @@ function harness(
     onReflexBlocked?: (spec: ReflexSpec, reason: string) => void;
     tools?: readonly ToolDeclaration[];
   } = {},
-): { runner: Runner; body: FakeBody; submits: string[]; writes: string[]; aborts: () => number } {
+): { runner: Runner; body: FakeBody; writes: string[]; wakes: () => number; aborts: () => number } {
   const body = new FakeBody();
-  const submits: string[] = [];
   const writes: string[] = [];
+  let wakes = 0;
   let aborts = 0;
   const deps: IntakeDeps = {
-    submit: async (text) => {
-      submits.push(text);
-    },
     write: async (_events, text) => {
       writes.push(text);
+    },
+    wake: async () => {
+      wakes += 1;
+      return { started: true, settled: Promise.resolve('done') };
     },
     abort: async () => {
       aborts += 1;
@@ -143,7 +193,7 @@ function harness(
     ...(options.onReflexBlocked == null ? {} : { onReflexBlocked: options.onReflexBlocked }),
     now: () => 1000,
   });
-  return { runner, body, submits, writes, aborts: () => aborts };
+  return { runner, body, writes, wakes: () => wakes, aborts: () => aborts };
 }
 
 const tick = async (): Promise<void> => {
@@ -163,7 +213,7 @@ test('每条进入装配线的事件都过 onEventLog（B7：tool.done 曾绕过
   const h = harness({ onEventLog: (event) => logged.push(event) });
   await h.runner.toolText('mineBlock', { x: 1, y: 2, z: 3 });
   h.body.finish('挖了一格');
-  await waitFor(() => h.submits.some((line) => line.includes('挖了一格')));
+  await waitFor(() => h.writes.some((line) => line.includes('挖了一格')));
   assert.ok(
     logged.some((event) => event.type === 'tool.done'),
     'tool.done 必须落日志：它是长动作唯一的结果来源',
@@ -191,9 +241,9 @@ test('动作工具统一立刻 accepted；完成以 L3 Tool 事件回来', async
   assert.equal(h.body.calls.length, 1);
   assert.equal(h.body.contexts[0]?.origin, 'model', '模型来源的动作必须带 origin=model，观察守卫据此作用');
   h.body.finish('挖掉了石头');
-  await waitFor(() => h.submits.length === 1);
-  assert.match(h.submits[0] ?? '', /mineBlock 完成/);
-  assert.match(h.submits[0] ?? '', /挖掉了石头/);
+  await waitFor(() => h.writes.length === 1);
+  assert.match(h.writes[0] ?? '', /mineBlock 完成/);
+  assert.match(h.writes[0] ?? '', /挖掉了石头/);
 });
 
 test('currentAction()：空闲返回 null；占用时返回 {name, by, startedAt}——忙闲由结构判定，不再解析展示文本', async () => {
@@ -223,7 +273,7 @@ test('accepted / 被自己的动作挡住：结束本轮；参数错误不结束
   assert.equal(bad.terminate, undefined, '参数错误：模型现在就要改');
 });
 
-test('身体被反射占着：busy 不结束本轮（模型要能决定 Stop 或先说话）', async () => {
+test('身体被反射占着：busy 结束本轮并登记反射结束后的唤醒', async () => {
   let release = (): void => {};
   const h = harness({
     runReflex: async () => {
@@ -236,9 +286,12 @@ test('身体被反射占着：busy 不结束本轮（模型要能决定 Stop 或
   await waitFor(() => h.runner.control.body?.by === 'reflex');
   const busy = await h.runner.tool('mineBlock', { x: 1, y: 2, z: 3 });
   assert.match(busy.text, /身体正忙/);
-  assert.equal(busy.terminate, undefined, '反射结束不保证有唤醒，这条信息模型现在就要用');
+  assert.equal(busy.terminate, true, '反射占用时动作被拒也结束本轮，不在原地空转');
+  assert.equal(h.wakes(), 0, '反射还没结束，不立刻唤醒');
   release();
   await h.runner.settleReflexes();
+  await h.runner.settleDelivery();
+  await waitFor(() => h.wakes() === 1);
 });
 
 test('参数不对 / 未知工具：给模型能看懂的回执', async () => {
@@ -303,7 +356,7 @@ test('静默反射接管：掐掉正在生成的那一轮，写进上下文但�
   h.runner.requestStarted(); // 模型正在生成
   h.runner.notify({ ...event('hostile'), silent: true });
   await waitFor(() => h.aborts() === 1);
-  assert.deepEqual(h.submits, [], '反射期间绝不唤醒');
+  assert.equal(h.wakes(), 0, '反射期间绝不唤醒');
   release();
   await h.runner.settleReflexes();
   await h.runner.settleDelivery();
@@ -326,7 +379,7 @@ test('静默事件但没抢到反射：不 abort 模型请求，只写记录（A
   h.runner.notify({ ...event('hostile'), silent: true }); // combat(30) 让给 landing_water(100)
   await tick();
   assert.equal(h.aborts(), 0, '没抢到就什么都不动');
-  assert.deepEqual(h.submits, [], '不唤醒');
+  assert.equal(h.wakes(), 0, '不唤醒');
   release();
   await h.runner.settleReflexes();
   await h.runner.settleDelivery();
@@ -390,7 +443,7 @@ test('静默事件：触发反射，写进上下文但不唤醒', async () => {
   await h.runner.settleReflexes();
   await h.runner.settleDelivery();
   assert.deepEqual(h.writes, ['[开始] hostile'], '静默事件写进上下文（enter 带 [开始] 前缀）');
-  assert.deepEqual(h.submits, [], '不唤醒模型');
+  assert.equal(h.wakes(), 0, '不唤醒模型');
 });
 
 test('checkpoint 策略：被抢占后从上报的进度续做，最终只报一条完成事件', async () => {
@@ -406,9 +459,9 @@ test('checkpoint 策略：被抢占后从上报的进度续做，最终只报一
   assert.deepEqual(h.body.calls[1]?.checkpoint, { got: 3 }, '续做要带上检查点');
 
   h.body.finish('收了 8 个铁');
-  await waitFor(() => h.submits.length === 1);
-  assert.match(h.submits[0] ?? '', /收了 8 个铁/);
-  assert.match(h.submits[0] ?? '', /已从断点续做/);
+  await waitFor(() => h.writes.some((line) => line.includes('收了 8 个铁')));
+  const done = h.writes.find((line) => line.includes('收了 8 个铁')) ?? '';
+  assert.match(done, /已从断点续做/);
   assert.ok(h.runner.traceLines.some((line) => line.includes('preempt')));
 });
 
@@ -419,9 +472,9 @@ test('auto 策略：被抢占后重新开始，回执不撒谎', async () => {
   await waitFor(() => h.body.calls.length === 2);
   assert.equal(h.body.calls[1]?.checkpoint, undefined);
   h.body.finish('走到了');
-  await waitFor(() => h.submits.length === 1);
-  assert.match(h.submits[0] ?? '', /走到了/);
-  assert.match(h.submits[0] ?? '', /已重新开始/);
+  await waitFor(() => h.writes.some((line) => line.includes('走到了')));
+  const done = h.writes.find((line) => line.includes('走到了')) ?? '';
+  assert.match(done, /已重新开始/);
 });
 
 test('反射优先级：高优先级反射真的打断低优先级', async () => {
@@ -465,7 +518,7 @@ test('Stop：打断动作，不产生完成事件', async () => {
   assert.equal(h.body.cancels, 1);
   assert.match(h.runner.describe(), /body=idle/);
   await h.runner.settleDelivery();
-  assert.deepEqual(h.submits, []);
+  assert.deepEqual(h.writes, []);
 });
 test('Stop 是有序停机：先等动作收手，再跑清理钩子，回执里带结果', async () => {
   const declarations: readonly ToolDeclaration[] = [
@@ -485,7 +538,7 @@ test('Stop 是有序停机：先等动作收手，再跑清理钩子，回执里
   assert.equal(h.body.cancels, 1, '清理之前动作必须已经被 abort');
   assert.match(h.runner.describe(), /body=idle/);
   await h.runner.settleDelivery();
-  assert.deepEqual(h.submits, [], '有序停机不产生完成事件');
+  assert.deepEqual(h.writes, [], '有序停机不产生完成事件');
 });
 
 test('被反射抢占不是 stop：不跑清理钩子，检查点留给续做', async () => {
@@ -502,9 +555,9 @@ test('manual 策略：被抢占后不续做，给一条明确的完成事件', a
   const h = harness();
   await h.runner.toolText('mineBlock', { x: 1, y: 2, z: 3 });
   h.runner.notify(event('hostile'));
-  await waitFor(() => h.submits.length === 1);
+  await waitFor(() => h.writes.length === 1);
   assert.equal(h.body.calls.length, 1, 'manual 策略不重新执行');
-  assert.match(h.submits[0] ?? '', /被 combat 打断，未续做/);
+  assert.match(h.writes[0] ?? '', /被 combat 打断，未续做/);
 });
 
 test('Stop 也打断正在跑的反射：身体同一时刻只有一个执行者', async () => {
@@ -532,7 +585,7 @@ test('断线：在飞动作被中止，锁释放，后续动作能继续', async
     type: 'system.disconnected',
     phase: 'point',
     kind: 'World',
-    level: 4,
+    level: 5,
     payload: {},
     text: '断线',
     ts: 0,
@@ -543,8 +596,8 @@ test('断线：在飞动作被中止，锁释放，后续动作能继续', async
   assert.match(accepted, /Accepted/);
   assert.equal(h.body.calls.length, 2, '断线后新动作必须能认领身体');
   h.body.finish('继续挖');
-  await waitFor(() => h.submits.some((line) => line.includes('继续挖')));
-  assert.ok(h.submits.some((line) => line.includes('继续挖')));
+  await waitFor(() => h.writes.some((line) => line.includes('继续挖')));
+  assert.ok(h.writes.some((line) => line.includes('继续挖')));
 });
 
 test('KillAura 抢占模型攻击：取消 → 反射收手 → 按原参数续做', async () => {
@@ -559,9 +612,9 @@ test('KillAura 抢占模型攻击：取消 → 反射收手 → 按原参数续�
   assert.equal(h.body.calls[1]?.checkpoint, undefined, '没写检查点时续做不带数据');
 
   h.body.finish('打死了僵尸');
-  await waitFor(() => h.submits.length === 1);
-  assert.match(h.submits[0] ?? '', /打死了僵尸/);
-  assert.match(h.submits[0] ?? '', /已重新开始/);
+  await waitFor(() => h.writes.some((line) => line.includes('打死了僵尸')));
+  const done = h.writes.find((line) => line.includes('打死了僵尸')) ?? '';
+  assert.match(done, /已重新开始/);
 });
 
 test('L5 事件只写记录、不唤醒', async () => {
@@ -570,7 +623,7 @@ test('L5 事件只写记录、不唤醒', async () => {
   await h.runner.settleReflexes();
   await h.runner.settleDelivery();
   assert.deepEqual(h.writes, ['[开始] hostile']);
-  assert.deepEqual(h.submits, []);
+  assert.equal(h.wakes(), 0);
 });
 
 test('本地工具走本地、不认领身体；没有本地实现的查询工具直接报错', async () => {
@@ -586,7 +639,7 @@ test('本地工具走本地、不认领身体；没有本地实现的查询工�
   const runner = new Runner({
     tools: declarations,
     body,
-    deps: { submit: async () => {}, write: async () => {}, abort: async () => {} },
+    deps: { write: async () => {}, wake: async () => {}, abort: async () => {} },
     localTools: {
       Say: (args) => `说了：${String(args.text)}`,
       Stop: () => runnerRef?.stop() ?? '没准备好',
@@ -606,8 +659,363 @@ test('工具结果超长时完整返回，不截头尾', async () => {
   const runner = new Runner({
     tools: [{ name: 'Read', description: '读全文', action: false }],
     body: { execute: async () => ({ text: 'ok' }) },
-    deps: { submit: async () => {}, write: async () => {}, abort: async () => {} },
+    deps: { write: async () => {}, wake: async () => {}, abort: async () => {} },
     localTools: { Read: () => text },
   });
   assert.equal(await runner.toolText('Read', {}), text);
+});
+
+test('模型动作执行中：世界事件只写不唤醒，玩家消息允许唤醒，动作完成再唤醒', async () => {
+  const h = harness();
+  await h.runner.toolText('mineBlock', { x: 1, y: 2, z: 3 });
+  h.runner.notify({ ...event('player.near', 3, '玩家靠近', { kind: 'World' }) });
+  await h.runner.settleDelivery();
+  await tick();
+  assert.ok(h.writes.some((line) => line.includes('玩家靠近')));
+  assert.equal(h.wakes(), 0, '世界事件在动作执行中只写记录');
+  h.runner.notify({ ...event('player.chat', 3, '你在吗', { kind: 'User' }) });
+  await h.runner.settleDelivery();
+  await waitFor(() => h.wakes() === 1);
+  assert.ok(h.writes.some((line) => line.includes('你在吗')));
+  h.body.finish('挖完了');
+  await waitFor(() => h.wakes() === 2);
+  assert.ok(h.writes.some((line) => line.includes('mineBlock 完成')));
+});
+
+test('拾取反射占用身体不中断模型生成', async () => {
+  let release = (): void => {};
+  const h = harness({
+    reflexes: [{ name: 'pickup', priority: 10, interruptible: true, yieldToModel: true, types: ['pickup'] }],
+    runReflex: async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  h.runner.requestStarted();
+  h.runner.notify({ ...event('pickup'), silent: true });
+  await waitFor(() => h.runner.control.body?.by === 'reflex');
+  await tick();
+  assert.equal(h.aborts(), 0, '让位型拾取反射不中断模型运行');
+  release();
+  await h.runner.settleReflexes();
+});
+
+test('死亡取消在飞动作与待续做动作；重生只写一次并唤醒，旧动作不续做', async () => {
+  const h = harness();
+  await h.runner.toolText('collectBlock', { type: 'iron_ore' });
+  h.body.report({ got: 2 });
+  h.runner.notify({
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '你死了',
+    ts: 0,
+  });
+  assert.match(h.runner.describe(), /body=idle/);
+  assert.equal(h.body.cancels, 1);
+  assert.equal(h.body.calls.length, 1);
+  h.runner.notify({
+    type: 'self.respawn',
+    phase: 'point',
+    kind: 'World',
+    level: 3,
+    payload: {},
+    text: '重生了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await waitFor(() => h.wakes() === 1);
+  assert.equal(h.writes.filter((line) => line.includes('重生了')).length, 1, '重生只写一次');
+  assert.equal(h.body.calls.length, 1, '旧动作不得续做');
+});
+
+test('死亡也打断被反射抢占待续做的模型动作', async () => {
+  let release = (): void => {};
+  const h = harness({
+    runReflex: async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  await h.runner.toolText('collectBlock', { type: 'iron_ore' });
+  h.body.report({ got: 1 });
+  h.runner.notify(event('hostile'));
+  await waitFor(() => h.runner.control.body?.by === 'reflex');
+  assert.ok(h.runner.describe().includes('resume=collectBlock'));
+  h.runner.notify({
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '你死了',
+    ts: 0,
+  });
+  release();
+  await h.runner.settleReflexes();
+  assert.match(h.runner.describe(), /body=idle/);
+  assert.equal(h.body.calls.length, 1, '待续做动作被死亡清掉，反射退出后不再续做');
+});
+
+test('死亡期间不唤醒；重生才一并唤醒挂起事件一次', async () => {
+  const h = harness();
+  await h.runner.toolText('collectBlock', { type: 'iron_ore' });
+  h.runner.notify(event('player.near', 3, '玩家靠近', { kind: 'World' }));
+  await h.runner.settleDelivery();
+  await tick();
+  assert.equal(h.wakes(), 0, '模型动作期间世界事件挂起');
+  h.runner.notify({
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '你死了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await tick();
+  assert.equal(h.wakes(), 0, '死亡期间不能唤醒模型');
+  h.runner.notify({
+    type: 'self.respawn',
+    phase: 'point',
+    kind: 'World',
+    level: 3,
+    payload: {},
+    text: '重生了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await waitFor(() => h.wakes() === 1);
+  assert.equal(h.wakes(), 1, '重生只唤醒一次，并带出挂起事件');
+});
+
+test('断线期间不唤醒；重连才唤醒挂起事件一次', async () => {
+  const h = harness();
+  await h.runner.toolText('collectBlock', { type: 'iron_ore' });
+  h.runner.notify(event('player.near', 3, '玩家靠近', { kind: 'World' }));
+  await h.runner.settleDelivery();
+  await tick();
+  h.runner.notify({
+    type: 'system.disconnected',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '断线',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await tick();
+  assert.equal(h.wakes(), 0, '断线期间不能唤醒模型');
+  h.runner.notify({
+    type: 'system.reconnected',
+    phase: 'point',
+    kind: 'World',
+    level: 3,
+    payload: {},
+    text: '重连回来了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await waitFor(() => h.wakes() === 1);
+  assert.equal(h.wakes(), 1);
+});
+
+test('死亡打断在飞模型运行', async () => {
+  const h = harness();
+  h.runner.requestStarted();
+  h.runner.notify({
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '你死了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  assert.equal(h.aborts(), 1);
+});
+
+test('Stop 早退路径也触发状态变化检查：挂起的唤醒在停机后释放', async () => {
+  let release = (): void => {};
+  const h = harness({
+    runReflex: async (_name, signal) => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+    },
+  });
+  h.runner.notify(event('hostile', 5, 'hostile', { silent: true }));
+  await waitFor(() => h.runner.control.body?.by === 'reflex');
+  h.runner.notify(event('player.near', 3, '玩家靠近', { kind: 'World' }));
+  await h.runner.settleDelivery();
+  await tick();
+  assert.equal(h.wakes(), 0, '反射占用期间挂起');
+  await h.runner.stop();
+  await h.runner.settleReflexes();
+  await waitFor(() => h.wakes() === 1);
+  release();
+  assert.equal(h.wakes(), 1, 'Stop 清空身体后唤醒挂起事件');
+});
+
+test('死亡后断线重连清除死亡状态，重连事件仍能唤醒挂起事件', async () => {
+  const h = harness();
+  await h.runner.toolText('collectBlock', { type: 'iron_ore' });
+  h.runner.notify(event('player.near', 3, '玩家靠近', { kind: 'World' }));
+  await h.runner.settleDelivery();
+  h.runner.notify({
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '你死了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  h.runner.notify({
+    type: 'system.disconnected',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '断线',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await tick();
+  assert.equal(h.wakes(), 0);
+  h.runner.notify({
+    type: 'system.reconnected',
+    phase: 'point',
+    kind: 'World',
+    level: 3,
+    payload: {},
+    text: '重连回来了',
+    ts: 0,
+  });
+  await h.runner.settleDelivery();
+  await waitFor(() => h.wakes() === 1);
+  assert.equal(h.wakes(), 1, '重连必须同时清除 offline 与 dead');
+});
+
+test('可挂起动作被反射抢占：挂起不取消，反射结束后恢复同一执行，只报一条完成', async () => {
+  const h = harness();
+  h.body.resumable.add('RunScript');
+  h.body.suspendable.add('RunScript');
+  await h.runner.toolText('RunScript', { code: 'x' });
+  assert.equal(h.body.calls.length, 1);
+
+  h.runner.notify(event('hostile'));
+  await waitFor(() => h.body.suspendCalls === 1);
+  assert.equal(h.body.cancels, 0, '挂起不能 abort 外层脚本');
+  await waitFor(() => h.body.resumes.length === 1);
+  assert.equal(h.body.calls.length, 1, '恢复不重新 execute 整个动作');
+  assert.match(await h.runner.describe(), /^body=model:RunScript/);
+
+  h.body.finish('脚本结果');
+  await waitFor(() => h.writes.some((line) => line.includes('脚本结果')));
+  assert.equal(h.writes.filter((line) => line.includes('RunScript 完成')).length, 1);
+  assert.ok(h.runner.traceLines.some((line) => line.includes('挂起')));
+});
+
+test('脚本覆盖声明挡住对应反射；释放后恢复；动作结束自动清空', async () => {
+  const h = harness();
+  h.body.resumable.add('RunScript');
+  h.body.suspendable.add('RunScript');
+  await h.runner.toolText('RunScript', { code: 'x' });
+  h.body.setOverrides(['combat']);
+  assert.equal(h.runner.canStartReflex('hostile'), false, '覆盖期间对应反射入口直接拒绝');
+
+  const blocked: string[] = [];
+  const h2 = harness({
+    runReflex: async () => {},
+    onReflexBlocked: (_spec, reason) => blocked.push(reason),
+  });
+  h2.body.resumable.add('RunScript');
+  h2.body.suspendable.add('RunScript');
+  await h2.runner.toolText('RunScript', { code: 'x' });
+  h2.body.setOverrides(['combat']);
+  h2.runner.notify(event('hostile'));
+  await tick();
+  assert.equal(h2.body.suspendCalls, 0, '被覆盖的反射不能抢占脚本');
+  assert.ok(
+    blocked.some((reason) => reason.includes('脚本')),
+    '拦截原因要说明是脚本声明负责',
+  );
+
+  h2.body.setOverrides([]);
+  assert.equal(h2.runner.canStartReflex('hostile'), true, '释放后反射恢复准入');
+  h2.body.finish('完了');
+  await waitFor(() => h2.writes.some((line) => line.includes('完了')));
+  assert.equal(h2.runner.canStartReflex('hostile'), true, '动作结束后不存在残留覆盖');
+});
+
+test('挂起中的脚本被死亡取消：外层信号要 abort，反射退出后不恢复', async () => {
+  let release = (): void => {};
+  const h = harness({
+    runReflex: async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    },
+  });
+  h.body.resumable.add('RunScript');
+  h.body.suspendable.add('RunScript');
+  await h.runner.toolText('RunScript', { code: 'x' });
+  h.runner.notify(event('hostile'));
+  await waitFor(() => h.body.suspendCalls === 1);
+  assert.equal(h.body.cancels, 0);
+
+  h.runner.notify({
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: {},
+    text: '你死了',
+    ts: 0,
+  });
+  assert.equal(h.body.cancels, 1, '死亡必须 abort 挂起中的脚本外层信号');
+  release();
+  await h.runner.settleReflexes();
+  assert.equal(h.body.resumes.length, 0, '待续做的脚本已被死亡清掉，不得复活');
+  assert.match(h.runner.describe(), /body=idle/);
+});
+
+test('动作硬超时按身体为该动作声明的上限计时', async () => {
+  const h = harness();
+  h.body.timeoutOverrides.set('RunScript', 10);
+  await h.runner.toolText('RunScript', { code: 'x' });
+  await waitFor(() => h.writes.some((line) => line.includes('RunScript 完成')), 1000);
+  const done = h.writes.find((line) => line.includes('RunScript 完成')) ?? '';
+  assert.match(done, /强制中止/);
+  assert.equal(h.body.cancels, 1);
+});
+
+test('反射占身且模型动作待续做时 Stop：仍要跑动作的清理钩子并带检查点', async () => {
+  const h = harness({
+    runReflex: async (_name, signal) => {
+      await new Promise<void>((resolve) => {
+        signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+    },
+  });
+  h.body.stopText = '炉子已清空';
+  await h.runner.toolText('collectBlock', { type: 'iron_ore' });
+  h.body.report({ got: 2 });
+  h.runner.notify(event('hostile'));
+  await waitFor(() => h.runner.control.body?.by === 'reflex');
+  const text = await h.runner.stop();
+  assert.match(text, /已停止 collectBlock/);
+  assert.match(text, /炉子已清空/);
+  assert.deepEqual(h.body.stopCalls, [{ name: 'collectBlock', checkpoint: { got: 2 } }]);
+  assert.match(h.runner.describe(), /body=idle/);
 });

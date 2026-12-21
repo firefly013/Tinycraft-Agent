@@ -5,33 +5,49 @@ import { CATALOG, TOOL_BY_NAME } from '../src/body/catalog.ts';
 import { TOOL_TEXT } from '../src/prompts.ts';
 import { checkArgs } from '../src/shared/tools.ts';
 
-test('工具面是 29 个，名字唯一', () => {
-  assert.equal(CATALOG.length, 29);
-  assert.equal(new Set(CATALOG.map((tool) => tool.name)).size, 29);
+test('工具面是 30 个，名字唯一', () => {
+  assert.equal(CATALOG.length, 30);
+  assert.equal(new Set(CATALOG.map((tool) => tool.name)).size, 30);
+  assert.ok(TOOL_BY_NAME.has('RunScript'));
   assert.ok(TOOL_BY_NAME.has('ReviewBuild'));
   assert.ok(TOOL_BY_NAME.has('SendToSubagent'));
   assert.ok(TOOL_BY_NAME.has('AcceptBuild'));
   assert.ok(!TOOL_BY_NAME.has('ReworkDesign'));
 });
 
-test('工具文案总量 ≤ 4000 字符（上下文预算）', () => {
+test('工具文案总量 ≤ 15000 字符（含 RunScript 标准库参考）', () => {
   let total = 0;
   for (const tool of CATALOG) {
     total += tool.description.length;
     for (const param of Object.values(tool.params ?? {})) total += param.description?.length ?? 0;
   }
-  assert.ok(total <= 4000, `工具文案 ${total} 字符，超过 4000`);
+  assert.ok(total <= 15000, `工具文案 ${total} 字符，超过 15000`);
 });
 
-test('工具说明全部来自 src/prompts.ts（改文案只改那一个文件）', () => {
+test('工具说明全部来自 src/prompts.ts（RunScript 的动作参考由 catalog 声明与 prompts 文案生成）', () => {
   for (const tool of CATALOG) {
+    if (tool.name === 'RunScript') {
+      assert.ok(
+        tool.description.startsWith(TOOL_TEXT.RunScript!.description.split('{{SCRIPT_ACTIONS}}')[0]!.trimEnd()),
+      );
+      assert.ok(!tool.description.includes('{{SCRIPT_ACTIONS}}'), '占位符必须被生成的动作参考替换');
+      assert.ok(tool.description.includes('## 动作函数'));
+      for (const action of CATALOG.filter((item) => item.action && item.name !== 'RunScript')) {
+        assert.ok(tool.description.includes(`await ${action.name}`), `RunScript 标准库参考缺少动作 ${action.name}`);
+        for (const param of Object.keys(action.params ?? {})) {
+          if (param === 'descriptions') continue;
+          assert.ok(tool.description.includes(`\`${param}\``), `RunScript 标准库参考缺少 ${action.name}.${param}`);
+        }
+      }
+      continue;
+    }
     assert.equal(tool.description, TOOL_TEXT[tool.name]?.description, `${tool.name} 的说明不在 prompts.ts`);
   }
 });
 
 test('身体原语与大脑工具分得开', () => {
   const bodyTools = CATALOG.filter((tool) => tool.action);
-  assert.equal(bodyTools.length, 19);
+  assert.equal(bodyTools.length, 20);
   const localTools = CATALOG.filter((tool) => !tool.action);
   assert.equal(localTools.length, 10);
   // 占身体的动作与本地查询分得开。
@@ -135,4 +151,16 @@ test('每个工具都有必填的 descriptions（解释这次调用干什么）'
     assert.equal(intent.optional, undefined, `${tool.name} 的 descriptions 必须必填`);
     assert.ok((intent.description ?? '').length > 0);
   }
+});
+
+test('RunScript 超时参数由模型指定且没有上限；次数限制不存在', () => {
+  const tool = TOOL_BY_NAME.get('RunScript');
+  assert.ok(tool != null);
+  assert.deepEqual(Object.keys(tool.params ?? {}).sort(), ['code', 'descriptions', 'timeoutSeconds']);
+  const ok = checkArgs(tool, { code: 'return 1;', timeoutSeconds: 100000, descriptions: '长脚本' });
+  assert.equal(ok.ok, true, 'timeoutSeconds 不设上限');
+  const bad = checkArgs(tool, { code: 'return 1;', timeoutSeconds: 0, descriptions: '长脚本' });
+  assert.equal(bad.ok, false, 'timeoutSeconds 必须是正整数');
+  const missing = checkArgs(tool, { code: 'return 1;', descriptions: '长脚本' });
+  assert.equal(missing.ok, false, 'timeoutSeconds 必填');
 });

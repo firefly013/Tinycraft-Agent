@@ -21,7 +21,7 @@ import { selectReflex } from '../core/reflex.ts';
 import type { ReflexSpec } from '../core/reflex.ts';
 import { Trace } from '../core/trace.ts';
 import type { TraceNote } from '../core/trace.ts';
-import type { LogEvent } from '../core/events.ts';
+import type { Kind, LogEvent } from '../core/events.ts';
 import type { ActionContext, Body } from '../shared/body.ts';
 import { checkArgs } from '../shared/tools.ts';
 import type { ToolDeclaration, ToolOutcome } from '../shared/tools.ts';
@@ -40,6 +40,12 @@ const delay = (ms: number): Promise<void> =>
   });
 /** 单次动作执行的硬上限。旧项目是 8.5 分钟；先对齐到 8 分钟。 */
 export const ACTION_HARD_TIMEOUT_MS = 8 * 60_000;
+
+function formatDuration(ms: number): string {
+  if (ms >= 60_000) return ms % 60_000 === 0 ? `${ms / 60_000} 分钟` : `${(ms / 60_000).toFixed(1)} 分钟`;
+  if (ms >= 1000) return `${(ms / 1000).toFixed(1)} 秒`;
+  return `${ms} 毫秒`;
+}
 
 /** 当前动作（结构化）：真源是 state.body；actionSummary() 只是它的快照展示投影。 */
 export interface CurrentAction {
@@ -101,6 +107,8 @@ interface ActiveCall {
   /** 本次执行是否被硬超时中止。 */
   timedOut: boolean;
   hardTimer: NodeJS.Timeout | null;
+  /** 这条动作的硬超时上限（毫秒）；null = 由动作自己负责超时，Runner 不设硬超时。 */
+  hardTimeoutMs: number | null;
 }
 
 export class Runner {
@@ -124,6 +132,10 @@ export class Runner {
   private readonly reflexWorks = new Set<Promise<void>>();
   /** 有序停机清理中：这段时间不再让反射抢身体。 */
   private stopping = false;
+  /** 与服务器断线：期间不唤醒模型，等重连事件。 */
+  private offline = false;
+  /** 角色死亡、尚未重生：期间不唤醒模型，等重生事件。 */
+  private dead = false;
   private reflexAbort: AbortController | null = null;
   private callSeq = 0;
 
@@ -131,7 +143,7 @@ export class Runner {
     this.tools = new Map(options.tools.map((tool) => [tool.name, tool]));
     this.body = options.body;
     this.intake = new EventIntake();
-    this.intake.attach(options.deps);
+    this.intake.attach(options.deps, { canWake: (kinds) => this.canWakeKinds(kinds) });
     this.reflexes = options.reflexes ?? [];
     this.runReflexImpl = options.runReflex ?? null;
     this.onToolCall = options.onToolCall ?? null;
@@ -189,26 +201,31 @@ export class Runner {
 
     // 续做能力由身体侧登记（有 resume 钩子才可续）；没有就不存 pendingResume。
     const resumable = this.body.canResume?.(name) === true;
+    const suspendable = resumable && this.body.canSuspend?.(name) === true;
     const claim = {
       kind: 'claim-model' as const,
       tool: name,
       args: checked.args,
       resumable,
+      ...(suspendable ? { suspendable: true } : {}),
     };
     const reduction = this.reduce(claim);
     if (reduction.outcome !== 'applied') {
       const now = this.state.body;
       if (now == null) return { text: `没抢到身体：${reduction.trace.detail}` };
       const seconds = Math.max(0, Math.round((this.nowMs() - now.startedAt) / 1000));
+      if (now.by === 'reflex') this.intake.requestWake('Tool');
       return {
         text: `身体正忙：${now.by === 'reflex' ? `反射 ${now.name}` : now.name} 还在跑，已经 ${seconds} 秒；等它完成或先 Stop。`,
-        // 占着身体的是模型自己的动作：它完成时**一定**有 tool.done 叫醒模型，
-        // 这一轮不必再空转。占着的是反射则相反——反射结束不保证有唤醒，
-        // 模型必须现在拿到这条信息（它能决定 Stop 或先说话）。
-        ...(now.by === 'model' ? { terminate: true } : {}),
+        // 占着身体的是模型自己的动作：它完成时一定会有 tool.done 叫醒模型；
+        // 占着的是反射：登记一次无文本唤醒，反射结束后按网关决定是否继续，
+        // 两种都让本轮先结束，避免模型原地反复调用。
+        terminate: true,
       };
     }
 
+    const declaredTimeout = this.body.actionTimeoutMs?.(name, checked.args);
+    const hardTimeoutMs = declaredTimeout === null ? null : (declaredTimeout ?? ACTION_HARD_TIMEOUT_MS);
     const call: ActiveCall = {
       tool: name,
       args: checked.args,
@@ -226,6 +243,7 @@ export class Runner {
       resuming: false,
       timedOut: false,
       hardTimer: null,
+      hardTimeoutMs,
     };
     this.active = call;
 
@@ -255,7 +273,7 @@ export class Runner {
    */
   canStartReflex(type: string): boolean {
     if (this.stopping) return false;
-    const verdict = selectReflex(this.reflexes, { type, phase: 'enter' }, this.activeReflex());
+    const verdict = this.reflexVerdict({ type, phase: 'enter' });
     if (verdict.kind !== 'run') return false;
     // 与 startReflex 的守卫一致：已有反射在跑时，只有更高优先级且对方可中断才允许抢占。
     if (this.reflexWorks.size > 0) {
@@ -272,17 +290,21 @@ export class Runner {
     } catch {
       // 落盘失败不能打死事件链：日志是观测，不是投递的一部分。
     }
-    // 身体没了：正在跑的动作和反射都必须停，锁不能留着。
-    if (event.type === 'system.disconnected') {
+    // 身体没了/角色死亡：正在跑的动作和反射都必须停，锁不能留着。
+    if (event.type === 'system.disconnected') this.offline = true;
+    if (event.type === 'self.death') this.dead = true;
+    if (event.type === 'system.reconnected') {
+      this.offline = false;
+      this.dead = false;
+    }
+    if (event.type === 'self.respawn') this.dead = false;
+    if (event.type === 'system.disconnected' || event.type === 'self.death') {
       this.cancelActive();
       this.reflexAbort?.abort();
       this.active = null;
       this.reduce({ kind: 'stop' });
     }
-    if (event.type === 'system.reconnected') {
-      // 重连事件本身照常进投递；动作状态由后续工具调用重新认领。
-    }
-    const verdict = selectReflex(this.reflexes, event, this.activeReflex());
+    const verdict = this.reflexVerdict(event);
     // 武装了但跑不了：落观测（例行 ignore 不落——那是投递的事，不是观测的事）。
     // 观测钩子不能打死事件链。
     if (verdict.kind === 'blocked') {
@@ -297,13 +319,42 @@ export class Runner {
     // 静默事件不唤醒模型，但会写进上下文：模型下一轮能看到反射做过什么。
     if (event.silent === true) {
       // 反射一旦真的接管了身体，模型正在生成的那一轮就该掐掉——它的结论必然是
-      // 撞 busy。没抢到（被更高级反射占着）就什么都不动。
+      // 撞 busy。让位型反射（拾取）例外：它会让位给模型，不应中断模型生成。
       const claimed = verdict.kind === 'run' && this.activeReflex()?.name === verdict.spec.name;
-      if (claimed) void this.intake.interrupt();
+      if (claimed && verdict.spec.yieldToModel !== true) void this.intake.interrupt();
       this.intake.notify(event);
+      this.intake.stateChanged();
       return;
     }
     this.intake.notify(event);
+    this.intake.stateChanged();
+  }
+
+  /**
+   * 反射选择的唯一入口：先按事件/优先级选，再看当前模型动作（脚本）有没有在作用域内声明负责它。
+   * 两条调用路径（canStartReflex 准入、notify 投递）都走这里，不在别处再判一次。
+   */
+  private reflexVerdict(event: { type: string; phase: LogEvent['phase'] }) {
+    const verdict = selectReflex(this.reflexes, event, this.activeReflex());
+    if (verdict.kind !== 'run') return verdict;
+    const holder = this.state.body;
+    if (holder?.by === 'model' && holder.overrides?.includes(verdict.spec.name) === true) {
+      return {
+        kind: 'blocked' as const,
+        spec: verdict.spec,
+        reason: `脚本声明负责 ${verdict.spec.name}`,
+      };
+    }
+    return verdict;
+  }
+
+  /** 唤醒网关：身体被占用时，模型动作执行中仅直接玩家消息可以唤醒。 */
+  private canWakeKinds(kinds: ReadonlySet<Kind>): boolean {
+    if (this.stopping || this.offline || this.dead) return false;
+    const body = this.state.body;
+    if (body == null) return true;
+    if (body.by === 'reflex') return false;
+    return kinds.has('User');
   }
 
   /**
@@ -326,21 +377,25 @@ export class Runner {
     const call = this.active;
     if (call == null) {
       this.reduce({ kind: 'stop' });
+      this.intake.stateChanged();
       return '身体空闲，没有要停的动作';
     }
     const holder = this.state.body;
-    if (holder == null || holder.by !== 'model') {
-      // 动作已被抢占、且策略不续做：没有留下要清理的现场。
-      this.reduce({ kind: 'stop' });
-      return `已停止 ${call.tool}`;
-    }
-    const checkpoint = holder.checkpoint;
+    const pending = this.state.pendingResume;
+    // 动作被反射抢占、还等在 pendingResume 里时，检查点在那里；不能因为锁现在是反射
+    // 就跳过清理钩子（熔炉/下界脚本等会把现场留在世界里）。
+    const checkpoint =
+      holder?.by === 'model' && holder.name === call.tool
+        ? holder.checkpoint
+        : pending?.tool === call.tool
+          ? pending.checkpoint
+          : undefined;
     this.stopping = true;
     this.cancelActive();
     try {
       // 等动作真的收手：它的 finally 会关窗口、停寻路。
       await Promise.race([call.settled, delay(STOP_SETTLE_MS)]);
-      if (this.active !== call || this.state.body?.by !== 'model') {
+      if (this.active !== call) {
         // 极小概率：abort 之前它自己完成了。
         return `已停止 ${call.tool}（动作已经完成）`;
       }
@@ -349,6 +404,7 @@ export class Runner {
     } finally {
       this.stopping = false;
       this.reduce({ kind: 'stop' });
+      this.intake.stateChanged();
     }
   }
 
@@ -378,14 +434,19 @@ export class Runner {
     }
   }
 
-  // ── 请求标志：由 generation hooks 驱动（只表示 provider 请求是否在飞） ──
+  // ── 请求与运行生命周期：由 generation hooks 驱动 ──
 
   requestStarted(): void {
     this.intake.requestStarted();
   }
 
-  requestFinished(): void {
-    this.intake.requestFinished();
+  requestFinished(ok = true): void {
+    this.intake.requestFinished(ok);
+  }
+
+  /** 一次模型运行正常结束（answer/terminate）后由 afterRun 钩子调用。 */
+  runEnded(): void {
+    this.intake.runEnded();
   }
 
   /** 等所有反射（包括被抢占、还在收手的）真的结束。 */
@@ -443,6 +504,9 @@ export class Runner {
         case 'cancel-action':
           this.cancelActive();
           break;
+        case 'suspend-action':
+          this.suspendActive();
+          break;
         case 'cancel-reflex':
           // 让位给模型：打断正在跑的反射，它的 finally 会自己收尾。
           this.reflexAbort?.abort();
@@ -467,14 +531,19 @@ export class Runner {
         if (this.active !== call || call.attempt !== attempt) return;
         this.reduce({ kind: 'checkpoint', value });
       },
+      overrides: (names: readonly string[]) => {
+        if (this.active !== call || call.attempt !== attempt) return;
+        this.reduce({ kind: 'overrides', names });
+      },
     };
   }
 
   private armHardTimer(call: ActiveCall, controller: AbortController): void {
+    if (call.hardTimeoutMs == null) return;
     call.hardTimer = setTimeout(() => {
       call.timedOut = true;
       controller.abort();
-    }, ACTION_HARD_TIMEOUT_MS);
+    }, call.hardTimeoutMs);
     (call.hardTimer as { unref?: () => void }).unref?.();
   }
 
@@ -485,11 +554,33 @@ export class Runner {
 
   private cancelActive(): void {
     const call = this.active;
-    if (call == null || call.interrupted) return;
+    if (call == null) return;
+    // 即使当前尝试已被挂起标记（外层 signal 没 abort，活执行体还在），也要真正 abort：
+    // Stop/死亡/断线必须终止挂起中的脚本，不能让它留在身体外复活。
+    call.controller.abort();
+    if (call.interrupted) return;
     call.interrupted = true;
     call.interrupts += 1;
     call.interruptedAt = this.nowMs();
-    call.controller.abort();
+  }
+
+  /** 可挂起动作被反射抢占：暂停当前尝试、保留执行体；不 abort 外层 signal。 */
+  private suspendActive(): void {
+    const call = this.active;
+    if (call == null) return;
+    if (!call.interrupted) {
+      call.interrupted = true;
+      call.interrupts += 1;
+      call.interruptedAt = this.nowMs();
+    }
+    this.clearHardTimer(call);
+    try {
+      void Promise.resolve(this.body.suspend?.(call.tool, call.args, this.context(call, call.attempt))).catch(() => {
+        // 挂起失败不应打死反射抢占；外层的完成/中止路径仍会收口。
+      });
+    } catch {
+      // 同步抛出同样不影响反射抢占。
+    }
   }
 
   private resumeActive(args: unknown, checkpoint: unknown): void {
@@ -525,7 +616,7 @@ export class Runner {
     this.active = null;
     this.deliverToolDone(
       call,
-      call.timedOut ? `动作超过 ${Math.round(ACTION_HARD_TIMEOUT_MS / 60_000)} 分钟，已强制中止` : text,
+      call.timedOut ? `动作超过 ${formatDuration(call.hardTimeoutMs ?? 0)}，已强制中止` : text,
     );
   }
 
@@ -546,7 +637,8 @@ export class Runner {
       if (call.timedOut) return this.finish(call, '动作超时，已强制中止');
       return this.finish(call, `执行出错：${error instanceof Error ? error.message : String(error)}`);
     } finally {
-      this.clearHardTimer(call);
+      // 旧尝试（被挂起/抢占）收尾时不能清掉恢复后新尝试的计时器。
+      if (call.attempt === attempt) this.clearHardTimer(call);
     }
   }
 
@@ -596,7 +688,7 @@ export class Runner {
     });
     if (reduction.outcome !== 'applied') return;
 
-    // 反射持有身体期间，L3/L4 先排队，避免模型被叫醒抢走/终止安全反射。
+    // 反射持有身体期间事件照常写入，唤醒令牌延后，避免模型被叫醒抢走/终止安全反射。
     this.intake.reflexStarted();
 
     const controller = new AbortController();
@@ -616,7 +708,7 @@ export class Runner {
         this.active = null;
         this.deliverToolDone(call, `被 ${spec.name} 打断，未续做`);
       }
-      // 所有反射都结束后才放行排队的 L3/L4。
+      // 所有反射都结束后再按网关检查待唤醒。
       this.intake.reflexFinished();
     }
   }

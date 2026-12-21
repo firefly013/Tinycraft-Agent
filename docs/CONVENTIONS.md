@@ -18,6 +18,8 @@
 | 有害方块/液体                  | `src/body/hazards.ts`                                                                      |
 | 落地垫倍率与选择               | `src/body/landing.ts` + `src/body/mlg.ts`                                                  |
 | 下界建门/找要塞/交易脚本       | `src/body/portal.ts` / `fortress.ts` / `trade.ts`                                          |
+| 通用脚本执行 / 沙箱子进程      | `src/body/script.ts` / `script_child.ts`；工具声明与文案在 `catalog.ts` / `prompts.ts`     |
+| 脚本标准库参考与教程           | `docs/RUNSCRIPT.md`；动作清单由 `catalog.ts` 的声明与 `prompts.ts` 文案生成                |
 | 不占身体的查询工具             | `src/body/ores.ts` + `src/agent/bot.ts` 的 `localTools`                                    |
 | 每轮动态注入项目规范           | `src/agent/project_rules.ts` + `src/agent/loop.ts` 的 `rulesSection`（system 段，非 tail） |
 | 装配                           | `src/agent/runner.ts` / `src/agent/bot.ts`                                                 |

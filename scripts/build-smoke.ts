@@ -18,15 +18,12 @@ import { join, resolve } from 'node:path';
 import { createBlueprint, updateBlueprint } from '../src/agent/blueprints.ts';
 import { createBuildPrimitives } from '../src/body/build.ts';
 import { createMcBuild } from '../src/body/mcbuild.ts';
+import { attachNavigator } from '../src/body/navigator.ts';
 
 const require = createRequire(import.meta.url);
 /* eslint-disable @typescript-eslint/no-explicit-any */
 const mineflayer = require('mineflayer') as any;
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
-const pathfinderModule = require('mineflayer-pathfinder') as {
-  pathfinder: (bot: any) => void;
-  Movements: new (bot: any) => any;
-};
 
 const env = process.env;
 const host = env.MC_HOST ?? '127.0.0.1';
@@ -50,10 +47,10 @@ function fail(message: string): never {
 const blueprintsRoot = resolve('bots', botName, 'build', 'blueprints');
 mkdirSync(blueprintsRoot, { recursive: true });
 const blueprint = createBlueprint(blueprintsRoot, 'smoke cabin', { mc: version });
-writeFileSync(join(blueprint.dir, 'script.js'), [
-  "builder.fill(0, 0, 0, 3, 1, 3, 'stone');",
-  "builder.walls(0, 1, 0, 3, 2, 3, 'oak_planks');",
-].join('\n'));
+writeFileSync(
+  join(blueprint.dir, 'script.js'),
+  ["builder.fill(0, 0, 0, 3, 1, 3, 'stone');", "builder.walls(0, 1, 0, 3, 2, 3, 'oak_planks');"].join('\n'),
+);
 
 // 2) 真 mc-build 编译 + 自检；失败直接停，不连服务器。
 const mcBuild = createMcBuild({ dir: mcBuildDir });
@@ -77,14 +74,15 @@ await new Promise<void>((ok, bad) => {
 // 建在 bot 旁边：客户端只缓存视野内的区块，建在远处会读到 null。
 if (typeof bot.waitForChunksToLoad === 'function') await bot.waitForChunksToLoad();
 await new Promise((resolve) => setTimeout(resolve, 500));
-// 真机里这些插件由身体装配；冒烟直接起一个最小可放置的身体。
-pathfinderModule.pathfinder(bot);
-const movements = new pathfinderModule.Movements(bot);
-movements.canDig = true;
-movements.allow1by1towers = true;
-bot.pathfinder.setMovements(movements);
+// 真机里这些插件由身体装配；冒烟直接起一个最小可放置的身体（与真机同一套寻路收口）。
+const nav = attachNavigator(bot);
+nav.ensureMovements();
 const position = bot.entity.position;
-const origin: number[] = configuredOrigin ?? [Math.floor(position.x) + 4, Math.floor(position.y), Math.floor(position.z)];
+const origin: number[] = configuredOrigin ?? [
+  Math.floor(position.x) + 4,
+  Math.floor(position.y),
+  Math.floor(position.z),
+];
 console.log(`[${username}] 已出生，开始施工 ${origin.join(',')}`);
 
 // 4) 命令行模式：施工 → 验收原点方块 → 撤销 → 验收恢复原状。
@@ -145,7 +143,6 @@ if (env.SMOKE_PLACE === '1') {
   const got = at(target[0], target[1], target[2]);
   if (got !== 'stone') fail(`真实放置后应该是 stone，实际是 ${got}`);
 }
-
 
 console.log('SMOKE OK：编译 → 命令施工 → 撤销，全链路通过');
 bot.quit();

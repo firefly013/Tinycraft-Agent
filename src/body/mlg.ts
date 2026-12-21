@@ -13,6 +13,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
+import { clearStuckPathfinderMining } from './dig_guard.ts';
 import { findInventoryItemByName, inventoryItems, stripNamespace } from './items.ts';
 import {
   CUSHION_ITEMS,
@@ -22,6 +23,7 @@ import {
   selectCushion,
   type CushionChoice,
 } from './landing.ts';
+import { navigatorFor } from './navigator.ts';
 
 const require = createRequire(import.meta.url);
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
@@ -278,11 +280,7 @@ export function freezeBody(bot: any): void {
   } catch {
     // 没有控制器就算了。
   }
-  try {
-    bot.pathfinder?.stop?.();
-  } catch {
-    // 没有寻路就算了。
-  }
+  navigatorFor(bot).stop();
   try {
     bot.stopDigging?.();
   } catch {
@@ -430,6 +428,7 @@ async function executeBlock(bot: any, plan: MlgPlan, signal?: AbortSignal): Prom
     });
     if (stripNamespace(web?.name) === 'cobweb') {
       try {
+        clearStuckPathfinderMining(bot);
         await bot.dig(web);
       } catch {
         // 挖不掉就先把人挪出去，模型下一轮还能处理。

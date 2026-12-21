@@ -5,6 +5,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { projectRulesMessage, readProjectRules } from '../src/agent/project_rules.ts';
+import { SYSTEM_PROMPT, TOOL_TEXT } from '../src/prompts.ts';
 
 test('项目规范：AGENTS.md / CLAUDE.md 都读进来', () => {
   const dir = mkdtempSync(join(tmpdir(), 'project-rules-'));
@@ -52,5 +53,12 @@ test('项目规范：CONVENTIONS.md 一并注入；缺失时不报错', () => {
   } finally {
     rmSync(empty, { recursive: true, force: true });
   }
+});
+
+test('提示词：动作执行等待时可用 Finish，且不要用查询工具等待', () => {
+  assert.match(SYSTEM_PROMPT, /Finish\(\)/);
+  assert.match(SYSTEM_PROMPT, /动作在后台执行/);
+  assert.match(SYSTEM_PROMPT, /不要用查询工具等待/);
+  assert.match(TOOL_TEXT.Finish?.description ?? '', /等待完成事件/);
 });
 

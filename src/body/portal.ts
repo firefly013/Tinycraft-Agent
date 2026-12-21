@@ -12,13 +12,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
 import type { ActionContext } from '../shared/body.ts';
+import { clearStuckPathfinderMining } from './dig_guard.ts';
 import { waterEvaporatesIn } from './hazards.ts';
 import { countInventoryByName, findInventoryItemByName, inventoryItems, stripNamespace } from './items.ts';
+import { goals, navigatorFor } from './navigator.ts';
 
 const require = createRequire(import.meta.url);
-const { goals } = require('mineflayer-pathfinder') as {
-  goals: { GoalNear: new (x: number, y: number, z: number, range?: number) => unknown };
-};
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
 
 export type PortalAxis = 'x' | 'z';
@@ -244,6 +243,7 @@ async function digCell(bot: any, cell: { x: number; y: number; z: number }, cont
   } catch {
     // 看不过去也照样试 dig。
   }
+  clearStuckPathfinderMining(bot);
   const dug = await Promise.race([
     bot.dig(block, true).then(
       () => true,
@@ -319,8 +319,14 @@ async function placeAt(bot: any, site: PortalSite, cell: Cell): Promise<string> 
 }
 
 /** 绕墙侧面走：避免 pathfinder 为了从正面到背面直接穿墙。 */
-async function goAround(bot: any, site: PortalSite, to: { x: number; y: number; z: number }): Promise<void> {
-  if (bot.pathfinder?.goto == null) return;
+async function goAround(
+  bot: any,
+  site: PortalSite,
+  to: { x: number; y: number; z: number },
+  context: ActionContext,
+): Promise<void> {
+  const nav = navigatorFor(bot);
+  if (!nav.available) return;
   const wall = site.axis === 'x' ? site.origin.z : site.origin.x;
   const self = bot.entity?.position;
   if (self == null) return;
@@ -342,7 +348,7 @@ async function goAround(bot: any, site: PortalSite, to: { x: number; y: number; 
         ];
   for (const point of points) {
     try {
-      await Promise.race([bot.pathfinder.goto(new goals.GoalNear(point.x, point.y, point.z, 1)), sleep(10_000)]);
+      await nav.goto(new goals.GoalNear(point.x, point.y, point.z, 1), context, { timeoutMs: 10_000 });
     } catch {
       // 走不过去就让后面的 goto 继续尝试。
     }
@@ -357,12 +363,13 @@ async function waitForGround(bot: any, ms = 3_000): Promise<void> {
   }
 }
 
-async function standNearSite(bot: any, site: PortalSite): Promise<void> {
-  if (bot.pathfinder?.goto == null) return;
+async function standNearSite(bot: any, site: PortalSite, context: ActionContext): Promise<void> {
+  const nav = navigatorFor(bot);
+  if (!nav.available) return;
   const x = site.axis === 'x' ? site.origin.x + 0.5 : site.origin.x - 2.5;
   const z = site.axis === 'x' ? site.origin.z - 2.5 : site.origin.z + 0.5;
   try {
-    await Promise.race([bot.pathfinder.goto(new goals.GoalNear(x, site.origin.y, z, 1)), sleep(10_000)]);
+    await nav.goto(new goals.GoalNear(x, site.origin.y, z, 1), context, { timeoutMs: 10_000 });
   } catch {
     // 走不过去就原地试；placeBlock 会告诉我们够不够得着。
   }
@@ -372,9 +379,10 @@ async function standNearSite(bot: any, site: PortalSite): Promise<void> {
  * 4×5 的墙从一站姿够不到远端；而且玩家身体不能和要操作的格子重叠。
  * 统一站到墙前 2.5 格，沿墙移动，不做“贴着墙”的作业。
  */
-async function ensureReach(bot: any, site: PortalSite, cell: Cell): Promise<void> {
+async function ensureReach(bot: any, site: PortalSite, cell: Cell, context: ActionContext): Promise<void> {
+  const nav = navigatorFor(bot);
   const self = bot.entity?.position;
-  if (self == null || bot.pathfinder?.goto == null) return;
+  if (self == null || !nav.available) return;
   const wall = site.axis === 'x' ? site.origin.z : site.origin.x;
   const lateral = site.axis === 'x' ? self.z : self.x;
   const distance = (): number => {
@@ -400,10 +408,10 @@ async function ensureReach(bot: any, site: PortalSite, cell: Cell): Promise<void
     goalX = wall - 2.0;
   }
   const goal = { x: goalX, y: feetY, z: goalZ };
-  await goAround(bot, site, goal);
+  await goAround(bot, site, goal, context);
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      await Promise.race([bot.pathfinder.goto(new goals.GoalNear(goal.x, goal.y, goal.z, 0.5)), sleep(10_000)]);
+      await nav.goto(new goals.GoalNear(goal.x, goal.y, goal.z, 0.5), context, { timeoutMs: 10_000 });
     } catch {
       // 走不过去就交给下一次尝试/placeBlock。
     }
@@ -451,7 +459,7 @@ async function buildObsidianFrame(bot: any, site: PortalSite, context: ActionCon
     await equip(bot, MOLD_NAMES);
     for (const [dx, dy] of cells) {
       const cell = cellOf(site, dx, dy);
-      await ensureReach(bot, site, cell);
+      await ensureReach(bot, site, cell, context);
       const current = stripNamespace(blockAt(bot, cell)?.name);
       if (current === 'dirt' || current === 'cobblestone' || current === 'stone') continue;
       const problem = await placeAt(bot, site, cell);
@@ -463,7 +471,7 @@ async function buildObsidianFrame(bot: any, site: PortalSite, context: ActionCon
     await equip(bot, ['obsidian']);
     for (const [dx, dy] of cells) {
       const cell = cellOf(site, dx, dy);
-      await ensureReach(bot, site, cell);
+      await ensureReach(bot, site, cell, context);
       if (stripNamespace(blockAt(bot, cell)?.name) === 'obsidian') continue;
       const problem = await placeAt(bot, site, cell);
       if (problem !== '') return `黑曜石放不上：(${cell.x},${cell.y},${cell.z})：${problem}`;
@@ -511,7 +519,7 @@ async function buildObsidianFrame(bot: any, site: PortalSite, context: ActionCon
   // 拆脚手架，露出 2×3 开口。
   for (const [dx, dy] of [...bottomCorners, ...topCorners, ...OPENING_CELLS]) {
     const cell = cellOf(site, dx, dy);
-    await ensureReach(bot, site, cell);
+    await ensureReach(bot, site, cell, context);
     await digCell(bot, cell, context);
   }
   return '';
@@ -529,10 +537,11 @@ function backingSite(site: PortalSite): PortalSite {
 }
 
 /** 背墙朝向门平面的面（从背墙指向平面）。 */
-async function walkTo(bot: any, goal: { x: number; y: number; z: number }): Promise<void> {
-  if (bot.pathfinder?.goto == null) return;
+async function walkTo(bot: any, goal: { x: number; y: number; z: number }, context: ActionContext): Promise<void> {
+  const nav = navigatorFor(bot);
+  if (!nav.available) return;
   try {
-    await Promise.race([bot.pathfinder.goto(new goals.GoalNear(goal.x, goal.y, goal.z, 0.6)), sleep(10_000)]);
+    await nav.goto(new goals.GoalNear(goal.x, goal.y, goal.z, 0.6), context, { timeoutMs: 10_000 });
   } catch {
     // 走不到就原地浇；能不能够到由 lookAt/activateItem 自己决定。
   }
@@ -685,7 +694,7 @@ async function castCells(
       const p = bot.entity?.position;
       if (p == null) return;
       if (Math.hypot(p.x - stand.x, p.y - stand.y, p.z - stand.z) <= 2.5) return;
-      await walkTo(bot, stand);
+      await walkTo(bot, stand, context);
     };
     for (let attempt = 0; attempt < 3; attempt += 1) {
       if (context.signal.aborted) throw new Error('aborted');
@@ -744,10 +753,10 @@ async function castCells(
       // 机器人正站在台阶位置时放不了方块：先退后两格，再砌台阶。
       const staging =
         site.axis === 'x' ? { x: stand.x, y: groundY, z: stand.z - 2 } : { x: stand.x - 2, y: groundY, z: stand.z };
-      await walkTo(bot, staging);
+      await walkTo(bot, staging, context);
       await buildStairs(bot, site, stand, h);
     }
-    await walkTo(bot, stand);
+    await walkTo(bot, stand, context);
     const floorProblem = await placeFrontFloor(bot, site, cell);
     if (floorProblem !== '') return `(${cell.x},${cell.y},${cell.z}) ${floorProblem}`;
     const problem = await castCell(cell, stand);
@@ -767,7 +776,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
   const back = backingSite(site);
   const place = async (target: PortalSite, dx: number, dy: number): Promise<string> => {
     const cell = cellOf(target, dx, dy);
-    await ensureReach(bot, target, cell);
+    await ensureReach(bot, target, cell, context);
     const current = blockAt(bot, cell);
     if (current != null && isSolid(current) && !isLiquidName(stripNamespace(current.name))) return '';
     if (!(await equip(bot, MOLD_NAMES))) return '没有模具方块';
@@ -821,7 +830,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
   // 藏在黑曜石后面的土不影响门，也不可达。
   for (let dy = 0; dy <= 4; dy += 1) {
     for (const dx of [-1, 4]) {
-      await ensureReach(bot, site, cellOf(site, dx, dy));
+      await ensureReach(bot, site, cellOf(site, dx, dy), context);
       await digCell(bot, cellOf(site, dx, dy), context);
     }
   }
@@ -831,12 +840,12 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
     [0, 4],
     [3, 4],
   ]) {
-    await ensureReach(bot, site, cellOf(site, dx, dy));
+    await ensureReach(bot, site, cellOf(site, dx, dy), context);
     await digCell(bot, cellOf(site, dx, dy), context);
   }
   for (let dy = 1; dy <= 3; dy += 1) {
     for (const dx of [1, 2]) {
-      await ensureReach(bot, site, cellOf(site, dx, dy));
+      await ensureReach(bot, site, cellOf(site, dx, dy), context);
       await digCell(bot, cellOf(site, dx, dy), context);
     }
   }
@@ -849,7 +858,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
         const pos = site.axis === 'x' ? { x: c.x, y: c.y, z: plane - d } : { x: plane - d, y: c.y, z: c.z };
         const b = blockAt(bot, pos);
         if (b == null || !isSolid(b) || stripNamespace(b.name) === 'obsidian') continue;
-        await ensureReach(bot, site, c);
+        await ensureReach(bot, site, c, context);
         await digCell(bot, pos, context);
       }
     }
@@ -860,7 +869,7 @@ async function buildOpenCast(bot: any, site: PortalSite, context: ActionContext)
   return '';
 }
 
-async function lightPortal(bot: any, site: PortalSite): Promise<boolean> {
+async function lightPortal(bot: any, site: PortalSite, context: ActionContext): Promise<boolean> {
   if (!(await equip(bot, ['flint_and_steel']))) return false;
   await waitTicks(bot, 2);
   if (stripNamespace(bot.heldItem?.name) !== 'flint_and_steel') return false;
@@ -869,7 +878,7 @@ async function lightPortal(bot: any, site: PortalSite): Promise<boolean> {
     const cell = cellOf(site, dx, dy);
     const block = blockAt(bot, cell);
     if (block == null) continue;
-    await ensureReach(bot, site, cell);
+    await ensureReach(bot, site, cell, context);
     try {
       // 真机验证：点火用 activateBlock（默认朝上点黑曜石），activateItem 不生效。
       const lit = await Promise.race([
@@ -900,9 +909,10 @@ async function enterPortal(bot: any, site: PortalSite, context: ActionContext): 
     site.axis === 'x'
       ? { x: center.x + 0.5, y: site.origin.y, z: center.z - 1.5 }
       : { x: center.x - 1.5, y: site.origin.y, z: center.z + 0.5 };
+  const nav = navigatorFor(bot);
   try {
-    if (bot.pathfinder?.goto != null) {
-      await Promise.race([bot.pathfinder.goto(new goals.GoalNear(front.x, front.y, front.z, 1)), sleep(8_000)]);
+    if (nav.available) {
+      await nav.goto(new goals.GoalNear(front.x, front.y, front.z, 1), context, { timeoutMs: 8_000 });
     }
   } catch {
     // 走不到门前也继续尝试前进。
@@ -962,7 +972,7 @@ export async function buildNetherPortal(
     context.checkpoint({ phase: 'site', site });
   }
 
-  await standNearSite(bot, site);
+  await standNearSite(bot, site, context);
   try {
     if (countInventoryByName(bot, ['obsidian']) >= 10) {
       // 有现成黑曜石：直接摆框，最可靠。
@@ -976,7 +986,7 @@ export async function buildNetherPortal(
   } catch (error) {
     return `建门中断：${error instanceof Error ? error.message : String(error)}；场地 (${site.origin.x},${site.origin.y},${site.origin.z}) 已保留，可再次调用续做`;
   }
-  if (!(await lightPortal(bot, site))) {
+  if (!(await lightPortal(bot, site, context))) {
     return `10 格黑曜石已就位，但打火石没能点亮；检查门框是否完整，或自己用 useBlock 点一次`;
   }
   const entered = await enterPortal(bot, site, context);
@@ -989,11 +999,7 @@ export async function buildNetherPortal(
 
 /** stop：收水、停手，不拆已成的 obsidian。 */
 export async function stopNetherPortal(bot: any, checkpoint?: PortalCheckpoint): Promise<string> {
-  try {
-    bot.pathfinder?.stop?.();
-  } catch {
-    // 没寻路就算了。
-  }
+  navigatorFor(bot).stop();
   try {
     bot.stopDigging?.();
   } catch {

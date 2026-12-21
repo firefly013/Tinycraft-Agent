@@ -9,14 +9,16 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
-import { withAbort, type ActionContext, type GuardNote } from '../shared/body.ts';
+import { bounded, withAbort, type ActionContext, type GuardNote } from '../shared/body.ts';
 import { formatItemIdentity, str, type ItemIdentity } from '../shared/live_state.ts';
 import { weaponDps } from './combat.ts';
+import { clearStuckPathfinderMining } from './dig_guard.ts';
 import { closeContainer, findCraftingTable } from './crafting.ts';
 import { isFood } from './food.ts';
 import { findFortress, stopFindFortress, type FortressCheckpoint } from './fortress.ts';
 import { liquidKind } from './hazards.ts';
 import { digLiquidRisk, liquidRiskLabels } from './liquid_risk.ts';
+import { goals, navigatorFor } from './navigator.ts';
 import {
   countInventoryByName,
   findInventoryItemByName,
@@ -59,21 +61,10 @@ import {
   type WindowContext,
 } from './window_ops.ts';
 
-// CJS 互操作：pathfinder 的 `module.exports = {…}` 无法被 Node ESM 静态识别，
-// 命名 import 在运行时会炸，所以统一走 createRequire。
 const require = createRequire(import.meta.url);
-
-interface GoalsModule {
-  GoalNear: new (x: number, y: number, z: number, range?: number) => unknown;
-  GoalFollow: new (entity: unknown, range?: number) => unknown;
-}
-
-const { goals } = require('mineflayer-pathfinder') as { goals: GoalsModule };
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
 
 export interface PrimitiveDeps {
-  /** 最大自由度寻路配置（可挖、可放、可垫柱）；spawn 之后才构造，用 getter 取。 */
-  movements?: () => MovementProfile | null;
   /** 观察记录存储：与快照共享同一份（守卫比对的就是它）；不给就内部新建。 */
   observations?: ObservationStore;
   /** 单个原语的超时（毫秒），默认 120 秒；测试会调小。 */
@@ -98,66 +89,17 @@ export interface Primitive {
    * 和 stop 对称：编排层在身体锁还在动作身上时调用，`checkpoint` 是抢占时存下的值。
    */
   resume?: (args: Record<string, unknown>, context: ActionContext, checkpoint: unknown) => Promise<string>;
-}
-
-/** 最大自由度的 pathfinder 配置。GoTo 是核心移动工具，不能因为“不想乱挖”而 NoPath。 */
-export interface MovementProfile {
-  reach: unknown;
+  /**
+   * **挂起钩子**（可选）：被反射抢占时暂停当前尝试、保留执行体（Runner 之后会调用 resume）。
+   * 只有同时登记 resume 和 suspend 的动作才会原地挂起，而不是取消后重放。
+   */
+  suspend?: (args: Record<string, unknown>, context: ActionContext) => void | Promise<void>;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/**
- * 超时不只是"不再等"：到点必须 abort 底层操作（stopDigging / pathfinder.stop），
- * 否则回执已经返回、锁已经释放，身体却还在动。
- */
-function bounded<T>(
-  work: Promise<T>,
-  context: ActionContext,
-  onAbort: (() => void) | undefined,
-  timeoutMs: number,
-  timeoutText: string,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    let timer: NodeJS.Timeout | null = null;
-    const onOuter = (): void => {
-      stop(new Error('aborted'));
-    };
-    const cleanup = (): void => {
-      if (timer != null) clearTimeout(timer);
-      context.signal.removeEventListener('abort', onOuter);
-    };
-    const finish = (fn: () => void): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      fn();
-    };
-    const stop = (error: Error): void => {
-      try {
-        onAbort?.();
-      } catch {
-        // 停不下来也照样按取消/超时处理。
-      }
-      finish(() => reject(error));
-    };
-    if (context.signal.aborted) {
-      stop(new Error('aborted'));
-      return;
-    }
-    timer = setTimeout(() => stop(new Error(timeoutText)), timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
-    context.signal.addEventListener('abort', onOuter, { once: true });
-    work.then(
-      (value) => finish(() => resolve(value)),
-      (error) => finish(() => reject(error)),
-    );
-  });
 }
 
 /** `withAbort` 的 ActionContext 薄壳：body 侧到处在用 context，省得处处写 `.signal`。 */
@@ -314,6 +256,7 @@ export async function descendShaft(
     }
     if (below.name !== 'air' && below.name !== 'cave_air') {
       await ensureHarvestTool(bot, below);
+      clearStuckPathfinderMining(bot);
       await bounded(
         bot.dig(below),
         context,
@@ -399,18 +342,14 @@ function diagnoseCraftFailure(bot: any, itemId: number, count: number, table: an
   if (all.length === 0) return '没有这个物品的合成配方';
   const recipe = pickRecipe(bot, all, count, table) ?? all[0];
   const times = Math.max(1, Math.ceil(count / Math.max(1, Number(recipe?.result?.count ?? 1))));
-  const missing: string[] = [];
-  for (const delta of Array.isArray(recipe?.delta) ? recipe.delta : []) {
-    const deltaCount = Number(delta?.count);
-    if (!(deltaCount < 0)) continue;
-    const name = bot.registry?.items?.[Number(delta?.id)]?.name;
-    if (typeof name !== 'string') continue;
-    const need = -deltaCount * times;
-    const have = countInventory(bot, name);
-    if (have < need) missing.push(`${name}×${need - have}`);
-  }
+  const missing = missingCraftIngredients(bot, recipe, times);
   if (missing.length > 0) return `材料不够，缺 ${missing.join('、')}`;
-  if (table == null) return '材料够了，但需要工作台：先 craft crafting_table（工具会自动放）或者 placeBlock 放一个';
+  if (table == null) {
+    if (findInventoryItemByName(bot, ['crafting_table']) != null) {
+      return '材料够了，背包里也有工作台，但周围没有可放置的空位：先挖开空间或换到空地再试';
+    }
+    return '材料够了，但需要工作台：先 craft crafting_table（工具会自动放）或者 placeBlock 放一个';
+  }
   return '材料够了但没合成成功。';
 }
 /** 这个配方需要多少原料已经"够"（按次数 times 算）；用来在多个同族配方里挑可行的那个。 */
@@ -453,6 +392,80 @@ function discoverRecipes(bot: any, itemId: number, table: any): any[] {
     return [];
   }
 }
+const CRAFT_STEP_VERIFY_MS = 2_000;
+
+/** 按配方与合成次数算缺哪些原料（唯一口径：合成前预检与失败诊断共用）。 */
+function missingCraftIngredients(bot: any, recipe: any, times: number): string[] {
+  const missing: string[] = [];
+  for (const delta of Array.isArray(recipe?.delta) ? recipe.delta : []) {
+    const deltaCount = Number(delta?.count);
+    if (!(deltaCount < 0)) continue;
+    const name = bot.registry?.items?.[Number(delta?.id)]?.name;
+    if (typeof name !== 'string') continue;
+    const need = -deltaCount * times;
+    const have = countInventory(bot, name);
+    if (have < need) missing.push(`${name}×${need - have}`);
+  }
+  return missing;
+}
+
+interface CraftStepsResult {
+  done: number;
+  aborted: boolean;
+  failedAt: number | null;
+  error: string | null;
+}
+
+/**
+ * 逐次合成并核对每次产出。
+ *
+ * mineflayer 的批量合成在 2×2 背包窗口里连续点窗口，服务器窗口状态没同步时会
+ * “吃掉材料但不出产物”；这里每次只合 1 次，等到本次产物入包再继续，缺一次就停下，
+ * 让上层按真实产出报告，不再把剩余材料继续吞掉。
+ */
+async function craftVerifiedSteps(
+  bot: any,
+  recipe: any,
+  times: number,
+  table: any,
+  context: ActionContext,
+  productName: string,
+  perCraft: number,
+  timeoutMs: number,
+): Promise<CraftStepsResult> {
+  let done = 0;
+  for (let step = 1; step <= times; step += 1) {
+    if (context.signal.aborted) return { done, aborted: true, failedAt: step, error: null };
+    const beforeStep = countInventory(bot, productName);
+    try {
+      await bounded(
+        bot.craft(recipe, 1, table),
+        context,
+        undefined,
+        timeoutMs,
+        `合成 ${Math.round(timeoutMs / 1000)} 秒还没完成`,
+      );
+    } catch (error: unknown) {
+      if (context.signal.aborted) return { done, aborted: true, failedAt: step, error: null };
+      return { done, aborted: false, failedAt: step, error: errorText(error) };
+    }
+    const verifyDeadline = Date.now() + CRAFT_STEP_VERIFY_MS;
+    let produced = false;
+    for (;;) {
+      if (countInventory(bot, productName) - beforeStep >= perCraft) {
+        produced = true;
+        break;
+      }
+      if (Date.now() >= verifyDeadline) break;
+      if (context.signal.aborted) return { done, aborted: true, failedAt: step, error: null };
+      await sleep(50);
+    }
+    if (!produced) return { done, aborted: false, failedAt: step, error: '没有产出' };
+    done += 1;
+  }
+  return { done, aborted: false, failedAt: null, error: null };
+}
+
 /**
  * **材料缺可合成的中间件就先补**（木板/木棍这类）。
  *
@@ -493,12 +506,22 @@ async function ensureCraftMaterials(
       const subRecipe = pickRecipe(bot, subRecipes, needTimes, table) ?? probe;
       await ensureCraftMaterials(bot, id, needTimes, table, context, depth + 1, notes);
       if (context.signal.aborted) return;
+      const subMissing = missingCraftIngredients(bot, subRecipe, needTimes);
+      if (subMissing.length > 0) continue;
       const before = countInventory(bot, name);
-      await bot.craft(subRecipe, needTimes, table);
-      // 连着两次 2×2 合成时服务器窗口状态还没同步，紧接着的合成会"吃掉一个材料但不出产物"。
-      await sleep(300);
+      const steps = await craftVerifiedSteps(
+        bot,
+        subRecipe,
+        needTimes,
+        table,
+        context,
+        name,
+        Math.max(1, Number(subRecipe.result?.count ?? perCraft)),
+        DEFAULT_TIMEOUT_MS,
+      );
+      if (steps.aborted || steps.error != null) continue;
       const after = countInventory(bot, name);
-      if (after > before && notes.length < 4) notes.push(`${name} ${before}→${after}`);
+      if (after > before) notes.push(`${name} ${before}→${after}`);
     }
   }
 }
@@ -542,10 +565,11 @@ async function ensureHarvestTool(bot: any, block: any): Promise<void> {
   }
 }
 
-/** 挖自己的落脚点会连人一起掉下去（旧项目下界岩下面就是岩浆）。 */
+/** 挖自己脚下真正承重的实体方块会连人一起掉下去（旧项目下界岩下面就是岩浆）。 */
 function isFootingBlock(
   position: { x: number; y: number; z: number } | null | undefined,
   target: { x: number; y: number; z: number },
+  block?: { boundingBox?: unknown },
 ): boolean {
   const fx = Math.floor(Number(position?.x));
   const fy = Math.floor(Number(position?.y));
@@ -554,7 +578,80 @@ function isFootingBlock(
   const ty = Math.floor(Number(target.y));
   const tz = Math.floor(Number(target.z));
   if (![fx, fy, fz, tx, ty, tz].every(Number.isFinite)) return false;
-  return tx === fx && tz === fz && (ty === fy || ty === fy - 1);
+  if (tx !== fx || tz !== fz || ty !== fy - 1) return false;
+  // 非固体方块（草、花等）踩不住人，挖了也不会掉下去；读不到 boundingBox 的假 bot 按实体算。
+  return String(block?.boundingBox ?? 'block') !== 'empty';
+}
+
+const PLACE_REPLACEABLE_NAMES = ['air', 'cave_air', 'void_air', 'water', 'lava', 'short_grass', 'tall_grass'] as const;
+
+/** 方块是否可被放置替换（与 placeBlock 的判定同一口径）。 */
+function isReplaceableBlock(block: any): boolean {
+  return (
+    block != null && (block.boundingBox === 'empty' || PLACE_REPLACEABLE_NAMES.includes(String(block.name) as never))
+  );
+}
+
+/**
+ * 放置失败时找附近当前可放置的位置（真实世界状态、在交互距离内、有实心面可依附、不在自己身体里）。
+ * 返回可直接进回执的一句（最多列 4 个坐标），让模型换坐标重试，不用逐格碰运气。
+ */
+function nearbyPlaceableSpots(bot: any, center: { x: number; y: number; z: number }, limit = 4): string {
+  const self = bot.entity?.position;
+  const selfFloor =
+    self == null
+      ? null
+      : { x: Math.floor(Number(self.x)), y: Math.floor(Number(self.y)), z: Math.floor(Number(self.z)) };
+  const candidates: Array<{ x: number; y: number; z: number; dist: number }> = [];
+  for (let dx = -2; dx <= 2; dx += 1) {
+    for (let dy = -2; dy <= 2; dy += 1) {
+      for (let dz = -2; dz <= 2; dz += 1) {
+        if (dx === 0 && dy === 0 && dz === 0) continue;
+        const x = center.x + dx;
+        const y = center.y + dy;
+        const z = center.z + dz;
+        if (
+          selfFloor != null &&
+          x === selfFloor.x &&
+          z === selfFloor.z &&
+          (y === selfFloor.y || y === selfFloor.y + 1)
+        ) {
+          continue; // 不能放进自己身体占的格
+        }
+        if (self != null && Number.isFinite(Number(self.x))) {
+          const reach = Math.hypot(x + 0.5 - Number(self.x), y + 0.5 - Number(self.y), z + 0.5 - Number(self.z));
+          if (reach > 4.5) continue;
+        }
+        candidates.push({ x, y, z, dist: Math.hypot(dx, dy, dz) });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.dist - b.dist || a.y - b.y || a.x - b.x || a.z - b.z);
+  const spots: string[] = [];
+  for (const candidate of candidates) {
+    if (typeof bot.blockAt !== 'function') break;
+    const block = bot.blockAt(new Vec3(candidate.x, candidate.y, candidate.z));
+    if (!isReplaceableBlock(block)) continue;
+    let hasSolidNeighbor = false;
+    for (const [dx, dy, dz] of [
+      [0, -1, 0],
+      [0, 1, 0],
+      [-1, 0, 0],
+      [1, 0, 0],
+      [0, 0, -1],
+      [0, 0, 1],
+    ] as const) {
+      const ref = bot.blockAt(new Vec3(candidate.x + dx, candidate.y + dy, candidate.z + dz));
+      if (ref != null && ref.name !== 'air' && ref.boundingBox === 'block' && liquidKind(ref) == null) {
+        hasSolidNeighbor = true;
+        break;
+      }
+    }
+    if (!hasSolidNeighbor) continue;
+    spots.push(`(${candidate.x},${candidate.y},${candidate.z})`);
+    if (spots.length >= limit) break;
+  }
+  return spots.length > 0 ? `附近可放置位置：${spots.join('、')}` : '附近没有可放置的位置';
 }
 
 /** 挖之前裁决：force=false 时必须能拿到掉落；force=true 只求挖开。 */
@@ -734,15 +831,13 @@ async function walkBackToFurnace(bot: any, at: BlockPos, context: ActionContext)
   const position = bot.entity?.position;
   const distance = position == null ? 0 : Math.hypot(position.x - at.x, position.y - at.y, position.z - at.z);
   if (distance <= 3) return bot.blockAt(new Vec3(at.x, at.y, at.z));
-  if (typeof bot.pathfinder?.goto !== 'function') return '回不到熔炉：没有寻路';
+  const nav = navigatorFor(bot);
+  if (!nav.available) return '回不到熔炉：没有寻路';
   try {
-    await bounded(
-      bot.pathfinder.goto(new goals.GoalNear(at.x, at.y, at.z, 2)),
-      context,
-      () => bot.pathfinder?.stop?.(),
-      15_000,
-      '走回熔炉超时',
-    );
+    await nav.goto(new goals.GoalNear(at.x, at.y, at.z, 2), context, {
+      timeoutMs: 15_000,
+      timeoutText: '走回熔炉超时',
+    });
   } catch (error: unknown) {
     if (context.signal.aborted) return '回熔炉被中断了';
     return `回不到熔炉：${errorText(error)}`;
@@ -879,6 +974,8 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
   const observations = deps.observations ?? new ObservationStore();
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timeoutSeconds = Math.round(timeoutMs / 1000);
+  /** 寻路收口：所有 goto/stop/Movements 都走它，不直接碰 bot.pathfinder。 */
+  const nav = navigatorFor(bot);
   /** 守卫观测：每次守卫拒绝/避开目标留一条结构化记录；观测失败不影响动作本身。 */
   const noteGuard = (guard: string, detail: string): void => {
     if (deps.onGuard == null) return;
@@ -936,12 +1033,12 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       return `收集 ${name}：找到的 ${targets.length} 个目标都挖不动（液体/不可破坏）`;
     }
     let skipped = 0;
+    let unreachable = 0;
     const dropNames = blockDropNames(bot, name);
     const countDrops = (): number => dropNames.reduce((sum, drop) => sum + countInventory(bot, drop), 0);
     const before = countDrops();
     let got = prior;
-    const movementSet = deps.movements?.() ?? null;
-    if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
+    nav.ensureMovements();
     try {
       await bounded(
         (async () => {
@@ -950,15 +1047,14 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
             const block = bot.blockAt(target.position);
             if (block == null || block.name === 'air') continue;
             try {
-              await bounded(
-                bot.pathfinder.goto(new goals.GoalNear(target.position.x, target.position.y, target.position.z, 1.5)),
+              await nav.goto(
+                new goals.GoalNear(target.position.x, target.position.y, target.position.z, 1.5),
                 context,
-                () => bot.pathfinder.stop?.(),
-                30_000,
-                `走向 ${name} 超过 30 秒`,
+                { timeoutMs: 30_000, timeoutText: `走向 ${name} 超过 30 秒` },
               );
             } catch {
               if (context.signal.aborted) throw new Error('aborted');
+              unreachable += 1;
               continue; // 够不着就换下一个目标
             }
             // 挖前一刻、人已就位：按当前真实位置判液体。会流到身上就当场
@@ -977,6 +1073,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
             const plan = planDig(bot, block, false);
             if (!plan.ok) throw new Error(plan.note);
             try {
+              clearStuckPathfinderMining(bot);
               await bounded(
                 bot.dig(block),
                 context,
@@ -996,7 +1093,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         context,
         () => {
           bot.collectBlock?.cancelTask?.();
-          bot.pathfinder.stop?.();
+          nav.stop();
           bot.stopDigging?.();
         },
         6 * 60_000,
@@ -1005,14 +1102,22 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     } catch (error: unknown) {
       if (context.signal.aborted) return `收集 ${name} 被打断（进度 ${got}/${want} 已上报）`;
       return `收集 ${name} 失败：${errorText(error)}（进度 ${got}/${want}）`;
-    } finally {
-      if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
     }
     const finalGot = Math.max(got, prior + (countDrops() - before));
     if (finalGot !== got) context.checkpoint({ got: finalGot });
     const picked = await pickupDrops(bot, context);
+    const gained = Math.max(0, finalGot - prior);
+    const notes = [
+      ...(skipped > 0 ? [`避开 ${skipped} 个挖开会引水/岩浆到身上的目标`] : []),
+      ...(unreachable > 0 ? [`${unreachable} 个目标走不过去`] : []),
+    ];
+    const noteText = notes.length > 0 ? `；${notes.join('；')}` : '';
+    const pickedText = picked > 0 ? `，捡了 ${picked} 处掉落物` : '';
+    if (gained === 0) {
+      return `收集 ${name}：一个也没挖到（累计 ${finalGot}/${want}）${noteText}${pickedText}`;
+    }
     const drops = dropNames.join('、');
-    return `收集 ${name}：掉了 ${drops}，本次新增 ${Math.max(0, finalGot - prior)} 个，累计 ${finalGot}/${want}${skipped > 0 ? `；避开 ${skipped} 个挖开会引水/岩浆到身上的目标` : ''}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
+    return `收集 ${name}：掉了 ${drops}，本次新增 ${gained} 个，累计 ${finalGot}/${want}${noteText}${pickedText}`;
   }
   /**
    * placeBlock/placeHere 共用的槽位校验（同一入口，不为单个工具写分支）：
@@ -1267,10 +1372,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         ? `续做确认：${where} 已经是 ${type}，上次已经放好，不需要再放`
         : `${where} 已经是 ${type}，不用再放`;
     }
-    const replaceable =
-      target.boundingBox === 'empty' ||
-      ['air', 'cave_air', 'void_air', 'water', 'lava', 'short_grass', 'tall_grass'].includes(targetName);
-    if (!replaceable) return `${where} 已经有 ${targetName}，不能再放 ${type}`;
+    if (!isReplaceableBlock(target)) {
+      return `${where} 已经有 ${targetName}，不能再放 ${type}。${nearbyPlaceableSpots(bot, position)}`;
+    }
 
     // 物品引用：首次执行做共用槽位校验（含快照守卫）；续做以检查点为基准（spec 6.7），
     // 按完整身份核对主手槽（未放成功时数量不变；耐久/附魔/自定义名称也参与比对——
@@ -1314,7 +1418,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         return ref == null ? null : { ref, face: offset.face };
       })
       .find((entry) => entry != null && entry.ref.name !== 'air' && entry.ref.boundingBox === 'block');
-    if (found == null) return `(${position.x},${position.y},${position.z}) 周围没有可依附的实心方块，放不了 ${type}`;
+    if (found == null) {
+      return `(${position.x},${position.y},${position.z}) 周围没有可依附的实心方块，放不了 ${type}。${nearbyPlaceableSpots(bot, position)}`;
+    }
 
     // 装备到主手：先关掉可能开着的容器窗口，否则装备会点到容器槽位。
     closeContainer(bot);
@@ -1731,8 +1837,18 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const x = Number(args.x);
       const y = Number(args.y);
       const z = Number(args.z);
-      const movementSet = deps.movements?.() ?? null;
-      if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
+      // 最终目的地永远不能在液体里（不管人现在是否在水里）。分段/下潜的内部中转点
+      // 走显式 allowLiquidWaypoint 放行，不把这个判定作用到中转点上。
+      if (typeof bot.blockAt === 'function' && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
+        for (const yy of [Math.floor(y), Math.floor(y) + 1]) {
+          const block = bot.blockAt(new Vec3(x, yy, z), false);
+          if (liquidKind(block) != null) {
+            noteGuard('goto-liquid', `寻路目标 (${x}, ${yy}, ${z}) 是液体，不主动进水/岩浆`);
+            return `没走到 (${x},${y},${z})：拒绝寻路：目标 (${x}, ${yy}, ${z}) 是液体，不主动进水/岩浆`;
+          }
+        }
+      }
+      nav.ensureMovements();
       const start = bot.entity.position;
       const startText = `(${Math.floor(start.x)},${Math.floor(start.y)},${Math.floor(start.z)})`;
       let targetX = x;
@@ -1741,16 +1857,12 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const goToTimeoutMs = Math.max(timeoutMs, 240_000);
       // 深目标（比如从地表下到 y=-59）A* 搜索量很大：20 秒 thinkTimeout 会超时，
       // 而 mineflayer-pathfinder 的 goto() 在"空路径"时是**静默 resolve**（不报错），
-      // 表现为"走两步就说到不了"。深目标临时把搜索预算调大，结束后还原。
+      // 表现为"走两步就说到不了"。深目标的每次 goto 都把搜索预算抬到 60 秒
+      // （nav.goto 的 thinkTimeoutMs，结束自动还原）。
       // 只有"向下很远"才套用下潜逻辑（找干柱子、竖直下挖、放大 A* 预算）；
       // 向上很远是爬升，复用普通分段推进即可，否则 1e9 的单段搜索会静默 NoPath。
       const dy = y - start.y;
       const deepTarget = dy < -24;
-      const previousThinkTimeout = bot.pathfinder?.thinkTimeout;
-      if (deepTarget && bot.pathfinder != null) {
-        bot.pathfinder.thinkTimeout = Math.max(Number(bot.pathfinder.thinkTimeout) || 0, 60_000);
-        bot.pathfinder.searchRadius = -1;
-      }
       // 深目标：下潜前先确认"往下这段"没有地下水，有就换到附近的干柱子再挖。
       // 等真挖到水里再换就晚了（会被淹进洞穴里出不来）。
       if (deepTarget) {
@@ -1777,7 +1889,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           if (health <= startHealth - 3) {
             healthDropped = true;
             try {
-              bot.pathfinder.stop();
+              nav.stop();
               bot.stopDigging?.();
             } catch {
               // 停手失败也继续退出，不能继续掉血。
@@ -1789,9 +1901,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
       const cleanupDeep = (): void => {
         clearInterval(healthTimer);
-        if (deepTarget && bot.pathfinder != null && previousThinkTimeout != null) {
-          bot.pathfinder.thinkTimeout = previousThinkTimeout;
-        }
       };
 
       // 深目标：先走到目标 x/z（当前高度），再竖直逐格下挖；遇水/岩浆就横挪再试。
@@ -1802,13 +1911,12 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           const here = bot.entity.position;
           if (Math.hypot(here.x - targetX, here.z - targetZ) > 3) {
             try {
-              await bounded(
-                bot.pathfinder.goto(new goals.GoalNear(targetX, Math.round(here.y), targetZ, 2)),
-                context,
-                () => bot.pathfinder.stop(),
-                45_000,
-                '走到目标上方超时',
-              );
+              await nav.goto(new goals.GoalNear(targetX, Math.round(here.y), targetZ, 2), context, {
+                timeoutMs: 45_000,
+                timeoutText: '走到目标上方超时',
+                thinkTimeoutMs: 60_000,
+                allowLiquidWaypoint: true,
+              });
             } catch (error: unknown) {
               if (context.signal.aborted) throw error;
               lastFailure = errorText(error);
@@ -1843,23 +1951,21 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
           const step = Math.min(segment, remaining);
           const fraction = step / remaining;
-          const target =
-            remaining <= segment
-              ? { x: targetX, y, z: targetZ }
-              : {
-                  x: Math.floor(current.x + (targetX - current.x) * fraction),
-                  y: Math.floor(current.y + (y - current.y) * fraction),
-                  z: Math.floor(current.z + (targetZ - current.z) * fraction),
-                };
+          const finalSegment = remaining <= segment;
+          const target = finalSegment
+            ? { x: targetX, y, z: targetZ }
+            : {
+                x: Math.floor(current.x + (targetX - current.x) * fraction),
+                y: Math.floor(current.y + (y - current.y) * fraction),
+                z: Math.floor(current.z + (targetZ - current.z) * fraction),
+              };
           const budget = Math.max(500, Math.min(deepTarget ? 420_000 : 60_000, deadline - Date.now()));
           try {
-            await bounded(
-              bot.pathfinder.goto(new goals.GoalNear(target.x, target.y, target.z, 1)),
-              context,
-              () => bot.pathfinder.stop(),
-              budget,
-              `分段寻路 ${Math.round(budget / 1000)} 秒还没到`,
-            );
+            await nav.goto(new goals.GoalNear(target.x, target.y, target.z, 1), context, {
+              timeoutMs: budget,
+              timeoutText: `分段寻路 ${Math.round(budget / 1000)} 秒还没到`,
+              allowLiquidWaypoint: !finalSegment,
+            });
             // 分段成功但实际没靠近（卡住/被挡）：缩小分段再试。
             if (distTo(bot.entity.position) >= remaining - 0.5) {
               stalls += 1;
@@ -1886,9 +1992,6 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           : `没走到 (${targetX},${y},${targetZ})：${errorText(error)}`;
       } finally {
         clearInterval(healthTimer);
-        if (deepTarget && bot.pathfinder != null && previousThinkTimeout != null) {
-          bot.pathfinder.thinkTimeout = previousThinkTimeout;
-        }
       }
 
       if (healthDropped || Number(bot.health) < startHealth - 1) {
@@ -1898,7 +2001,11 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const now = bot.entity.position;
       const nowText = `(${Math.floor(now.x)},${Math.floor(now.y)},${Math.floor(now.z)})`;
       const left = distTo(now);
+      const moved = Math.hypot(now.x - start.x, now.y - start.y, now.z - start.z);
       if (left > 1.5) {
+        if (moved < 0.5) {
+          return `没走到 (${targetX},${y},${targetZ})：原地没动（位置仍是 ${nowText}），距目标还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
+        }
         return `没走到 (${targetX},${y},${targetZ})：从 ${startText} 到 ${nowText}，还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
       }
       return `从 ${startText} 到了 ${nowText}，目标是 (${targetX},${y},${targetZ})`;
@@ -1918,7 +2025,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         );
         return `(${position.x},${position.y},${position.z}) ${refusal}；别挖它，绕开或换目标`;
       }
-      if (isFootingBlock(bot.entity?.position, block.position)) {
+      if (isFootingBlock(bot.entity?.position, block.position, block)) {
         noteGuard(
           'footing',
           `mineBlock 目标 (${position.x},${position.y},${position.z}) ${block.name} 是脚下的承重方块`,
@@ -1960,6 +2067,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
       try {
         await bot.lookAt(position.offset(0.5, 0.5, 0.5), true);
+        clearStuckPathfinderMining(bot);
         await bounded(bot.dig(block), context, () => bot.stopDigging?.(), timeoutMs, `挖 ${timeoutSeconds} 秒还没挖开`);
       } catch (error: unknown) {
         if (context.signal.aborted) return `挖 ${block.name} 被中断了`;
@@ -2128,19 +2236,16 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const placeTable = (reference: any): Promise<void> =>
         abortable(bot.placeBlock(reference, new Vec3(0, 1, 0)), context);
       let table = await findCraftingTable(bot, placeTable);
-      if (table == null && typeof bot.pathfinder?.goto === 'function') {
+      if (table == null && nav.available) {
         // 附近 16 格内有工作台就自己走过去：小模型不会规划"先走到工作台再合成"。
         const tableId = bot.registry?.blocksByName?.crafting_table?.id;
         const nearby = tableId == null ? null : bot.findBlock({ matching: tableId, maxDistance: 16 });
         if (nearby != null) {
           try {
-            await bounded(
-              bot.pathfinder.goto(new goals.GoalNear(nearby.position.x, nearby.position.y, nearby.position.z, 2)),
-              context,
-              () => bot.pathfinder?.stop?.(),
-              20_000,
-              '走向工作台超时',
-            );
+            await nav.goto(new goals.GoalNear(nearby.position.x, nearby.position.y, nearby.position.z, 2), context, {
+              timeoutMs: 20_000,
+              timeoutText: '走向工作台超时',
+            });
           } catch {
             // 走不到就按"没有工作台"处理。
           }
@@ -2148,9 +2253,14 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         }
       }
       // 先把缺的中间材料（木板/木棍）补出来：4B 模型不会自己规划这一步。
+      // 注意传的是主配方的“合成次数”，不是产出个数——否则批量补料会按产出倍率放大消耗。
+      const plannedRecipes = discoverRecipes(bot, item.id, table);
+      const planned = pickRecipe(bot, plannedRecipes, count, table) ?? plannedRecipes[0];
+      const plannedPerCraft = Math.max(1, Number(planned?.result?.count ?? 1));
+      const plannedTimes = Math.max(1, Math.ceil(count / plannedPerCraft));
       const prepared: string[] = [];
       try {
-        await ensureCraftMaterials(bot, item.id, count, table, context, 0, prepared);
+        await ensureCraftMaterials(bot, item.id, plannedTimes, table, context, 0, prepared);
       } catch {
         // 补材料失败不阻断主流程。
       }
@@ -2163,34 +2273,29 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (recipes.length === 0) {
         return `做不出 ${name}：${diagnoseCraftFailure(bot, item.id, count, table)}`;
       }
-      // mineflayer 的 craft 参数是"合成次数"，不是产出个数：一个配方产 4 个就只做 1 次。
+      // mineflayer 的 craft 参数是“合成次数”，不是产出个数：一个配方产 4 个就只做 1 次。
       const picked = pickRecipe(bot, recipes, count, table) ?? recipes[0];
       const perCraft = Math.max(1, Number(picked?.result?.count ?? 1));
       const times = Math.ceil(count / perCraft);
-      try {
-        await bounded(
-          bot.craft(picked, times, table),
-          context,
-          undefined,
-          timeoutMs,
-          `合成 ${timeoutSeconds} 秒还没完成`,
-        );
-      } catch (error: unknown) {
-        if (context.signal.aborted) return `合成 ${name} 被中断了`;
-        return `合成 ${name} 失败：${errorText(error)}`;
-      }
+      const missing = missingCraftIngredients(bot, picked, times);
+      if (missing.length > 0) return `做不出 ${name}：材料不够，缺 ${missing.join('、')}`;
+      const expected = times * perCraft;
+      const steps = await craftVerifiedSteps(bot, picked, times, table, context, name, perCraft, timeoutMs);
+      if (steps.aborted) return `合成 ${name} 被中断了`;
       // 回执必须以后背包里的产物为准：mineflayer 的 craft resolve 只代表动作结束，
       // 不代表服务器已经把产物放进背包（曾出现“回执成功、材料没了、产物没有”）。
-      const expected = times * perCraft;
-      const verifyDeadline = Date.now() + 5_000;
-      let after = before;
-      while (Date.now() < verifyDeadline) {
-        after = countInventory(bot, name);
-        // 等足额再判：服务器入包可能晚一拍，早判会把"做了两次"报成"只做了一次"。
-        if (after - before >= expected) break;
-        await sleep(50);
-      }
+      const after = countInventory(bot, name);
       const delta = after - before;
+      if (steps.error === '没有产出') {
+        if (delta <= 0) {
+          return `合成失败：动作结束了，但背包里 ${name} 没有增加（${before} → ${after}）。材料可能已被消耗。`;
+        }
+        return `合成不完整：期望 ${name}×${expected}，背包只从 ${before} 增到 ${after}（+${delta}）；第 ${steps.done + 1}/${times} 次合成没有产出。`;
+      }
+      if (steps.error != null) {
+        const partial = steps.done > 0 ? `（已完成 ${steps.done}/${times} 次）` : '';
+        return `合成 ${name} 失败：${steps.error}${partial}`;
+      }
       if (delta <= 0) {
         return `合成失败：动作结束了，但背包里 ${name} 没有增加（${before} → ${after}）。材料可能已被消耗。`;
       }
@@ -2247,8 +2352,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
       const targetKey = String(target.id ?? '');
       const name = target.name ?? targetKey;
-      const movementSet = deps.movements?.() ?? null;
-      if (movementSet != null) bot.pathfinder.setMovements(movementSet.reach);
+      nav.ensureMovements();
 
       // 先换持续输出最高的近战物品（剑/斧/镐；不如空手的不换）。
       // 共享查找覆盖 inv:5–45（含副手）：副手里的剑也能被换上。

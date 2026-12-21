@@ -12,6 +12,7 @@ import {
   mobPower,
   safeDistanceFor,
   scanTargets,
+  scanThreats,
   weaponDamage,
   weaponDps,
 } from '../src/body/combat.ts';
@@ -286,4 +287,64 @@ test('安全距离：按怪的跟随距离 × 1.25，而不是固定 20 格', ()
   assert.equal(isSafeFrom([zombie]), false, '僵尸 30 格仍在安全线内');
   assert.equal(isSafeFrom([mob('zombie', { distance: 50 })]), true);
   assert.equal(isSafeFrom([]), true);
+});
+
+function aggroBot(options: {
+  wall?: boolean;
+  entities?: Record<string, any>;
+  blockAt?: (pos: { x: number; y: number; z: number }) => unknown;
+}): any {
+  return {
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    entities: options.entities ?? {},
+    blockAt:
+      options.blockAt ??
+      ((pos: { x: number; y: number; z: number }) => {
+        if (options.wall === true && pos.x === 2 && pos.y >= 64 && pos.y <= 66) {
+          return { name: 'stone', boundingBox: 'block' };
+        }
+        return { name: 'air', boundingBox: 'empty' };
+      }),
+  };
+}
+
+test('仇恨锁定：墙后看不见的怪不算威胁，视线打开才算', () => {
+  const entities = {
+    '7': { id: 7, name: 'zombie', position: { x: 5, y: 64, z: 0 }, height: 1.95 },
+  };
+  assert.deepEqual(scanThreats(aggroBot({ entities, wall: true }), 96), [], '中间有实心墙，仇恨锁不到');
+  const visible = scanThreats(aggroBot({ entities, wall: false }), 96);
+  assert.deepEqual(
+    visible.map((target) => target.name),
+    ['zombie'],
+    '无遮挡且在僵尸仇恨范围内才纳入威胁',
+  );
+});
+
+test('仇恨锁定：按每只怪自己的仇恨范围判断，不是统一固定半径', () => {
+  const entities = {
+    '7': { id: 7, name: 'zombie', position: { x: 35, y: 64, z: 0.5 } }, // 34.5 格，僵尸仇恨 35
+    '8': { id: 8, name: 'skeleton', position: { x: 20, y: 64, z: 0.5 } }, // 19.5 格，骷髅仇恨 16
+  };
+  assert.deepEqual(
+    scanThreats(aggroBot({ entities, wall: false }), 96).map((target) => target.name),
+    ['zombie'],
+  );
+});
+
+test('仇恨锁定：已经锁定我的怪即使暂时隔墙也仍算威胁', () => {
+  const entities = {
+    '7': {
+      id: 7,
+      name: 'zombie',
+      position: { x: 5, y: 64, z: 0 },
+      height: 1.95,
+      target: { id: 1 },
+    },
+  };
+  assert.deepEqual(
+    scanThreats(aggroBot({ entities, wall: true }), 96).map((target) => target.name),
+    ['zombie'],
+    '已经锁定的仇恨不能因为一眼看不见就当成不存在',
+  );
 });

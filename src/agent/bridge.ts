@@ -1,16 +1,14 @@
 /**
  * IntakeDeps ↔ pi-durable 会话。
  *
- *   submit → 一次输入。`whenBusy: steer`：请求在飞时插到工具轮之后，空闲就开一轮。
- *   write  → 一条只记录、不唤醒的 entry（带 model 视图，下一次请求能看到）。
- *   abort  → 打断当前 run。
- *
- * 注意 submit **只等准入**，不等整轮答完——否则投递泵会被一整轮堵住。
- * 返回的 `settled` 给 intake 用来判断何时清在途批次。
+ *   write → 被动写入一条模型可见事件记录（等待落盘完成），不启动运行。
+ *   wake  → 用框架的“继续运行”原语启动一次不带新用户消息的运行；会话忙时等待空闲。
+ *   abort → 打断当前 run。
  */
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
-import type { Conversation } from '@earendil-works/pi-durable';
-import type { IntakeDeps } from '../core/intake.ts';
+import { ConversationBusy } from '@earendil-works/pi-durable';
+import type { Conversation, SubmissionRecord } from '@earendil-works/pi-durable';
+import type { IntakeDeps, WakeAttempt } from '../core/intake.ts';
 
 export const EVENT_ENTRY_KIND = 'mc.event';
 
@@ -19,20 +17,21 @@ export interface BridgeHooks {
   onError?: (error: unknown) => void;
 }
 
+function isBusy(error: unknown): boolean {
+  if (error instanceof ConversationBusy) return true;
+  return error instanceof Error && error.name === 'ConversationBusy';
+}
+
+function settledStatus(record: SubmissionRecord): 'done' | 'aborted' | 'failed' {
+  if (record.status === 'done') return 'done';
+  if (record.status === 'unanswered' && record.reason === 'aborted') return 'aborted';
+  return 'failed';
+}
+
 /** 把控制面的投递出口接到一个 pi-durable 会话上。 */
 export function createIntakeDeps(conversation: Conversation, hooks: BridgeHooks = {}): IntakeDeps {
   const context = BACKGROUND_CONTEXT;
   return {
-    submit: async (text) => {
-      const submission = await conversation.submit(
-        { type: 'input', content: text, whenBusy: 'steer' },
-        context,
-      );
-      const settled = submission.wait(context);
-      // 不在这里调 requestFinished：请求标志只由 beforeRequest/afterResponse 驱动。
-      void settled.catch(() => undefined);
-      return { settled };
-    },
     write: async (_events, text) => {
       await conversation.submit(
         {
@@ -45,6 +44,28 @@ export function createIntakeDeps(conversation: Conversation, hooks: BridgeHooks 
         },
         context,
       );
+      // 只等受理：会话忙时写入排队在 inbox，后续 continue 的边界会按顺序把它放进上下文；
+      // 等待放置会堵死投递泵，运行被中止后可能永远等不到边界。
+    },
+    wake: async (): Promise<WakeAttempt> => {
+      let submission;
+      try {
+        submission = await conversation.submit({ type: 'continue' }, context);
+      } catch (error: unknown) {
+        if (isBusy(error)) {
+          const settled = conversation.waitForIdle(context).then(
+            () => 'idle' as const,
+            () => 'failed' as const,
+          );
+          return { started: false, settled };
+        }
+        throw error;
+      }
+      const settled = submission.wait(context).then(
+        (record) => settledStatus(record),
+        () => 'failed' as const,
+      );
+      return { started: true, settled };
     },
     abort: async () => {
       await conversation.abort(context);

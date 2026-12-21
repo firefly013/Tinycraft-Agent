@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
-import { GenerationTask, ToolTask, hook } from '@earendil-works/pi-durable';
+import { CompactionTask, GenerationTask, ToolTask, hook } from '@earendil-works/pi-durable';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 
 import { createBlueprint } from '../src/agent/blueprints.ts';
@@ -129,8 +129,12 @@ test('设计会话：交卷后材料统计失败必须报错，不能静默交�
   models.setProvider(faux.provider);
 
   faux.setResponses([
-    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
   ]);
 
   const session = createDesignSession({
@@ -144,15 +148,16 @@ test('设计会话：交卷后材料统计失败必须报错，不能静默交�
     mc: () => '1.21.4',
   });
   await assert.rejects(
-    () => session.run({
-      sessionId: 'session-emit-fail',
-      blueprintDir: blueprint.dir,
-      blueprintId: blueprint.id,
-      brief: '材料统计失败',
-      message: '材料统计失败',
-      revision: 1,
-      signal: new AbortController().signal,
-    }),
+    () =>
+      session.run({
+        sessionId: 'session-emit-fail',
+        blueprintDir: blueprint.dir,
+        blueprintId: blueprint.id,
+        brief: '材料统计失败',
+        message: '材料统计失败',
+        revision: 1,
+        signal: new AbortController().signal,
+      }),
     /材料统计失败/,
   );
   rmSync(base, { recursive: true, force: true });
@@ -171,8 +176,12 @@ test('设计会话：不确定时先查 CLI 教程，并能完整拿到教程输
 
   faux.setResponses([
     fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['tutorial', '--list'] })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
   ]);
 
   const session = createDesignSession({
@@ -185,8 +194,19 @@ test('设计会话：不确定时先查 CLI 教程，并能完整拿到教程输
     mcBuild: { ...fakeMcBuild(), run: async () => ({ code: 0, stdout: tutorial, stderr: '' }) },
     mc: () => '1.21.4',
     hooks: [
-      hook(GenerationTask, { beforeRequest: (request) => { promptSeen = JSON.stringify(request.messages).includes('先查教程'); return undefined; } }),
-      hook(ToolTask, { afterTool: (call, result) => { if (call.name === 'runMcBuild') seen = result.output?.map((part) => part.type === 'text' ? part.text : '').join('') ?? ''; return undefined; } }),
+      hook(GenerationTask, {
+        beforeRequest: (request) => {
+          promptSeen = JSON.stringify(request.messages).includes('先查教程');
+          return undefined;
+        },
+      }),
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen = result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '';
+          return undefined;
+        },
+      }),
     ],
   });
   const result = await session.run({
@@ -214,17 +234,25 @@ test('设计会话：SQLite 持久化后，第二次运行继续第一次对话'
   models.setProvider(faux.provider);
   let secondRequest = '';
 
-  const makeSession = () => createDesignSession({
-    models,
-    model: { provider: 'faux', modelId: faux.getModel().id },
-    blueprintsRoot: root,
-    workspaceRoot: base,
-    storagePath,
-    sessionId: 'session-persist',
-    mcBuild: fakeMcBuild(),
-    mc: () => '1.21.4',
-    hooks: [hook(GenerationTask, { beforeRequest: (request) => { secondRequest = JSON.stringify(request.messages); return undefined; } })],
-  });
+  const makeSession = () =>
+    createDesignSession({
+      models,
+      model: { provider: 'faux', modelId: faux.getModel().id },
+      blueprintsRoot: root,
+      workspaceRoot: base,
+      storagePath,
+      sessionId: 'session-persist',
+      mcBuild: fakeMcBuild(),
+      mc: () => '1.21.4',
+      hooks: [
+        hook(GenerationTask, {
+          beforeRequest: (request) => {
+            secondRequest = JSON.stringify(request.messages);
+            return undefined;
+          },
+        }),
+      ],
+    });
   const input = {
     sessionId: 'session-persist',
     blueprintDir: blueprint.dir,
@@ -236,15 +264,24 @@ test('设计会话：SQLite 持久化后，第二次运行继续第一次对话'
   };
 
   faux.setResponses([
-    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('finish', { summary: '第一次交付', tags: '', reusable: false })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '第一次交付', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
   ]);
   const first = await makeSession().run(input);
   assert.equal(first?.summary, '第一次交付');
 
   faux.setResponses([
-    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone'); builder.set(1, 0, 0, 'stone');" })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('finish', { summary: '第二次交付', tags: '', reusable: false })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage(
+      [fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone'); builder.set(1, 0, 0, 'stone');" })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '第二次交付', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
   ]);
   const second = await makeSession().run({ ...input, brief: '', message: '在旁边再加一块石头', revision: 2 });
   assert.equal(second?.summary, '第二次交付');
@@ -265,9 +302,15 @@ test('设计会话：mc-build 的 stdout/stderr 超过旧上限仍完整返回',
   let seen = '';
 
   faux.setResponses([
-    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--json'] })], { stopReason: 'toolUse' }),
-    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--json'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
   ]);
 
   const session = createDesignSession({
@@ -279,7 +322,15 @@ test('设计会话：mc-build 的 stdout/stderr 超过旧上限仍完整返回',
     sessionId: 'session-long-output',
     mcBuild: { ...fakeMcBuild(), run: async () => ({ code: 0, stdout, stderr }) },
     mc: () => '1.21.4',
-    hooks: [hook(ToolTask, { afterTool: (call, result) => { if (call.name === 'runMcBuild') seen = result.output?.map((part) => part.type === 'text' ? part.text : '').join('') ?? ''; return undefined; } })],
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen = result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '';
+          return undefined;
+        },
+      }),
+    ],
   });
   const result = await session.run({
     sessionId: 'session-long-output',
@@ -293,5 +344,66 @@ test('设计会话：mc-build 的 stdout/stderr 超过旧上限仍完整返回',
   assert.ok(result != null);
   assert.ok(seen.includes(stdout));
   assert.ok(seen.includes(stderr));
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：压缩策略按模型窗口推导，小窗口会话会触发压缩', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-compact-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '压缩塔', { mc: '1.21.4' });
+  const storagePath = join(base, 'session.db');
+  const faux = fauxProvider({ models: [{ id: 'faux-small', contextWindow: 1_000, maxTokens: 200 }] });
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let compacted = false;
+  const makeSession = () =>
+    createDesignSession({
+      models,
+      model: { provider: 'faux', modelId: 'faux-small' },
+      blueprintsRoot: root,
+      workspaceRoot: base,
+      storagePath,
+      sessionId: 'session-compact',
+      mcBuild: fakeMcBuild(),
+      mc: () => '1.21.4',
+      hooks: [
+        hook(CompactionTask, {
+          beforeCompact: () => {
+            compacted = true;
+            return undefined;
+          },
+        }),
+      ],
+    });
+  const input = {
+    sessionId: 'session-compact',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '放一块石头',
+    message: '放一块石头',
+    revision: 1,
+    signal: new AbortController().signal,
+  };
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '第一次交付', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+  assert.equal((await makeSession().run(input))?.summary, '第一次交付');
+  faux.setResponses([
+    fauxAssistantMessage('## Goal\n继续'),
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '第二次交付', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+  const second = await makeSession().run({ ...input, message: '继续'.repeat(20_000), revision: 2 });
+  assert.equal(second?.summary, '第二次交付');
+  assert.equal(compacted, true, '建筑子会话使用按窗口推导的压缩策略并触发压缩');
   rmSync(base, { recursive: true, force: true });
 });

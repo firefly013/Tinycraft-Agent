@@ -1,7 +1,7 @@
 /** 液体风险判定：按动作后身体位置做连通性/洪水填充，而不是只看目标邻格。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { digLiquidRisk } from '../src/body/liquid_risk.ts';
+import { digLiquidRisk, liquidReachRisk } from '../src/body/liquid_risk.ts';
 
 type BlockName = string;
 
@@ -116,4 +116,15 @@ test('液体判定：自己已经泡在水里的脚格不算“挖开导致的�
     },
   );
   assert.equal(digLiquidRisk(bot, { x: 1, y: 64, z: 0 }), null);
+});
+
+test('液体判定：搜索预算耗尽返回 unknown 风险，不能按无风险处理', () => {
+  const blockAt = (pos: unknown) => ({ name: 'air', boundingBox: 'empty', position: pos });
+  const risk = liquidReachRisk({
+    blockAt,
+    bodyCells: [{ x: 0, y: 64, z: 0, where: '脚下' }],
+    maxVisited: 1,
+  });
+  assert.equal(risk?.kind, 'unknown');
+  assert.equal(risk?.where, '脚下');
 });

@@ -22,6 +22,10 @@ export interface BodyLock {
   interruptible: boolean;
   /** 这个动作有没有续做钩子；有才存 pendingResume。 */
   resumable: boolean;
+  /** 被反射抢占时能不能原地挂起（保留活执行体，恢复后继续，不重放）。只有同时 resumable 才有意义。 */
+  suspendable?: boolean;
+  /** 脚本在当前作用域内声明负责的反射名；只在模型动作持锁期间有效，随锁保存/恢复/清空。 */
+  overrides?: readonly string[];
   /** 执行中上报的检查点；控制面不解包。 */
   checkpoint?: unknown;
   /**
@@ -37,6 +41,10 @@ export interface PendingResume {
   args: unknown;
   /** 身体上报的进度；没有就重新开始。 */
   checkpoint?: unknown;
+  /** 挂起动作恢复后仍可再次挂起；普通续做动作没有这个标记。 */
+  suspendable?: boolean;
+  /** 挂起跨越反射期间保留的反射覆盖声明。 */
+  overrides?: readonly string[];
   at: number;
 }
 
@@ -55,6 +63,8 @@ export function initialState(): ControlState {
 
 export type Effect =
   | { kind: 'cancel-action' }
+  /** 可挂起动作被抢占：保留执行体，暂停当前尝试，等反射结束后从原处继续。 */
+  | { kind: 'suspend-action' }
   /** 让位给模型：把正在跑的那个反射打断。 */
   | { kind: 'cancel-reflex' }
   | { kind: 'resume'; tool: string; args: unknown; checkpoint?: unknown }
@@ -73,9 +83,10 @@ function argsHint(args: unknown): string {
 }
 
 export type Input =
-  | { kind: 'claim-model'; tool: string; args: unknown; resumable?: boolean }
+  | { kind: 'claim-model'; tool: string; args: unknown; resumable?: boolean; suspendable?: boolean }
   | { kind: 'claim-reflex'; name: string; priority: number; interruptible?: boolean; yieldToModel?: boolean }
   | { kind: 'checkpoint'; value: unknown }
+  | { kind: 'overrides'; names: readonly string[] }
   | { kind: 'reflex-done'; name: string }
   | { kind: 'action-done'; epoch: number }
   | { kind: 'stop' };
@@ -127,6 +138,7 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
             startedAt: now,
             interruptible: true,
             resumable: input.resumable ?? false,
+            ...(input.suspendable === true ? { suspendable: true } : {}),
           };
           return {
             state: { ...state, body },
@@ -145,6 +157,7 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
         startedAt: now,
         interruptible: true,
         resumable: input.resumable ?? false,
+        ...(input.suspendable === true ? { suspendable: true } : {}),
       };
       return {
         state: { ...state, body },
@@ -175,22 +188,25 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
         };
       }
       if (holder.by === 'model') {
+        const suspendable = holder.suspendable === true && holder.resumable;
         const pendingResume: PendingResume | null = holder.resumable
           ? {
               tool: holder.name,
               args: holder.args,
               ...(holder.checkpoint === undefined ? {} : { checkpoint: holder.checkpoint }),
+              ...(suspendable ? { suspendable: true } : {}),
+              ...(holder.overrides == null ? {} : { overrides: holder.overrides }),
               at: now,
             }
           : null;
         return {
           state: { ...state, body: next, pendingResume },
-          effects: [{ kind: 'cancel-action' }],
+          effects: [{ kind: suspendable ? 'suspend-action' : 'cancel-action' }],
           outcome: 'applied',
           trace: note(
             now,
             'preempt',
-            `${input.name}(prio ${input.priority}) ← model ${holder.name}${pendingResume == null ? '（不续做）' : '（存续做）'}`,
+            `${input.name}(prio ${input.priority}) ← model ${holder.name}${pendingResume == null ? '（不续做）' : suspendable ? '（挂起）' : '（存续做）'}`,
           ),
         };
       }
@@ -217,6 +233,19 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
       };
     }
 
+    case 'overrides': {
+      if (state.body == null || state.body.by !== 'model') {
+        return reject(state, now, 'overrides：没有模型动作');
+      }
+      const names = [...new Set(input.names)];
+      return {
+        state: { ...state, body: { ...state.body, overrides: names } },
+        effects: [],
+        outcome: 'applied',
+        trace: note(now, 'overrides', names.length === 0 ? '清空' : names.join(',')),
+      };
+    }
+
     case 'reflex-done': {
       const holder = state.body;
       if (holder == null || holder.by !== 'reflex' || holder.name !== input.name) {
@@ -239,6 +268,8 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
         startedAt: now,
         interruptible: true,
         resumable: true,
+        ...(pending.suspendable === true ? { suspendable: true } : {}),
+        ...(pending.overrides == null ? {} : { overrides: pending.overrides }),
         ...(pending.checkpoint === undefined ? {} : { checkpoint: pending.checkpoint }),
       };
       const resume: Effect =
@@ -301,5 +332,9 @@ export function describe(state: ControlState, now = Date.now()): string {
     state.pendingResume == null
       ? ''
       : ` resume=${state.pendingResume.tool}(${state.pendingResume.checkpoint === undefined ? '重新开始' : '有检查点'})`;
-  return `body=${body}${resume} epoch=${state.epoch}`;
+  const overrides =
+    state.body?.by === 'model' && state.body.overrides != null && state.body.overrides.length > 0
+      ? ` overrides=${state.body.overrides.join(',')}`
+      : '';
+  return `body=${body}${overrides}${resume} epoch=${state.epoch}`;
 }

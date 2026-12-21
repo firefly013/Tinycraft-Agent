@@ -3,7 +3,7 @@
  *
  * 单进程里它就是一个模块，不是子进程。只做三件事：
  *   1. 连接（mineflayer）；
- *   2. 把原生回调翻译成事件（等级由生产者定：chat L3、扣血 L2、死亡 L4）；
+ *   2. 把原生回调翻译成事件（等级由生产者定：chat L3、危险/状态 L2、死亡 L5）；
  *   3. 把工具名分发到原语。
  *
  * 不做任何判断：不拦截、不筛选、不替模型决定。
@@ -13,24 +13,26 @@ import type { ActionContext, Body, GuardNote } from '../shared/body.ts';
 import type { EventPhase, Kind, Level, LogEvent } from '../core/events.ts';
 import { classifyChat } from '../core/chat.ts';
 import { createBuildPrimitives } from './build.ts';
+import { TOOL_BY_NAME } from './catalog.ts';
 import type { McBuild } from './mcbuild.ts';
 import type { PlaceOps } from './place_bot.ts';
-import { assessCombat, armorPoints, combatPower, isInWaterLike, mobPower, scanTargets } from './combat.ts';
-import { runSafeRetreat, type RetreatDeps, type RetreatObservation } from './retreat.ts';
+import { assessCombat, armorPoints, combatPower, isInWaterLike, mobPower, scanTargets, scanThreats } from './combat.ts';
+import { runSafeRetreat, type RetreatDeps, type RetreatObservation, type RetreatOutcome } from './retreat.ts';
 import { createRetreatWalker } from './retreat_pathfinder.ts';
 import { isAutoEatFood } from './food.ts';
-import { inventoryItems } from './items.ts';
+import { inventoryItems, stripNamespace } from './items.ts';
 import { ConditionTracker, type StateObservation } from './conditions.ts';
-import { isLiquidBlock, pathfinderAvoidNames } from './hazards.ts';
-import { blockOpensLiquidRisk } from './liquid_risk.ts';
-import { describeFindBlock } from './ores.ts';
+import { createScriptPrimitive, type ScriptHost } from './script.ts';
+import { checkArgs } from '../shared/tools.ts';
+import { attachNavigator } from './navigator.ts';
+import { blockKnown, describeFindBlock, findNearestBlock } from './ores.ts';
 import { makePrimitives } from './primitives.ts';
 import { ObservationStore } from './slots.ts';
 import { MLG_FALL_VELOCITY, mlgWithBest, planMlg } from './mlg.ts';
-import type { MovementProfile, Primitive } from './primitives.ts';
+import type { Primitive } from './primitives.ts';
 import { renderSnapshot, sampleNearbyPlayers, snapshotFromBot } from './live_state.ts';
 import { PERCEPTION_RADIUS, dimensionName } from '../shared/live_state.ts';
-import { COMBAT_REFLEX, EAT_REFLEX, FLEE_REFLEX, MLG_REFLEX, PICKUP_REFLEX } from './reflexes.ts';
+import { COMBAT_REFLEX, EAT_REFLEX, FLEE_REFLEX, MLG_REFLEX, PICKUP_REFLEX, REFLEXES } from './reflexes.ts';
 import {
   PICKUP_GIVE_UP_MS,
   PICKUP_HARD_MS,
@@ -46,18 +48,15 @@ import {
 // 下运行时不可靠，统一走 createRequire。
 const require = createRequire(import.meta.url);
 const mineflayer = require('mineflayer') as { createBot(options: Record<string, unknown>): AnyBot };
-const pathfinder = (require('mineflayer-pathfinder') as { pathfinder: (bot: AnyBot) => void }).pathfinder;
 const collectBlock = (require('mineflayer-collectblock') as { plugin: (bot: AnyBot) => void }).plugin;
 const customPvpModule = require('@nxg-org/mineflayer-custom-pvp') as {
   default?: (bot: AnyBot) => void;
 };
 const customPvp = customPvpModule.default ?? (customPvpModule as unknown as (bot: AnyBot) => void);
-const Movements = (require('mineflayer-pathfinder') as { Movements: new (bot: AnyBot) => AnyMovements }).Movements;
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type AnyBot = any;
-type AnyMovements = any;
 
 export interface BodyOptions {
   host: string;
@@ -145,160 +144,6 @@ const REGEN_FOOD_MIN = 18;
 const FULL_FOOD = 20;
 
 /**
- * 挖开这个方块之后，液体能不能经周围通道流到挖开的格子上？
- *
- * 统一走共享的液体安全判定（反向连通 + 洪水填充）；A* 会对候选挖掘反复调用，
- * 给一个收紧的搜索预算。
- */
-function breakOpensLiquidRisk(bot: AnyBot, block: any): boolean {
-  const position = block?.position;
-  if (position == null) return false;
-  return blockOpensLiquidRisk(
-    (x, y, z) => {
-      try {
-        return bot.blockAt(new Vec3(x, y, z), false);
-      } catch {
-        return null;
-      }
-    },
-    position,
-    { maxVisited: 256, maxUp: 12, maxHorizontal: 7 },
-  );
-}
-
-/**
- * 最大自由度的 pathfinder 配置。
- *
- * GoTo 是核心移动工具，必须能挖穿、垫柱、跳远、从竖井/地下出来；
- * 不再保留“赶路不许挖”的第二套配置——那正是地下 NoPath 的根因。
- * 自由度的硬边界是**不掉血**：下落最多 3 格（MC 从第 4 格才开始摔伤），
- * 并避开岩浆、火、仙人掌、甜浆果、岩浆块等伤害方块；不做无碰撞自由移动。
- */
-export function createMovements(bot: AnyBot): MovementProfile | null {
-  try {
-    const reach = new Movements(bot);
-    reach.canDig = true;
-    reach.digCost = 1; // 挖也是合法路径，不再为省工具而绕死路
-    reach.placeCost = 1;
-    reach.allow1by1towers = true; // 出竖井/上地表
-    reach.allowParkour = true;
-    reach.allowSprinting = true;
-    reach.allowFreeMotion = false; // 不穿墙；否则不是寻路
-    reach.maxDropDown = 3; // 3 格落差不摔伤（第 4 格起才掉血）；掉血时 goTo 还有硬停
-    // 生存契约：自动寻路不进水。代价调到极高，A* 只在别无选择时才考虑水域；
-    // 同时禁止"从高处跳进水里当捷径"。
-    reach.liquidCost = 1_000_000;
-    reach.infiniteLiquidDropdownDistance = false;
-
-    // 背包里常见的方块都允许当垫脚石，避免“有方块但 pathfinder 不知道”
-    const scaffoldingNames = [
-      'dirt',
-      'cobblestone',
-      'stone',
-      'netherrack',
-      'deepslate',
-      'cobbled_deepslate',
-      'andesite',
-      'diorite',
-      'granite',
-      'tuff',
-      'calcite',
-      'basalt',
-      'blackstone',
-      'sand',
-      'gravel',
-      'oak_planks',
-      'spruce_planks',
-      'birch_planks',
-      'jungle_planks',
-      'acacia_planks',
-      'dark_oak_planks',
-      'mangrove_planks',
-      'cherry_planks',
-      'crimson_planks',
-      'warped_planks',
-      'snow_block',
-      'clay',
-      'mossy_cobblestone',
-    ];
-    for (const name of scaffoldingNames) {
-      const item = bot.registry?.itemsByName?.[name];
-      if (item?.id != null) reach.scafoldingBlocks.push(item.id);
-    }
-
-    // 有害方块统一从 hazards.ts 取；新增一类只改表，不再改这里。
-    // 水/岩浆/火/岩浆块等都在表里；水走得进去就出不来，过河靠 placeCost 搭桥。
-    for (const name of pathfinderAvoidNames()) {
-      const block = bot.registry?.blocksByName?.[name];
-      if (block?.id != null) reach.blocksToAvoid.add(block.id);
-    }
-
-    // 库的 `dontCreateFlow` 只挡紧邻一格；共享液体判定负责更远的连通水流：
-    // 水可以先流进旁边空气格、再灌进刚挖开的洞（历史"斜着挖穿水层"就是这样）。
-    const baseSafeToBreak = reach.safeToBreak.bind(reach);
-    reach.safeToBreak = (block: any): boolean => baseSafeToBreak(block) && !breakOpensLiquidRisk(bot, block);
-
-    // A* 默认只思考 5 秒；长距离/复杂洞穴里会假性 NoPath。给核心工具足够预算。
-    if (bot.pathfinder != null) {
-      bot.pathfinder.thinkTimeout = Math.max(Number(bot.pathfinder.thinkTimeout) || 0, 20_000);
-      bot.pathfinder.searchRadius = -1;
-    }
-    bot.collectBlock.movements = reach;
-    bot.pathfinder.setMovements(reach);
-    return { reach };
-  } catch {
-    return null;
-  }
-}
-
-/** 从 pathfinder 的 goal 里取目标坐标；GoalFollow 从实体位置取。 */
-function goalTarget(goal: unknown): { x: number; y: number | null; z: number } | null {
-  if (goal == null || typeof goal !== 'object') return null;
-  const raw = goal as {
-    x?: unknown;
-    y?: unknown;
-    z?: unknown;
-    entity?: { position?: { x?: unknown; y?: unknown; z?: unknown } };
-  };
-  const source = raw.entity?.position ?? raw;
-  const x = Number(source.x);
-  const z = Number(source.z);
-  if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
-  const y = Number.isFinite(Number(source.y)) ? Math.floor(Number(source.y)) : null;
-  return { x: Math.floor(x), y, z: Math.floor(z) };
-}
-
-/**
- * 统一拦截：任何 `pathfinder.goto` 的目标点落在液体里就拒绝。
- *
- * 一处收口，模型动作、反射、脚本全部生效——不主动进水域/岩浆。
- * 高液体代价只影响“路径成本”，管不到“目标点本身在水里”；这里补上。
- */
-function guardLiquidGoals(bot: AnyBot, noteGuard: (note: GuardNote) => void): void {
-  const pathfinder = (bot as { pathfinder?: { goto?: (...args: any[]) => Promise<void> } }).pathfinder;
-  if (pathfinder == null || typeof pathfinder.goto !== 'function') return;
-  const original = pathfinder.goto.bind(pathfinder);
-  pathfinder.goto = async (...args: any[]): Promise<void> => {
-    const target = goalTarget(args[0]);
-    if (target != null) {
-      const feet = Math.floor(Number(bot.entity?.position?.y ?? target.y ?? 0));
-      const ys = target.y == null ? [feet, feet + 1] : [target.y, target.y + 1];
-      for (const y of ys) {
-        const block = bot.blockAt(new Vec3(target.x, y, target.z), false);
-        if (isLiquidBlock(block)) {
-          noteGuard({
-            guard: 'goto-liquid',
-            detail: `寻路目标 (${target.x}, ${y}, ${target.z}) 是液体，不主动进水/岩浆`,
-          });
-          throw new Error(`拒绝寻路：目标 (${target.x}, ${y}, ${target.z}) 是液体，不主动进水/岩浆`);
-        }
-      }
-    }
-    return original(...args);
-  };
-}
-
-/**
  * custom-pvp 视线门修复：插件 rotate() 瞄的是目标 AABB 顶部（position + height）。
  * 对蜘蛛这类矮目标，机器人眼高 1.62、攻击距离 3 格时，射线经过 AABB 近侧面会从
  * 身体上方掠过 → wasVisible=false → attemptAttack 直接返回、不发攻击（真机复现：
@@ -381,7 +226,17 @@ function senderUsername(bot: AnyBot, data: PlayerChatPacket): string | null {
 }
 
 export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
-  bot.loadPlugin(pathfinder);
+  /** 守卫观测出口：每次守卫拒绝/避开目标留一条结构化记录；观测失败不影响动作。 */
+  const noteGuard = (note: GuardNote): void => {
+    if (options.onGuard == null) return;
+    try {
+      options.onGuard(note);
+    } catch {
+      // 吞掉：观测钩子失败不影响动作。
+    }
+  };
+  // 寻路收口：加载 pathfinder 插件 + 装液体守卫，返回唯一的 Navigator。
+  const nav = attachNavigator(bot, { onGuard: noteGuard });
   // custom-pvp：同时装上 swordpvp（近战）与 bowpvp（远程）。战斗只走它，不另建路径。
   try {
     bot.loadPlugin(customPvp);
@@ -432,31 +287,13 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     { ...(options.canStartReflex == null ? {} : { canBegin: options.canStartReflex }) },
   );
 
-  /** 守卫观测出口：每次守卫拒绝/避开目标留一条结构化记录；观测失败不影响动作。 */
-  const noteGuard = (note: GuardNote): void => {
-    if (options.onGuard == null) return;
-    try {
-      options.onGuard(note);
-    } catch {
-      // 吞掉：观测钩子失败不影响动作。
-    }
-  };
-
-  // Movements 依赖 registry 与插件注入，必须等 spawn 之后才构造；
-  // 之前同步构造 100% 失败并被 catch 吞掉。
-  let movements: MovementProfile | null = null;
-  let liquidGuardInstalled = false;
-  const initMovements = (): void => {
-    // 液体目标拦截与 Movements 无关：先装，保证所有 goto 都被收口。
-    if (!liquidGuardInstalled) {
-      guardLiquidGoals(bot, noteGuard);
-      liquidGuardInstalled = true;
-    }
-    if (movements != null) return;
-    // 注册表都没有（假 bot / 插件未注入）就不算失败，等下次需要时再试。
-    if (bot.registry == null) return;
-    movements = createMovements(bot);
-    if (movements == null) {
+  let spawned = false;
+  const spawnWaiters: Array<() => void> = [];
+  const onSpawn = (): void => {
+    spawned = true;
+    // Movements 依赖 registry 与插件注入，必须等 spawn 之后才构造；
+    // 注册表还没到位就不算失败，等下次 spawn 再试。
+    if (bot.registry != null && !nav.ensureMovements()) {
       emit({
         type: 'system.error',
         kind: 'World',
@@ -464,13 +301,6 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         text: 'Movements 初始化失败：寻路会用默认配置（可能乱挖）',
       });
     }
-  };
-
-  let spawned = false;
-  const spawnWaiters: Array<() => void> = [];
-  const onSpawn = (): void => {
-    spawned = true;
-    initMovements();
     startVision();
     for (const resolve of spawnWaiters.splice(0)) resolve();
   };
@@ -545,7 +375,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     return renderSnapshot(state, options.snapshotSections);
   };
   const primitives: Record<string, Primitive> = {
-    ...makePrimitives(bot, { movements: () => movements, onGuard: noteGuard, observations }),
+    ...makePrimitives(bot, { onGuard: noteGuard, observations }),
     ...(options.build == null
       ? {}
       : createBuildPrimitives(bot, {
@@ -559,6 +389,61 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     const primitive = primitives[name];
     return primitive == null ? `身体没有这个动作：${name}` : primitive(args, context);
   };
+
+  // 脚本执行：动作名取已装配的原语（含建筑原语，不含 RunScript 自己）；调用复用同一
+  // 参数校验与原语入口，不另写一套动作实现。只读观测走快照采样与既有方块查找。
+  const scriptHost: ScriptHost = {
+    actions: Object.keys(primitives),
+    validateAction: (name, args) => {
+      const declaration = TOOL_BY_NAME.get(name);
+      if (declaration == null) return { ok: false, message: `身体没有这个动作：${name}` };
+      const descriptions =
+        typeof args.descriptions === 'string' && args.descriptions.trim() !== ''
+          ? args.descriptions
+          : `脚本内调用 ${name}`;
+      const checked = checkArgs(declaration, { ...args, descriptions });
+      if (!checked.ok) {
+        return {
+          ok: false,
+          message: `参数不对：${checked.issues.map((issue) => `${issue.path} ${issue.message}`).join('；')}`,
+        };
+      }
+      return { ok: true, args: checked.args };
+    },
+    invoke: (name, args, context) => runPrimitive(name, args, context),
+    resume: async (name, args, context, checkpoint) => {
+      const primitive = primitives[name];
+      if (typeof primitive?.resume === 'function') return primitive.resume.call(primitive, args, context, checkpoint);
+      return runPrimitive(name, args, context);
+    },
+    canResume: (name) => typeof primitives[name]?.resume === 'function',
+    stop: async (name, _args, context, checkpoint) => {
+      const primitive = primitives[name];
+      if (typeof primitive?.stop !== 'function') return '';
+      return primitive.stop.call(primitive, context, checkpoint);
+    },
+    observe: () => snapshotFromBot(bot, options.goal(), options.action?.() ?? null, vision),
+    locateBlock: (name, radius) => {
+      const key = stripNamespace(name);
+      if (key === '') throw new Error('locateBlock 需要方块 id');
+      if (!blockKnown(bot, key)) throw new Error(`没有叫 ${key} 的方块`);
+      const block = findNearestBlock(bot, key, radius);
+      if (block == null) return null;
+      const pos = bot.entity?.position;
+      let distance: number | null = null;
+      if (pos != null) {
+        const dx = block.position.x + 0.5 - pos.x;
+        const dy = block.position.y + 0.5 - pos.y;
+        const dz = block.position.z + 0.5 - pos.z;
+        distance = Math.round(Math.hypot(dx, dy, dz) * 10) / 10;
+      }
+      return { name: key, x: block.position.x, y: block.position.y, z: block.position.z, distance };
+    },
+    reflexNames: REFLEXES.map((reflex) => reflex.name),
+    overridableReflexes: REFLEXES.filter((reflex) => reflex.overridable === true).map((reflex) => reflex.name),
+  };
+  const { primitive: scriptPrimitive, shutdown: shutdownScript } = createScriptPrimitive(scriptHost);
+  primitives.RunScript = scriptPrimitive;
 
   // 聊天路由（去文本匹配 A 阶段）：玩家话只从结构化 playerChat 包来；服务器回执只从
   // systemChat 包来（下面的 message 事件 system 位）。不再用 mineflayer 的 chat/whisper
@@ -713,8 +598,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   /**
    * 危险脱离的时间回差：连续这么多次扫描都不判 flee 才发 exit。
    *
-   * "危险"会抖（怪走两步又回来），一抖就再叫醒模型一次；同一次危险不需要
-   * 第二个 enter——回差由条件监测器统一持有，身体侧不再有布尔锁存。
+   * "危险"会抖（怪走两步又回来），抖动不能重复发 enter 或唤醒模型；同一次危险
+   * 不需要第二个 enter——回差由条件监测器统一持有，身体侧不再有布尔锁存。
    */
   const DANGER_CLEAR_SCANS = 30;
   /** 逃跑扫描半径：覆盖末影人/恶魂的 64 格仇恨 × 1.25 的安全线。 */
@@ -736,7 +621,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   /**
    * danger 是状态条件：扫描判定落进观测格，监测器采样时成对发 enter/exit。
-   * enter L3（唤醒求策）/ exit L2（只记录"解除了"）；回差 30 次扫描。
+   * enter/exit 都是 L2（只记录）：逃跑由反射处理，不唤醒模型；回差 30 次扫描。
    */
   interface DangerData {
     self: ReturnType<typeof combatSelf>;
@@ -751,9 +636,9 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     evaluate: () => [dangerObs],
     enter: (obs) => {
       const data = obs.data as DangerData | undefined;
-      if (data == null) return { level: 3, text: '危险：附近出现了打不过的目标。' };
+      if (data == null) return { level: 2, text: '危险：附近出现了打不过的目标。' };
       return {
-        level: 3,
+        level: 2,
         text: dangerText(data.self, data.hostiles, data.plan),
         payload: { action: 'flee', ttk: data.plan.ttk, ttd: data.plan.ttd },
       };
@@ -832,7 +717,24 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       const d = data as { reason: string };
       return { level: 5, silent: true, text: `开撤：${d.reason}`, payload: {} };
     },
-    exit: () => ({ level: 5, silent: true, text: '撤退结束：身体已安全。', payload: {} }),
+    exit: (data) => {
+      const d = data as { outcome?: RetreatOutcome } | undefined;
+      if (d?.outcome === 'no-way') {
+        // 找不到路线不是安全：唤醒模型，让它决定挖通道/垫脚/战斗/换位置。
+        return {
+          level: 3,
+          text: '撤退失败：找不到可行的安全撤退路线，威胁仍在。',
+          payload: { outcome: 'no-way' },
+        };
+      }
+      if (d?.outcome === 'aborted') {
+        return { level: 5, silent: true, text: '撤退中止（未确认安全）。', payload: { outcome: 'aborted' } };
+      }
+      if (d?.outcome === 'safe') {
+        return { level: 5, silent: true, text: '撤退结束：身体已安全。', payload: { outcome: 'safe' } };
+      }
+      return { level: 5, silent: true, text: '撤退结束。', payload: {} };
+    },
   });
   /**
    * eat 是活动条件（A2）：enter/exit 都静默——平时维护饱食度，不应无条件打断模型；
@@ -894,6 +796,24 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     exit: () => ({ level: 5, silent: true, text: '落地水结束。', payload: {} }),
   });
 
+  /** 威胁集合的稳定签名：怪 id + 取整坐标。局面变了才允许无路失败后重新尝试。 */
+  const threatKeyOf = (hostiles: readonly ReturnType<typeof scanTargets>[number][]): string =>
+    [...hostiles]
+      .sort((a, b) => a.id - b.id)
+      .map(
+        (mob) => `${mob.id}:${Math.round(mob.position.x)},${Math.round(mob.position.y)},${Math.round(mob.position.z)}`,
+      )
+      .join('|');
+
+  const selfPositionKey = (): string => {
+    const p = bot.entity?.position;
+    return p == null ? '' : `${Math.floor(p.x)},${Math.floor(p.y)},${Math.floor(p.z)}`;
+  };
+
+  const FLEE_NO_WAY_RETRY_MS = 15_000;
+  /** 无路可走的退避：同一威胁、同一位置、15 秒内不反复触发注定失败的撤退。 */
+  let fleeNoWay: { threatKey: string; posKey: string; until: number } | null = null;
+
   /** 判到打不过的公共路径（A3）：危险判定落地 + 武装撤退反射；扫描与 KillAura 中途都用它。 */
   const signalFlee = (
     self: ReturnType<typeof combatSelf>,
@@ -901,30 +821,39 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     plan: ReturnType<typeof assessCombat>,
   ): void => {
     noteDanger(self, hostiles, plan);
+    if (fleeNoWay != null) {
+      const sameThreat = threatKeyOf(hostiles) === fleeNoWay.threatKey;
+      const samePos = selfPositionKey() === fleeNoWay.posKey;
+      if (Date.now() < fleeNoWay.until && sameThreat && samePos) return;
+      fleeNoWay = null;
+    }
     conditions.begin(FLEE_REFLEX, { reason: plan.reason });
   };
 
-  /** 扫描半径内的所有敌对目标（食物不算）。 */
-  const nearbyHostiles = (): ReturnType<typeof scanTargets> =>
-    scanTargets(bot, FLEE_SCAN_RADIUS).filter((target) => target.kind !== 'food');
-
   /**
-   * 撤退执行：交给独立的安全撤退模块——每轮重新扫描敌对目标、全局按安全间距
-   * 排序真实可站立干点、逐个精确节点受控行走（超时/无路/中止先停稳），直到
-   * 所有敌对目标都超出各自安全距离，或被抢占/停机。
+   * 撤退执行：交给独立的安全撤退模块——每轮重新扫描能锁定/已锁定仇恨的目标，
+   * 全局按安全间距排序真实可站立干点、逐个精确节点受控行走，直到所有威胁都超出
+   * 各自安全距离（或明确无路/被抢占）。撤退开始后跟踪原有威胁直到甩出安全线外，
+   * 避免怪暂时脱锁/隔墙就提前判安全；期间新锁定仇恨的怪加入同一趟撤退。
    */
-  const fleeFromDanger = async (signal: AbortSignal): Promise<void> => {
-    if (bot.pathfinder?.goto == null) return;
+  const fleeFromDanger = async (signal: AbortSignal): Promise<RetreatOutcome> => {
+    if (bot.pathfinder?.goto == null) return 'no-way';
+    const tracked = new Set<number>();
     const deps: RetreatDeps = {
       selfPosition: () => {
         const position = bot.entity?.position;
         return position == null ? null : { x: position.x, y: position.y, z: position.z };
       },
-      hostiles: () =>
-        nearbyHostiles().map((mob) => ({
-          name: mob.name,
-          position: { x: mob.position.x, y: mob.position.y, z: mob.position.z },
-        })),
+      hostiles: () => {
+        const threats = scanThreats(bot, FLEE_SCAN_RADIUS);
+        for (const threat of threats) tracked.add(threat.id);
+        return scanTargets(bot, FLEE_SCAN_RADIUS)
+          .filter((mob) => mob.kind !== 'food' && tracked.has(mob.id))
+          .map((mob) => ({
+            name: mob.name,
+            position: { x: mob.position.x, y: mob.position.y, z: mob.position.z },
+          }));
+      },
       blockAt: (x, y, z) => {
         try {
           return bot.blockAt(new Vec3(x, y, z), false);
@@ -936,30 +865,45 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       walker: createRetreatWalker(bot),
       ...(options.onRetreat == null ? {} : { observe: options.onRetreat }),
     };
-    await runSafeRetreat(deps, signal);
+    const outcome = await runSafeRetreat(deps, signal);
+    if (outcome === 'safe') {
+      fleeNoWay = null;
+    } else if (outcome === 'no-way') {
+      const hostiles = scanThreats(bot, FLEE_SCAN_RADIUS);
+      fleeNoWay = {
+        threatKey: threatKeyOf(hostiles),
+        posKey: selfPositionKey(),
+        until: Date.now() + FLEE_NO_WAY_RETRY_MS,
+      };
+    }
+    return outcome;
   };
 
   /** 每秒一次战斗扫描：危险判定落进观测格（成对事件由监测器发）；安全时按同层目标发起战斗接管。 */
   const scanCombat = (): void => {
     if (!combatEnabled || combatReflexRunning) return;
     if (bot.entity == null) return; // 还没出生：没有坐标就没法算战斗
-    const targets = scanTargets(bot, 16);
-    const hostiles = targets.filter((target) => target.kind !== 'food');
     const self = combatSelf();
-    const plan = hostiles.length > 0 ? assessCombat(self, hostiles) : null;
+    // 威胁 = 能锁定或已锁定仇恨的怪（按仇恨机制 + 视线，不是固定半径）。
+    const threats = scanThreats(bot, FLEE_SCAN_RADIUS);
+    const plan = threats.length > 0 ? assessCombat(self, threats) : null;
 
     // 打不过：与 KillAura 中途判 flee 走同一条路径（A3）——危险判定落地 + 武装撤退。
     if (plan?.action === 'flee') {
-      signalFlee(self, hostiles, plan);
+      signalFlee(self, threats, plan);
       return;
     }
     dangerObs = { key: 'danger', active: false };
+    const targets = scanTargets(bot, 16);
+    const threatIds = new Set(threats.map((target) => target.id));
     // **只打和自己同一层（水/陆）的目标**：岸上别下水追鱼/溺尸，水里也别去够岸上的怪。
     // 否则模型走在河边时身体会被抢去追水里的目标，在水里耽误撤离。
     const wet = selfInWater();
     const sameSurface = targets.filter((target) => (target.inWater === true) === wet);
-    // 同层里优先打敌人；同层没有敌人时就打同层的食物动物（狩猎补给）。
-    const engageable = hostiles.length > 0 ? sameSurface.filter((target) => target.kind !== 'food') : sameSurface;
+    // 同层里优先打能锁定仇恨的敌人；没有这样的敌人时就打同层的食物动物（狩猎补给）。
+    const engagedHostiles = sameSurface.filter((target) => target.kind !== 'food' && threatIds.has(target.id));
+    const engageable =
+      engagedHostiles.length > 0 ? engagedHostiles : sameSurface.filter((target) => target.kind === 'food');
     if (engageable.length === 0) return;
 
     // begin 幂等：战斗反射在跑时不重复武装；一轮执行结束（exit）后下一轮扫描重新武装。
@@ -1010,7 +954,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     const now = Date.now();
     if (now < pickupSuppressedUntil) return;
     if (now - lastPickupAt < PICKUP_INTERVAL_MS) return;
-    const hostiles = scanTargets(bot, PICKUP_THREAT_RADIUS).filter((target) => target.kind !== 'food');
+    const hostiles = scanThreats(bot, PICKUP_THREAT_RADIUS);
     if (hostiles.length > 0) return;
     const drops = nearbyDrops(bot, PICKUP_RADIUS, now);
     if (drops.length === 0) return;
@@ -1050,30 +994,70 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   };
   bot.on('physicsTick', checkFalling);
 
-  /** 战斗反射的执行体：同层目标按战力从高到低打，打到打不过就停手提醒。 */
+  /** 战斗反射的执行体：同层目标按战力从高到低打；攻击中持续点检自身血量与威胁变化。 */
   const runKillAura = async (context: ActionContext): Promise<void> => {
-    // KillAura：见啥打啥，按目标战斗力从高到低；每杀一只顺手捡掉落。
     const deadline = Date.now() + KILLAURA_MAX_MS;
     while (!context.signal.aborted && Date.now() < deadline) {
       // 每轮重新算一次水层：追到水边就别继续追水里的目标。
       const wet = selfInWater();
-      const targets = scanTargets(bot, 16).filter((target) => (target.inWater === true) === wet);
+      const threats = scanThreats(bot, FLEE_SCAN_RADIUS);
+      if (threats.length > 0) {
+        const plan = assessCombat(combatSelf(), threats);
+        // 打到一半发现打不过：停手，改走与 scanCombat 相同的撤退路径（A3），不做"逃 10 格"这种无效动作。
+        if (plan.action === 'flee') {
+          signalFlee(combatSelf(), threats, plan);
+          return;
+        }
+      }
+      const threatIds = new Set(threats.map((target) => target.id));
+      const targets = scanTargets(bot, 16).filter(
+        (target) => (target.inWater === true) === wet && (target.kind === 'food' || threatIds.has(target.id)),
+      );
       if (targets.length === 0) {
         await pickupDrops(bot, context, { radius: 12, budgetMs: DROP_PICKUP_MS });
         return;
       }
-      const hostiles = targets.filter((target) => target.kind !== 'food');
-      if (hostiles.length > 0) {
-        const plan = assessCombat(combatSelf(), hostiles);
-        // 打到一半发现打不过：停手，改走与 scanCombat 相同的撤退路径（A3），不做"逃 10 格"这种无效动作。
-        if (plan.action === 'flee') {
-          signalFlee(combatSelf(), hostiles, plan);
-          return;
-        }
-      }
       const target = [...targets].sort((a, b) => mobPower(b) - mobPower(a) || a.distance - b.distance)[0];
       if (target == null) return;
-      await runPrimitive('attack', { entityId: target.id }, context);
+      // attack 可能追一个目标几十秒：子控制器让点检能中止当前攻击，而不是打完整个目标才发现打不过。
+      const attackAbort = new AbortController();
+      const forwardAbort = (): void => attackAbort.abort();
+      if (context.signal.aborted) attackAbort.abort();
+      else context.signal.addEventListener('abort', forwardAbort, { once: true });
+      let attackDone = false;
+      const attackPromise = runPrimitive('attack', { entityId: target.id }, reflexContext(attackAbort.signal)).finally(
+        () => {
+          attackDone = true;
+        },
+      );
+      let fleeNow = false;
+      try {
+        while (!attackDone && !context.signal.aborted) {
+          await Promise.race([
+            attackPromise.then(
+              () => undefined,
+              () => undefined,
+            ),
+            new Promise<void>((resolve) => setTimeout(resolve, 250)),
+          ]);
+          if (attackDone || context.signal.aborted) break;
+          const self = combatSelf();
+          const currentThreats = scanThreats(bot, FLEE_SCAN_RADIUS);
+          if (currentThreats.length > 0) {
+            const plan = assessCombat(self, currentThreats);
+            if (plan.action === 'flee') {
+              signalFlee(self, currentThreats, plan);
+              attackAbort.abort();
+              fleeNow = true;
+              break;
+            }
+          }
+        }
+      } finally {
+        context.signal.removeEventListener('abort', forwardAbort);
+      }
+      await attackPromise.catch(() => undefined);
+      if (fleeNow || context.signal.aborted) return;
       await pickupDrops(bot, context, { radius: 12, budgetMs: DROP_PICKUP_MS });
     }
   };
@@ -1091,10 +1075,11 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       return;
     }
     if (name === FLEE_REFLEX) {
+      let outcome: RetreatOutcome = 'aborted';
       try {
-        await fleeFromDanger(signal);
+        outcome = await fleeFromDanger(signal);
       } finally {
-        conditions.end(FLEE_REFLEX);
+        conditions.end(FLEE_REFLEX, { outcome });
       }
       return;
     }
@@ -1172,6 +1157,12 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     },
     // 续做：只有登记了 resume 钩子的动作可续（没登记 = 抢占后不续）。
     canResume: (name) => typeof primitives[name]?.resume === 'function',
+    canSuspend: (name) => typeof primitives[name]?.suspend === 'function',
+    suspend: async (name, args, context) => {
+      const suspend = primitives[name]?.suspend;
+      if (typeof suspend === 'function') await suspend.call(primitives[name], args, context);
+    },
+    actionTimeoutMs: (name) => (name === 'RunScript' ? null : undefined),
     resume: async (name, args, context, checkpoint) => {
       const primitive = primitives[name];
       const resume = primitive?.resume;
@@ -1193,6 +1184,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     whenSpawned: () => (spawned ? Promise.resolve() : new Promise<void>((resolve) => spawnWaiters.push(resolve))),
     raw: () => bot,
     close: () => {
+      shutdownScript();
       clearInterval(scanTimer);
       conditions.close();
       bot.quit();
@@ -1300,6 +1292,11 @@ export function createBody(options: BodyOptions): GameBody {
     // 续做/停机是身体契约的一部分，必须穿透重连代理；
     // 漏转发会让所有动作在抢占时都变成“不续做”，Stop 的清理也不执行。
     canResume: (name) => (inner == null || typeof inner.canResume !== 'function' ? false : inner.canResume(name)),
+    canSuspend: (name) => (inner == null || typeof inner.canSuspend !== 'function' ? false : inner.canSuspend(name)),
+    suspend: async (name, args, context) => {
+      if (inner != null && typeof inner.suspend === 'function') await inner.suspend(name, args, context);
+    },
+    actionTimeoutMs: (name, args) => (inner == null ? undefined : inner.actionTimeoutMs?.(name, args)),
     resume: async (name, args, context, checkpoint) => {
       if (inner == null || typeof inner.resume !== 'function') return '身体正在重连，等一下再试';
       return inner.resume(name, args, context, checkpoint);

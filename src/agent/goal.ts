@@ -16,3 +16,21 @@ export const GoalDoc = defineDoc<{ goal: string | null }>({
   initial: () => ({ goal: null }),
   checkpointWhen: () => false,
 });
+
+/**
+ * 启动时发的第一条用户消息。
+ *
+ * 会话历史持久化：重启时完整初始目标已经在历史里，再注入一遍只会堆重复文本；
+ * 有历史时只发短唤醒（或回滚通知本身），没有历史才写完整目标。
+ */
+export function startupKickoff(input: {
+  initMessage: string;
+  resumed: boolean;
+  rollbackNotice?: string | null;
+}): string {
+  const notice = input.rollbackNotice ?? '';
+  if (!input.resumed) {
+    return [notice, input.initMessage].filter((part) => part !== '').join('\n\n');
+  }
+  return notice !== '' ? notice : '继续当前目标。';
+}

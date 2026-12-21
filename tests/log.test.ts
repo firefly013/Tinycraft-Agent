@@ -128,4 +128,6 @@ test('内存采样：定时落一行 memory，停止后不再写', async () => {
   const memory = records.filter((record) => record.mod === 'memory');
   assert.ok(memory.length > 0);
   assert.equal(typeof memory[0]?.rssMb, 'number');
+  assert.equal(typeof memory[0]?.heapTotalMb, 'number');
+  assert.equal(typeof memory[0]?.arrayBuffersMb, 'number');
 });

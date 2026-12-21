@@ -1,5 +1,8 @@
 /** mc-build CLI 适配：build/emit 的 JSON 契约与失败语义。 */
 import test from 'node:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 
 import { createMcBuild } from '../src/body/mcbuild.ts';
@@ -132,4 +135,18 @@ test('emit 失败（stdout 为空）：ok=false，不尝试解析', async () => 
 test('mc-build 不存在：默认执行器直接拒绝', async () => {
   const mc = createMcBuild({ dir: '/definitely/not/here' });
   await assert.rejects(() => mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS }), /mc-build 不存在/);
+});
+
+test('子进程超时：结果保留超时原因，不只返回退出码', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mc-build-timeout-'));
+  try {
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'cli.mjs'), 'setTimeout(() => {}, 5000);\n');
+    const mc = createMcBuild({ dir, timeoutMs: 50 });
+    const result = await mc.run(['x'], dir);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /超时/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

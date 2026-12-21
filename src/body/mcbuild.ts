@@ -137,7 +137,11 @@ function spawnRun(node: string, cli: string, argv: string[], cwd: string, timeou
       { cwd, timeout: timeoutMs, maxBuffer: Infinity, windowsHide: true },
       (error, stdout, stderr) => {
         const code = error == null ? 0 : typeof error.code === 'number' ? error.code : 1;
-        resolve({ code, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
+        const baseStderr = String(stderr ?? '');
+        const timedOut = error != null && (error as { killed?: unknown }).killed === true;
+        const timeoutNote = timedOut ? `子进程超时（${timeoutMs}ms）` : '';
+        const stderrText = [baseStderr, timeoutNote].filter((part) => part !== '').join('\n');
+        resolve({ code, stdout: String(stdout ?? ''), stderr: stderrText });
       },
     );
   });

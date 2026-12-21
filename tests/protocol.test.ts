@@ -67,7 +67,7 @@ const toolDoneEnvelope = {
  * danger 是状态条件：enter/exit 成对、共享同一个 key。
  * danger 的观测 key 等于条件名，按 conditions.ts 的缺省规则（key === name → 不发 key，
  * 消费方缺省用 type），一对事件都不带 key 字段——"同 key"在这表现为两侧都缺省。
- * enter L3（唤醒求策）/ exit L2（只记录"解除了"）：body/index.ts 的 danger spec 原样。
+ * enter/exit 都是 L2（只记录；逃跑由反射处理，不唤醒模型）：body/index.ts 的 danger spec 原样。
  * exit 是后继消息，seq 递增。
  */
 const dangerEnterEnvelope = {
@@ -76,7 +76,7 @@ const dangerEnterEnvelope = {
     type: 'danger',
     phase: 'enter',
     kind: 'World',
-    level: 3,
+    level: 2,
     payload: {},
     text: '危险：附近有掠夺者',
     ts: 1765000001000,
@@ -117,8 +117,8 @@ const initializeResponseSample = {
   },
 };
 
-test('CATALOG 全部 29 条工具声明符合 tool-declaration.schema.json', () => {
-  assert.equal(CATALOG.length, 29);
+test('CATALOG 全部 30 条工具声明符合 tool-declaration.schema.json', () => {
+  assert.equal(CATALOG.length, 30);
   for (const declaration of CATALOG) {
     expectValid(validateToolDeclaration, declaration, `声明 ${declaration.name}`);
   }

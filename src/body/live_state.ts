@@ -7,6 +7,7 @@
  */
 import { createRequire } from 'node:module';
 import { MOB_PROFILES, armorPoints, combatPower, mobProfilePower } from './combat.ts';
+import { liquidKind } from './hazards.ts';
 import { readItemIdentity } from './items.ts';
 import { nearestBlocks } from './ores.ts';
 import {
@@ -160,10 +161,9 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
       health: null,
       food: null,
       saturation: null,
-      oxygen: null,
+      inWater: null,
       xpLevel: null,
       xpProgress: null,
-      pose: null,
       onGround: null,
       effects: [],
     },
@@ -176,7 +176,7 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
       mainHandDurabilityMax: null,
     },
     backpack: { freeSlots: null, items: [] },
-    position: { x: null, y: null, z: null, yaw: null, pitch: null, dimension: null, biome: null, speed: null },
+    position: { x: null, y: null, z: null, yaw: null, pitch: null, dimension: null, speed: null },
     environment: { timeOfDay: null, weather: 'Unknown', light: null, lightConfidence: 'unknown', day: null },
     entities: [],
     entitiesPower: 0,
@@ -193,14 +193,23 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     const pos = entity.position ?? {};
     const feet = { x: Math.floor(num(pos.x) ?? 0), y: Math.floor(num(pos.y) ?? 0), z: Math.floor(num(pos.z) ?? 0) };
 
+    const waterAt = (pos: { x: number; y: number; z: number }): boolean => {
+      try {
+        const blockAt = (bot as { blockAt?: (p: unknown) => unknown }).blockAt;
+        if (typeof blockAt !== 'function') return false;
+        return liquidKind(blockAt.call(bot, Vec3Of(pos))) === 'water';
+      } catch {
+        return false;
+      }
+    };
+    const hasBlockAt = typeof (bot as { blockAt?: unknown }).blockAt === 'function';
     empty.body = {
       health: num(bot.health),
       food: num(bot.food),
       saturation: num(bot.foodSaturation),
-      oxygen: num(bot.oxygenLevel),
+      inWater: hasBlockAt ? waterAt(feet) || waterAt({ x: feet.x, y: feet.y + 1, z: feet.z }) : null,
       xpLevel: num(bot.experience?.level),
       xpProgress: num(bot.experience?.progress),
-      pose: poseOf(entity as Record<string, unknown>),
       onGround: typeof entity.onGround === 'boolean' ? entity.onGround : null,
       effects: effectsOf(bot, entity as Record<string, unknown>),
     };
@@ -288,7 +297,6 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
       yaw: num(entity.yaw),
       pitch: num(entity.pitch),
       dimension: str(bot.game?.dimension),
-      biome: biomeOf(bot, feet),
       speed: speedOf(entity as Record<string, unknown>),
     };
 
@@ -340,46 +348,6 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     // 半截快照也照常返回：调用方看到的是 null/unknown，而不是一次异常。
   }
   return empty;
-}
-
-/** pose 在实体元数据里的下标（mcData: player/zombie/armor_stand 的 metadataKeys[6] === 'pose'）。 */
-const POSE_METADATA_INDEX = 6;
-/**
- * 协议里的 pose 枚举（1.20.5+），按协议顺序书写。越界就退化成编号，
- * 不假装知道——本地 mcData 里 `pose` 只是 varint，没有可核对的枚举名，
- * 所以这里只影响可读性，不影响任何检测器。
- */
-const POSE_NAMES = [
-  'standing',
-  'fall_flying',
-  'sleeping',
-  'swimming',
-  'spin_attack',
-  'sneaking',
-  'long_jumping',
-  'dying',
-  'croaking',
-  'using_tongue',
-  'sitting',
-  'roaring',
-  'sniffing',
-  'emerging',
-  'digging',
-] as const;
-
-/**
- * 姿势名。mineflayer **不往实体上写 `pose` 字段**，真值在**元数据第 6 项**
- * （实体是 prismarine-entity 实例，`metadata` 初始化为数组，mineflayer 用数字
- * 下标往里写，所以 `Array.isArray` 成立）。
- */
-function poseOf(entity: Record<string, unknown>): string | null {
-  const meta = entity['metadata'];
-  if (!Array.isArray(meta)) return null;
-  const raw = meta[POSE_METADATA_INDEX] as { value?: unknown } | number | undefined;
-  const value = typeof raw === 'number' ? raw : (raw as { value?: unknown } | undefined)?.value;
-  const idx = num(value);
-  if (idx == null) return null;
-  return POSE_NAMES[idx] ?? `pose#${idx}`;
 }
 
 /** 天气：thunderState > rainState/isRaining > Clear；字段缺失/不可读写 Unknown。 */
@@ -452,21 +420,6 @@ function skyExposed(bot: Record<string, unknown>, feet: { x: number; y: number; 
       return false;
     }
     return sawData ? true : null;
-  } catch {
-    return null;
-  }
-}
-
-/** 脚下群系名；读不到返回 null（渲染成 unknown，不猜）。 */
-function biomeOf(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): string | null {
-  try {
-    const blockAt = (bot as { blockAt?: (p: unknown) => unknown }).blockAt;
-    const block = (typeof blockAt === 'function' ? blockAt.call(bot, Vec3Of(feet)) : null) as {
-      biome?: { name?: unknown } | string | null;
-    } | null;
-    const biome = block?.biome;
-    if (typeof biome === 'string') return biome;
-    return str(biome?.name);
   } catch {
     return null;
   }

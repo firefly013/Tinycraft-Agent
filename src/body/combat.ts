@@ -243,6 +243,8 @@ export interface MobSighting {
   kind?: 'hostile' | 'food';
   /** 目标是否在水里（水里/陆上不在同一层就打不着）。 */
   inWater?: boolean;
+  /** 这只怪当前是否能/已经能被它的仇恨机制锁定到机器人（不是固定半径的直线距离）。 */
+  aggro?: boolean;
 }
 
 const require = createRequire(import.meta.url);
@@ -288,10 +290,116 @@ export function isInWaterLike(
 
 /** 从 bot 的实体表里扫生物所需的最小接口（假 bot 也能用）。 */
 export interface ScanBotLike {
-  entity?: { id?: number; position?: { x: number; y: number; z: number } };
-  entities?: Record<string, { id: number; name?: string; position?: { x: number; y: number; z: number } }>;
+  entity?: { id?: number; position?: { x: number; y: number; z: number }; eyeHeight?: number; height?: number };
+  entities?: Record<
+    string,
+    {
+      id: number;
+      name?: string;
+      position?: { x: number; y: number; z: number };
+      height?: number;
+      /** 引擎若暴露当前仇恨目标（实体或 id），以它为准判断“已锁定”。 */
+      target?: unknown;
+      targetId?: unknown;
+    }
+  >;
   /** mineflayer 的注册表：不认识的生物按 category 兜底（只兜 Hostile）。 */
   registry?: { entitiesByName?: Record<string, { category?: unknown } | undefined> };
+  /** 世界读取：用于判断怪的视线有没有被实心方块挡住。缺省（假 bot）按无遮挡处理。 */
+  blockAt?: (pos: unknown, extra?: boolean) => { name?: string; boundingBox?: unknown; transparent?: unknown } | null;
+}
+
+/** 实心方块挡视线：空气、液体、可穿透方块不挡；读不到世界时按能看见处理（不猜看不见）。 */
+function visionBlocking(
+  block: { name?: string; boundingBox?: unknown; transparent?: unknown } | null | undefined,
+): boolean {
+  if (block == null) return false;
+  if (block.boundingBox !== 'block') return false;
+  if (block.transparent === true) return false;
+  return true;
+}
+
+function lineOfSightBlocked(
+  bot: ScanBotLike,
+  from: { x: number; y: number; z: number },
+  to: { x: number; y: number; z: number },
+): boolean {
+  if (typeof bot.blockAt !== 'function') return false;
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const dz = to.z - from.z;
+  const dist = Math.hypot(dx, dy, dz);
+  const steps = Math.max(1, Math.ceil(dist / 0.3));
+  for (let i = 1; i < steps; i += 1) {
+    const t = i / steps;
+    const x = Math.floor(from.x + dx * t);
+    const y = Math.floor(from.y + dy * t);
+    const z = Math.floor(from.z + dz * t);
+    let block: ReturnType<NonNullable<ScanBotLike['blockAt']>>;
+    try {
+      block = bot.blockAt(new Vec3(x, y, z), false) ?? null;
+    } catch {
+      return false; // 读不到世界不能证明被挡
+    }
+    if (visionBlocking(block)) return true;
+  }
+  return false;
+}
+
+function hasLineOfSight(
+  bot: ScanBotLike,
+  raw: { position?: { x: number; y: number; z: number }; height?: number },
+  selfPos: { x: number; y: number; z: number },
+): boolean {
+  if (raw.position == null) return false;
+  if (typeof bot.blockAt !== 'function') return true;
+  const mobHeight = Number(raw.height);
+  const from = {
+    x: raw.position.x,
+    y: raw.position.y + (Number.isFinite(mobHeight) && mobHeight > 0 ? mobHeight * 0.9 : 1.62),
+    z: raw.position.z,
+  };
+  const eye = Number(bot.entity?.eyeHeight);
+  const targets = [
+    { x: selfPos.x, y: selfPos.y + (Number.isFinite(eye) && eye > 0 ? eye : 1.62), z: selfPos.z },
+    { x: selfPos.x, y: selfPos.y + 0.9, z: selfPos.z },
+  ];
+  return targets.some((target) => !lineOfSightBlocked(bot, from, target));
+}
+
+/**
+ * 这只怪能不能把仇恨锁定到机器人身上（或已经锁定）。
+ *
+ * 判定依据是游戏里的仇恨机制，而不是统一的固定半径/直线距离：
+ *   1. 已经锁定机器人（实体暴露 target）→ 是威胁，哪怕暂时隔墙；
+ *   2. 距离超过这只怪自己的跟随/仇恨距离（FOLLOW_RANGE，缺省 16）→ 锁不到；
+ *   3. 中间有实心方块挡住视线 → 锁不到。
+ */
+export function canMobLockAggro(
+  bot: ScanBotLike,
+  raw: {
+    id: number;
+    name?: string;
+    position?: { x: number; y: number; z: number };
+    height?: number;
+    target?: unknown;
+    targetId?: unknown;
+  },
+): boolean {
+  const self = bot.entity;
+  const selfPos = self?.position;
+  if (self == null || selfPos == null || raw.position == null) return false;
+  const rawTarget = raw.target;
+  const targetId =
+    rawTarget != null && typeof rawTarget === 'object'
+      ? (rawTarget as { id?: unknown }).id
+      : (rawTarget ?? raw.targetId);
+  if (targetId != null && self.id != null && Number(targetId) === Number(self.id)) return true;
+  const name = raw.name ?? '';
+  const range = FOLLOW_RANGE[normalizeItemName(name)] ?? 16;
+  const distance = Math.hypot(raw.position.x - selfPos.x, raw.position.y - selfPos.y, raw.position.z - selfPos.z);
+  if (distance > range) return false;
+  return hasLineOfSight(bot, raw, selfPos);
 }
 
 /** 从 bot 的实体表里扫出所有认识的生物（怪物 + 食物动物；中立怪跳过）。 */
@@ -319,9 +427,18 @@ export function scanTargets(bot: ScanBotLike, radius = 16): MobSighting[] {
       explosive: profile.explosive === true,
       kind: profile.food === true ? 'food' : 'hostile',
       inWater: isInWaterLike(bot, raw.position, raw.name),
+      aggro: profile.food === true ? false : canMobLockAggro(bot, raw),
     });
   }
   return out.sort((a, b) => a.distance - b.distance);
+}
+
+/**
+ * 威胁集合（战斗力计算/危险判定/撤退触发的唯一口径）：只包含能锁定或已锁定仇恨的敌对目标。
+ * 食物动物不算威胁；墙后看不到、超出各自仇恨范围的怪不算。
+ */
+export function scanThreats(bot: ScanBotLike, radius = 96): MobSighting[] {
+  return scanTargets(bot, radius).filter((target) => target.kind !== 'food' && target.aggro === true);
 }
 
 export interface CombatPlan {

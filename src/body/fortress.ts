@@ -6,15 +6,10 @@
  * 找不到就明确说“走了 N 格没发现”，把换方向的决定交回模型。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { createRequire } from 'node:module';
-import type { ActionContext } from '../shared/body.ts';
+import { isBoundedTimeout, type ActionContext } from '../shared/body.ts';
 import { stripNamespace } from './items.ts';
+import { goals, navigatorFor } from './navigator.ts';
 import { nearestBlocks } from './ores.ts';
-
-const require = createRequire(import.meta.url);
-const { goals } = require('mineflayer-pathfinder') as {
-  goals: { GoalNear: new (x: number, y: number, z: number, range?: number) => unknown };
-};
 
 export type Direction = 'x+' | 'x-' | 'z+' | 'z-';
 
@@ -27,8 +22,6 @@ export interface FortressCheckpoint {
 const STEP = 24;
 const DEFAULT_MAX = 512;
 const STOP_AT = 16;
-
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 function inNether(bot: any): boolean {
   const dimension = stripNamespace(bot.game?.dimension);
@@ -108,6 +101,7 @@ export async function findFortress(
   }
   const self = bot.entity?.position;
   if (self == null) return '还没有自己的位置，等出生/加载完再找';
+  const nav = navigatorFor(bot);
   const direction =
     parseDirection(args.direction) ?? checkpoint?.direction ?? directionFromYaw(Number(bot.entity?.yaw ?? 0));
   const maxDistance = Math.max(STEP, Math.min(4096, Number(args.maxDistance ?? DEFAULT_MAX)));
@@ -121,12 +115,15 @@ export async function findFortress(
     const next = Math.min(maxDistance, walked + STEP);
     const x = origin.x + dx * next;
     const z = origin.z + dz * next;
-    try {
-      if (bot.pathfinder?.goto != null) {
-        await Promise.race([bot.pathfinder.goto(new goals.GoalNear(x, targetY, z, 2)), sleep(45_000)]);
+    if (nav.available) {
+      try {
+        await nav.goto(new goals.GoalNear(x, targetY, z, 2), context, { timeoutMs: 45_000 });
+      } catch (error: unknown) {
+        // 超时 = 这一段放弃等待，继续朝下一段走；真实错误（液体守卫等）停手如实报。
+        if (!isBoundedTimeout(error)) {
+          return `走到 (${x},${targetY},${z}) 失败：${error instanceof Error ? error.message : String(error)}`;
+        }
       }
-    } catch (error: unknown) {
-      return `走到 (${x},${targetY},${z}) 失败：${error instanceof Error ? error.message : String(error)}`;
     }
     walked = next;
     context.checkpoint({ phase: 'walk', origin, direction, walked });
@@ -147,10 +144,6 @@ export async function findFortress(
 }
 
 export async function stopFindFortress(bot: any, checkpoint?: FortressCheckpoint): Promise<string> {
-  try {
-    bot.pathfinder?.stop?.();
-  } catch {
-    // 没寻路就算了。
-  }
+  navigatorFor(bot).stop();
   return `FindFortress 已停手（朝 ${checkpoint?.direction ?? '未知方向'} 走了 ${checkpoint?.walked ?? 0} 格）`;
 }

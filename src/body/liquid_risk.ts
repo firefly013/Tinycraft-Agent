@@ -133,7 +133,14 @@ export function liquidReachRisk(input: LiquidReachInput): LiquidRisk | null {
   const bestH = new Map<string, number>();
   let processed = 0;
 
-  const consider = (x: number, y: number, z: number, h: number, where: '脚下' | '头部'): LiquidRisk | null => {
+  const consider = (
+    x: number,
+    y: number,
+    z: number,
+    h: number,
+    where: '脚下' | '头部',
+    requireSupport = false,
+  ): LiquidRisk | null => {
     if (y > maxY) return null;
     const key = cellKey(x, y, z);
     if (ignoredInitialLiquid.has(key)) return null;
@@ -142,6 +149,12 @@ export function liquidReachRisk(input: LiquidReachInput): LiquidRisk | null {
     const kind = liquidKind(block);
     if (kind != null) return { kind, where };
     if (String(block.boundingBox ?? '') !== 'empty') return null;
+    // 水平流动需要落点下方有支撑；无支撑的空气格会先垂直下落，不会同层横向流过来。
+    // 这条约束同时避免在开阔天空里把整片空气当成可能的液源、耗尽搜索预算。
+    if (requireSupport) {
+      const support = readBlock(x, y - 1, z);
+      if (support == null || String(support.boundingBox ?? '') === 'empty') return null;
+    }
     const previous = bestH.get(key);
     if (previous != null && previous <= h) return null;
     bestH.set(key, h);
@@ -173,7 +186,8 @@ export function liquidReachRisk(input: LiquidReachInput): LiquidRisk | null {
     const current = queue.shift() as { x: number; y: number; z: number; h: number; where: '脚下' | '头部' };
     const key = cellKey(current.x, current.y, current.z);
     if (bestH.get(key) !== current.h) continue;
-    if (processed >= maxVisited) break;
+    // 搜索预算耗尽时不能当作“没有液体风险”：按未知风险保守返回，由调用方拒绝/跳过。
+    if (processed >= maxVisited) return { kind: 'unknown', where: current.where };
     processed += 1;
 
     // 逆向瀑布：正上方格里的液体会直接落下来；向上一步后水平预算重置。
@@ -189,7 +203,7 @@ export function liquidReachRisk(input: LiquidReachInput): LiquidRisk | null {
         [0, 1],
         [0, -1],
       ] as const) {
-        const risk = consider(current.x + dx, current.y, current.z + dz, current.h + 1, current.where);
+        const risk = consider(current.x + dx, current.y, current.z + dz, current.h + 1, current.where, true);
         if (risk != null) return risk;
       }
     }

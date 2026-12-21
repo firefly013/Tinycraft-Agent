@@ -101,8 +101,9 @@ test('快照字段：身体/装备/背包/位置/环境/实体/方块/当前动�
   assert.equal(state.backpack.freeSlots != null, true);
 
   assert.equal(state.position.dimension, 'minecraft:overworld');
-  assert.equal(state.position.biome, 'plains');
+  assert.equal('biome' in state.position, false, '群系在当前版本读不到，不再输出无效字段');
   assert.equal(state.position.speed, 4.47);
+  assert.equal(state.body.inWater, false, '站在空气里 = 不在水里');
 
   assert.equal(state.environment.day, 3);
   assert.equal(state.environment.timeOfDay, 6000);
@@ -356,4 +357,22 @@ test('快照装备行：手持与护甲的详情物品带 +详情 标记', () =>
   const text = renderSnapshot(snapshotFromBot(bot, null, null));
   assert.match(text, /装备：手持 \*\[inv:36\]written_book×1\+详情/);
   assert.match(text, /护甲 \[inv:5\]diamond_helmet×1\+详情/);
+});
+
+test('快照字段：只报告是否在水里，不再暴露废的氧气值/姿势/群系占位', () => {
+  const bot = fakeBot();
+  const air = bot.blockAt;
+  bot.blockAt = (pos: { x: number; y: number; z: number }) => {
+    if (pos.x === 10 && pos.y === 64 && pos.z === -4) return { ...air(pos), name: 'water' };
+    return air(pos);
+  };
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.body.inWater, true, '脚格在水里 = 在水里');
+  assert.equal('oxygen' in state.body, false, '氧气值在这个版本不可用，不展示');
+  assert.equal('pose' in state.body, false, '姿势在当前版本读不到，不展示');
+  const text = renderSnapshot(state);
+  assert.match(text, /在水里/);
+  assert.doesNotMatch(text, /氧气/);
+  assert.doesNotMatch(text, /主世界，\?/);
+  assert.doesNotMatch(text, /姿势 \?/);
 });

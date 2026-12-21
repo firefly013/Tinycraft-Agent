@@ -258,7 +258,9 @@ export function startMemorySampler(logger: Logger, intervalMs = 60_000): () => v
     log.info({
       rssMb: Math.round(usage.rss / 1024 / 1024),
       heapUsedMb: Math.round(usage.heapUsed / 1024 / 1024),
+      heapTotalMb: Math.round(usage.heapTotal / 1024 / 1024),
       externalMb: Math.round(usage.external / 1024 / 1024),
+      arrayBuffersMb: Math.round(usage.arrayBuffers / 1024 / 1024),
     });
   }, intervalMs);
   (timer as { unref?: () => void }).unref?.();

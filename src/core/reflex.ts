@@ -19,6 +19,8 @@ export interface ReflexSpec {
    * 模型一个 goTo 把它踩掉，是安全问题。
    */
   yieldToModel?: boolean;
+  /** 模型脚本能不能在作用域内声明自己负责这条反射；缺省 false。落地垫这类安全底线必须 false。 */
+  overridable?: boolean;
   types: readonly string[];
 }
 
