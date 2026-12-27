@@ -2063,6 +2063,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         if (moved < 0.5) {
           return `没走到 (${targetX},${y},${targetZ})：原地没动（位置仍是 ${nowText}），距目标还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
         }
+        if (startText === nowText) {
+          return `没走到 (${targetX},${y},${targetZ})：仍在 ${nowText} 附近（位移 ${moved.toFixed(1)} 格），距目标还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
+        }
         return `没走到 (${targetX},${y},${targetZ})：从 ${startText} 到 ${nowText}，还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
       }
       return `从 ${startText} 到了 ${nowText}，目标是 (${targetX},${y},${targetZ})`;

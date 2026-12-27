@@ -3739,6 +3739,26 @@ test('goTo：一步没动时回执说“原地没动”而不是“从 A 到 A�
   assert.match(text ?? '', /还差 5\.0 格/);
 });
 
+test('goTo：小幅移动仍在原整格时回执不说“从 A 到 A”', async () => {
+  const entity = { position: { x: 0, y: 64, z: 0 } };
+  const bot = baseBot({
+    health: 20,
+    entity,
+    pathfinder: {
+      setMovements: () => {},
+      goto: async () => {
+        // 真机每次 tick 换新 Vec3；原地替换新对象才能表达“动了一点但整格坐标没变”
+        entity.position = { x: 0.6, y: 64, z: 0 };
+      },
+      stop: () => {},
+    },
+  });
+  const prims = makePrimitives(bot);
+  const text = await prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /仍在 \(0,64,0\) 附近（位移 0\.6 格）/);
+  assert.doesNotMatch(text ?? '', /从 \(0,64,0\) 到 \(0,64,0\)/);
+});
+
 test('合成：自动补材料超过 4 种时说明完整列出全部变化，不截断', async () => {
   const ingredientIds = [11, 12, 13, 14, 15];
   const itemNames: Record<number, string> = { 1: 'raw', 58: 'crafting_table', 99: 'target' };
