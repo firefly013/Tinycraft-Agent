@@ -3889,3 +3889,27 @@ test('useBlock：普通方块仍 activateBlock 并原样回执', async () => {
   assert.equal(text, '右键了 crafting_table（1,64,0）');
   assert.equal(activated, 1);
 });
+
+test('合成：服务器抛出的已知英文错误翻译成中文并保留原始原因', async () => {
+  const bot = baseBot({
+    findBlock: () => ({ name: 'crafting_table' }),
+    recipesFor: () => [{ result: { count: 1 } }],
+    craft: async () => {
+      throw new Error('missing ingredient');
+    },
+  });
+  const text = await makePrimitives(bot).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(text ?? '', /^合成 oak_planks 失败：材料不够/);
+  assert.match(text ?? '', /missing ingredient/);
+
+  const tableBot = baseBot({
+    findBlock: () => ({ name: 'crafting_table' }),
+    recipesFor: () => [{ result: { count: 1 } }],
+    craft: async () => {
+      throw new Error('Recipe requires craftingTable, but one was not supplied: []');
+    },
+  });
+  const tableText = await makePrimitives(tableBot).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(tableText ?? '', /需要工作台/);
+  assert.match(tableText ?? '', /Recipe requires craftingTable/);
+});

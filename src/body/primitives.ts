@@ -115,6 +115,13 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+/** mineflayer 的英文合成异常翻成中文；原始文本保留在括号里便于排查。 */
+function craftFailureText(error: string): string {
+  if (/missing ingredient/i.test(error)) return `材料不够（${error}）`;
+  if (/requires craftingTable/i.test(error)) return `需要工作台（${error}）`;
+  return error;
+}
+
 type GotoFailure = 'unavailable' | 'unreachable' | 'failed';
 
 /**
@@ -2381,7 +2388,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       }
       if (steps.error != null) {
         const partial = steps.done > 0 ? `（已完成 ${steps.done}/${times} 次）` : '';
-        return `合成 ${name} 失败：${steps.error}${partial}`;
+        return `合成 ${name} 失败：${craftFailureText(steps.error)}${partial}`;
       }
       if (delta <= 0) {
         return `合成失败：动作结束了，但背包里 ${name} 没有增加（${before} → ${after}）。材料可能已被消耗。`;
