@@ -126,11 +126,23 @@ export interface BodyOptions {
   onRetreat?: (observation: RetreatObservation) => void;
   /** 断线后多久重连（毫秒），默认 2000。 */
   reconnectDelayMs?: number;
+  /** 视觉状态变化出口（on / failed）；纯观测，不进模型上下文。 */
+  onVisionState?: (state: VisionState) => void;
+  /** 测试注入：构造视觉解释器。默认动态加载 VisionInterpreter。 */
+  createVision?: (bot: AnyBot, dir: string) => Promise<VisionLike> | VisionLike;
   /** 测试注入：造一个新 bot。默认 mineflayer.createBot。 */
   createBot?: () => AnyBot;
 }
 
 export type VisionState = 'loading' | 'on' | 'failed';
+
+export interface VisionLike {
+  camera?: { once?: (event: string, listener: () => void) => unknown };
+  lastScreenshot: unknown;
+  lastFrameView: unknown;
+  lastFrameColor: unknown;
+  captureBase64(): Promise<string | null>;
+}
 
 export interface GameBody extends Body {
   /** 当前的每轮快照文本。 */
@@ -311,34 +323,41 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   // 视觉：**等出生后**再动态加载。相机初始化第一行就读 `bot.entity.position`，
   // 在 wireBody 里提前构造会在 spawn 前失败（曾导致截图一直没生效）。
-  interface VisionLike {
-    camera?: { once?: (event: string, listener: () => void) => unknown };
-    lastScreenshot: unknown;
-    lastFrameView: unknown;
-    lastFrameColor: unknown;
-    captureBase64(): Promise<string | null>;
-  }
   let vision: VisionLike | null = null;
   let visionState: VisionState = 'loading';
+  const setVisionState = (next: VisionState): void => {
+    visionState = next;
+    try {
+      options.onVisionState?.(next);
+    } catch {
+      // 观测失败不影响视觉状态流转。
+    }
+  };
 
   function startVision(): void {
     if (visionState !== 'loading') return;
     const dir = `./bots/${options.botName ?? options.username}/screenshots`;
-    void import('./vision/vision_interpreter.ts')
-      .then(({ VisionInterpreter }) => {
+    const buildVision =
+      options.createVision ??
+      (async (botArg: AnyBot, targetDir: string): Promise<VisionLike> => {
+        const { VisionInterpreter } = await import('./vision/vision_interpreter.ts');
+        return new VisionInterpreter({ bot: botArg, dir: targetDir }) as unknown as VisionLike;
+      });
+    void Promise.resolve()
+      .then(() => buildVision(bot, dir))
+      .then((interpreter) => {
         if (visionState !== 'loading') return;
         try {
-          const interpreter = new VisionInterpreter({ bot, dir });
           const camera = interpreter.camera as {
             once?: (event: string, listener: () => void) => unknown;
           };
-          vision = interpreter as unknown as VisionLike;
+          vision = interpreter;
           camera.once?.('ready', () => {
-            visionState = 'on';
+            setVisionState('on');
             console.log(`[vision] 相机就绪：${dir}`);
           });
           camera.once?.('failed', () => {
-            visionState = 'failed';
+            setVisionState('failed');
             vision = null;
             emit({
               type: 'system.error',
@@ -348,7 +367,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
             });
           });
         } catch (error: unknown) {
-          visionState = 'failed';
+          setVisionState('failed');
           emit({
             type: 'system.error',
             kind: 'World',
@@ -358,7 +377,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         }
       })
       .catch((error: unknown) => {
-        visionState = 'failed';
+        setVisionState('failed');
         emit({
           type: 'system.error',
           kind: 'World',

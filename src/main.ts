@@ -387,6 +387,8 @@ const body = createBody({
   onGuard: (note) => logger.with('guard').info({ guard: note.guard, detail: note.detail }),
   // 逃跑观测：每轮/候选/受控行走结构化记录。纯观测——不进事件链、不占模型上下文。
   onRetreat: (note) => logger.with('retreat').info({ ...note }),
+  // 视觉状态变化：loading → on/failed 写结构化日志，事后不用只看 stdout。
+  onVisionState: (state) => logger.with('boot').info({ event: 'vision', state }),
 });
 
 const say = (text: string): void => {

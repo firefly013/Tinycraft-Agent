@@ -223,7 +223,7 @@ state/
 
 - 一行一个 JSON，公共字段 `ts`（ISO 时间）、`level`（`debug`/`info`/`warn`/`error`）、`mod`，其余字段原样保留（无法 JSON 序列化的值会替换为字符串 `'[unserializable]'`）；同步写盘，崩溃时最后几行也在；写失败不会拖垮 agent（首次失败在控制台提示）。`warn`/`error` 同时镜像到 stdout/stderr。
 - 主要模块与内容：
-  - `boot`：启动配置（bot/host/port/username/provider/model/thinking/vision/combat；自我进化模式带 `selfMode`）、视觉状态、关闭（含停机信号 `reason`）；
+  - `boot`：启动配置（bot/host/port/username/provider/model/thinking/vision/combat；自我进化模式带 `selfMode`）、视觉状态（`loading` → `on`/`failed` 的变化各一行）、关闭（含停机信号 `reason`）；
   - `provider`：每次模型请求终态（`provider`、`model`、`stopReason`、token 用量、`error`、`content` 类型列表，以及当轮世界快照文本字段 `snapshot`）；
   - `compact`：上下文压缩（原因、条数、保留位置、摘要失败错误）；
   - `event`：所有进入装配线的事件（`type`、`phase`、`key`、`kind`、`eventLevel`、`silent`、`text`、`payload`、`eventTs`）；事件等级 2–5 写在 `eventLevel`，不占用公共 `level`；

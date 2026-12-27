@@ -473,6 +473,43 @@ test('视觉：spawn 之前不初始化相机（不再构造时读 bot.entity）
   body.close();
 });
 
+test('视觉状态：相机就绪/失败通过 onVisionState 回调上报，回调抛错不打断状态', async () => {
+  for (const [eventName, expected] of [
+    ['ready', 'on'],
+    ['failed', 'failed'],
+  ] as const) {
+    const seen: string[] = [];
+    const raw = makeRawBot();
+    const body = wireBody(raw.bot, {
+      host: '127.0.0.1',
+      port: 25565,
+      username: 'Bot',
+      goal: () => null,
+      onEvent: () => {},
+      onVisionState: (state) => {
+        seen.push(state);
+        throw new Error('观测抛错');
+      },
+      createVision: () => ({
+        camera: {
+          once: (event: string, listener: () => void) => {
+            if (event === eventName) listener();
+          },
+        },
+        lastScreenshot: null,
+        lastFrameView: null,
+        lastFrameColor: null,
+        captureBase64: async () => null,
+      }),
+    });
+    raw.fire('spawn');
+    await waitFor(() => seen.length > 0);
+    assert.deepEqual(seen, [expected]);
+    assert.equal(body.visionState(), expected);
+    body.close();
+  }
+});
+
 test('出生前扫描：entity 尚未出现时不崩溃，也不发自动事件', () => {
   const raw = makeRawBot();
   raw.bot.entity = undefined;
