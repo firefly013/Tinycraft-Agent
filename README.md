@@ -127,7 +127,7 @@ interface ControlState {
 | `placeBlock`        | 从指定槽位取方块，放到指定坐标                                                                                                                                              |   支持   |
 | `placeHere`         | 从指定槽位取方块，跳起垫高                                                                                                                                                  |  检查点  |
 | `container`         | 清点附近容器（逐槽打印地址）/ 全取进背包                                                                                                                                    |    —     |
-| `useBlock`          | 右键工作台/熔炉/床等                                                                                                                                                        |   支持   |
+| `useBlock`          | 右键工作台/熔炉/床等；空桶可舀水源/岩浆源                                                                                                                                   |   支持   |
 | `craft`             | 按配方合成                                                                                                                                                                  |    —     |
 | `furnace`           | 读三槽 / 按指定实例烧炼一整轮                                                                                                                                               |  检查点  |
 | `attack`            | 攻击实体                                                                                                                                                                    |   支持   |

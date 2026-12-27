@@ -3803,3 +3803,69 @@ test('合成：自动补材料超过 4 种时说明完整列出全部变化，�
     assert.ok((text ?? '').includes(name), `自动补材料说明应包含 ${name}`);
   }
 });
+
+test('useBlock：水源上拿空桶真正装水并如实回执', async () => {
+  const events: string[] = [];
+  const bot = baseBot({
+    blockAt: (pos: { x: number; y: number; z: number }) => ({ name: 'water', metadata: 0, position: pos }),
+    heldItem: { name: 'bucket', count: 1, slot: 36 },
+    lookAt: async () => {
+      events.push('lookAt');
+    },
+    activateItem: () => {
+      events.push('activateItem');
+      bot.heldItem = { name: 'water_bucket', count: 1, slot: 36 };
+    },
+    activateBlock: async () => {
+      events.push('activateBlock');
+    },
+  });
+  const prims = makePrimitives(bot);
+  const text = await prims.useBlock?.({ x: 1, y: 62, z: 0 }, context().ctx);
+  assert.equal(text, '舀起了水：水桶已拿在手上（1,62,0）');
+  assert.deepEqual(events, ['lookAt', 'activateItem'], '不能走 activateBlock');
+});
+
+test('useBlock：流动水/手里不是空桶时不触发右键且如实说明', async () => {
+  const events: string[] = [];
+  const mk = (block: { name: string; metadata?: number }, heldItem: unknown) =>
+    baseBot({
+      blockAt: (pos: any) => ({ ...block, position: pos }),
+      heldItem,
+      lookAt: async () => {
+        events.push('lookAt');
+      },
+      activateItem: () => {
+        events.push('activateItem');
+      },
+      activateBlock: async () => {
+        events.push('activateBlock');
+      },
+    });
+  const flow = await makePrimitives(mk({ name: 'water', metadata: 1 }, { name: 'bucket' })).useBlock?.(
+    { x: 1, y: 62, z: 0 },
+    context().ctx,
+  );
+  assert.match(flow ?? '', /流动水舀不进桶/);
+  const noBucket = await makePrimitives(mk({ name: 'lava', metadata: 0 }, null)).useBlock?.(
+    { x: 1, y: 62, z: 0 },
+    context().ctx,
+  );
+  assert.match(noBucket ?? '', /不是空桶/);
+  assert.deepEqual(events, [], '两种情况都不触发 lookAt/activateItem/activateBlock');
+});
+
+test('useBlock：普通方块仍 activateBlock 并原样回执', async () => {
+  let activated = 0;
+  const block = { name: 'crafting_table', position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    blockAt: () => block,
+    activateBlock: async (b: unknown) => {
+      activated += 1;
+      assert.equal(b, block);
+    },
+  });
+  const text = await makePrimitives(bot).useBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.equal(text, '右键了 crafting_table（1,64,0）');
+  assert.equal(activated, 1);
+});

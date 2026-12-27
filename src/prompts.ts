@@ -85,7 +85,7 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   mineBlock: {
-    description: '挖掉指定坐标的一格方块；挖开后会引水/岩浆到身上时默认拒绝。',
+    description: '挖掉指定坐标的一格方块；挖开引水/岩浆到身上时默认拒绝。',
     params: {
       x: '方块 x 坐标',
       y: '方块 y 坐标',
@@ -130,7 +130,7 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   useBlock: {
-    description: '右键指定坐标的方块：开箱、开门、熔炉、工作台。',
+    description: '右键方块：箱/门/熔炉/工作台；空桶舀水源/岩浆源。',
     params: {
       x: '方块 x 坐标',
       y: '方块 y 坐标',
@@ -138,7 +138,7 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   craft: {
-    description: '合成指定物品若干个，会自动找或放工作台。',
+    description: '合成指定物品若干个，自动找或放工作台。',
     params: {
       item: '物品 id，比如 oak_planks、crafting_table',
       count: '要合成几个，默认 1',

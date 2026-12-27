@@ -2140,6 +2140,33 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       const position = new Vec3(Number(args.x), Number(args.y), Number(args.z));
       const block = bot.blockAt(position);
       if (block == null) return `(${position.x},${position.y},${position.z}) 看不到（区块没加载或超出范围）`;
+      // 水/岩浆不能 activateBlock（右键不装桶，回执会骗人）：拿空桶对准源头走真实的装桶交互。
+      const target = stripNamespace(block.name);
+      if (target === 'water' || target === 'lava') {
+        const label = target === 'water' ? '水' : '岩浆';
+        const labelText = `（${position.x},${position.y},${position.z}）`;
+        if (Number(block.metadata ?? -1) !== 0) {
+          return `右键了${label}${labelText}：流动${label}舀不进桶，只能舀源头`;
+        }
+        if (stripNamespace(bot.heldItem?.name) !== 'bucket') {
+          return `右键了${label}${labelText}：手里不是空桶，装不了${label}（先拿空桶对准源头再试）`;
+        }
+        try {
+          await abortable(
+            Promise.resolve(bot.lookAt(new Vec3(position.x + 0.5, position.y + 0.5, position.z + 0.5), true)),
+            context,
+          );
+          bot.activateItem();
+          await sleep(150);
+        } catch (error: unknown) {
+          if (context.signal.aborted) return `舀${label}被中断了`;
+          return `舀${label}失败：${errorText(error)}`;
+        }
+        if (stripNamespace(bot.heldItem?.name) === `${target}_bucket`) {
+          return `舀起了${label}：${label}桶已拿在手上${labelText}`;
+        }
+        return `右键了${label}${labelText}：桶没有变化（可能不是水源或够不着）`;
+      }
       // 打开的容器窗口要立刻关掉：否则后续背包操作会点到容器里。
       const closeOpened = (window: any): void => {
         try {
