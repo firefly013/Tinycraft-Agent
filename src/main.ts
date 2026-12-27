@@ -174,6 +174,7 @@ logger.with('boot').info({
   thinking: thinkingLevel,
   vision: true,
   combat,
+  ...(selfMode ? { selfMode: true } : {}),
 });
 
 const budgetStatePath = resolve('state', 'token-budget.json');
@@ -189,7 +190,6 @@ const budget = createTokenBudget({
       `[budget] ${state.used.toLocaleString()} / ${limitText} tokens${percent == null ? '' : `（${percent}%）`}`,
     );
     logger.with('budget').info({ used: state.used, limit: state.limit, percent });
-    if (selfMode) logger.with('boot').info({ selfMode });
   },
   onExhausted: () => {
     try {
@@ -500,10 +500,10 @@ console.log(
 logger.with('boot').info({ event: 'vision', state: body.visionState() });
 console.log(`[vision] ${body.visionState()}`);
 
-const shutdown = async (): Promise<void> => {
+const shutdown = async (reason: 'SIGINT' | 'SIGTERM'): Promise<void> => {
   stopMemory();
   await admin?.close();
-  logger.with('boot').info({ event: 'shutdown', session: dbPath });
+  logger.with('boot').info({ event: 'shutdown', reason, session: dbPath });
   console.log(`\n[${username}] ${baseline.runner.describe()}`);
   for (const line of baseline.runner.traceLines) console.log(`  ${line}`);
   body.close();
@@ -511,5 +511,5 @@ const shutdown = async (): Promise<void> => {
   await storage.close?.(BACKGROUND_CONTEXT);
   process.exit(0);
 };
-process.on('SIGINT', () => void shutdown());
-process.on('SIGTERM', () => void shutdown());
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
