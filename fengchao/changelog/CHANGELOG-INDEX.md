@@ -61,3 +61,4 @@
 | 2026-12-27 | `general` | 许可证改为 MITNC-1.1 | `development` | [2026-12-27_006_许可证改为-mitnc-1.1.md](2026-12-27_006_许可证改为-mitnc-1.1.md) |
 | 2026-12-27 | `general` | 战斗插件由 custom-pvp 换成 mineflayer-pvp | `development` | [2026-12-27_007_战斗插件由-custom-pvp-换成-mineflayer-pvp.md](2026-12-27_007_战斗插件由-custom-pvp-换成-mineflayer-pvp.md) |
 | 2026-12-27 | `general` | 许可证改为 MITNC-1.0 | `development` | [2026-12-27_008_许可证改为-mitnc-1.0.md](2026-12-27_008_许可证改为-mitnc-1.0.md) |
+| 2026-12-27 | `general` | 日志运行问题修复与观测补口 | `development` | [2026-12-27_009_日志运行问题修复与观测补口.md](2026-12-27_009_日志运行问题修复与观测补口.md) |
