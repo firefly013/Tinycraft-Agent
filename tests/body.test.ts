@@ -479,13 +479,14 @@ test('视觉状态：相机就绪/失败通过 onVisionState 回调上报，回�
     ['failed', 'failed'],
   ] as const) {
     const seen: string[] = [];
+    const events: LogEvent[] = [];
     const raw = makeRawBot();
     const body = wireBody(raw.bot, {
       host: '127.0.0.1',
       port: 25565,
       username: 'Bot',
       goal: () => null,
-      onEvent: () => {},
+      onEvent: (event) => events.push(event),
       onVisionState: (state) => {
         seen.push(state);
         throw new Error('观测抛错');
@@ -506,6 +507,48 @@ test('视觉状态：相机就绪/失败通过 onVisionState 回调上报，回�
     await waitFor(() => seen.length > 0);
     assert.deepEqual(seen, [expected]);
     assert.equal(body.visionState(), expected);
+    if (expected === 'failed') {
+      const error = events.find((event) => event.type === 'system.error');
+      assert.ok(error != null, '相机失败必须发 system.error 事件');
+      assert.match(error.text, /视觉初始化失败（视觉是强制依赖）：相机不可用/);
+    } else {
+      assert.equal(
+        events.some((event) => event.type === 'system.error'),
+        false,
+        '就绪不应发错误事件',
+      );
+    }
+    body.close();
+  }
+});
+
+test('视觉：解释器构造失败报「视觉初始化失败」，仍置 failed 并发 system.error', async () => {
+  for (const createVision of [
+    (): never => {
+      throw new Error('渲染器不支持世界版本 1.21.4');
+    },
+    async (): Promise<never> => {
+      throw new Error('渲染器不支持世界版本 1.21.4');
+    },
+  ]) {
+    const raw = makeRawBot();
+    const events: LogEvent[] = [];
+    const seen: string[] = [];
+    const body = wireBody(raw.bot, {
+      host: '127.0.0.1',
+      port: 25565,
+      username: 'Bot',
+      goal: () => null,
+      onEvent: (event) => events.push(event),
+      onVisionState: (state) => seen.push(state),
+      createVision,
+    });
+    raw.fire('spawn');
+    await waitFor(() => seen.length > 0);
+    assert.deepEqual(seen, ['failed']);
+    assert.equal(body.visionState(), 'failed');
+    const error = events.find((event) => event.type === 'system.error');
+    assert.match(error?.text ?? '', /^视觉初始化失败（视觉是强制依赖）：渲染器不支持世界版本 1\.21\.4/);
     body.close();
   }
 });

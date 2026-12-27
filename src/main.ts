@@ -390,6 +390,10 @@ const body = createBody({
   // 视觉状态变化：loading → on/failed 写结构化日志，事后不用只看 stdout。
   onVisionState: (state) => logger.with('boot').info({ event: 'vision', state }),
 });
+// 初始视觉状态在创建身体后立刻记一次（此时尚未 spawn，必为 loading）；
+// 之后 onVisionState 只记变化，避免 kickoff 后才写导致重复 on/failed 或漏 loading。
+logger.with('boot').info({ event: 'vision', state: body.visionState() });
+console.log(`[vision] ${body.visionState()}`);
 
 const say = (text: string): void => {
   // 公聊走身体的原始 bot；身体没接上就丢了，不影响动作。
@@ -499,8 +503,6 @@ if (selfMode) {
 console.log(
   `[${botName}] ${username} 已连上 ${host}:${port}，供应商 ${providerId}/${modelId}，会话在 ${dbPath}${verbose ? '（TRACE 已开）' : ''}`,
 );
-logger.with('boot').info({ event: 'vision', state: body.visionState() });
-console.log(`[vision] ${body.visionState()}`);
 
 const shutdown = async (reason: 'SIGINT' | 'SIGTERM'): Promise<void> => {
   stopMemory();

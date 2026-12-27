@@ -337,17 +337,21 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   function startVision(): void {
     if (visionState !== 'loading') return;
     const dir = `./bots/${options.botName ?? options.username}/screenshots`;
-    const buildVision =
-      options.createVision ??
-      (async (botArg: AnyBot, targetDir: string): Promise<VisionLike> => {
-        const { VisionInterpreter } = await import('./vision/vision_interpreter.ts');
-        return new VisionInterpreter({ bot: botArg, dir: targetDir }) as unknown as VisionLike;
-      });
+    // 一次加载分两段：先拿到“造解释器”的工厂（依赖加载失败落外层 catch），
+    // 再在独立 try 里构造并登记相机（构造失败属于初始化失败，不能混成依赖不可用）。
     void Promise.resolve()
-      .then(() => buildVision(bot, dir))
-      .then((interpreter) => {
+      .then(async (): Promise<() => Promise<VisionLike> | VisionLike> => {
+        if (options.createVision != null) {
+          const create = options.createVision;
+          return () => create(bot, dir);
+        }
+        const { VisionInterpreter } = await import('./vision/vision_interpreter.ts');
+        return () => new VisionInterpreter({ bot, dir }) as unknown as VisionLike;
+      })
+      .then(async (createVision) => {
         if (visionState !== 'loading') return;
         try {
+          const interpreter = await createVision();
           const camera = interpreter.camera as {
             once?: (event: string, listener: () => void) => unknown;
           };
@@ -367,6 +371,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
             });
           });
         } catch (error: unknown) {
+          vision = null;
           setVisionState('failed');
           emit({
             type: 'system.error',
@@ -377,6 +382,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         }
       })
       .catch((error: unknown) => {
+        vision = null;
         setVisionState('failed');
         emit({
           type: 'system.error',
