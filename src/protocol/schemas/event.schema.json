@@ -1,0 +1,29 @@
+{
+  "$id": "event.schema.json",
+  "description": "事件 wire 信封：每连接单调 seq + LogEvent（TS 孪生：src/core/events.ts LogEvent）",
+  "type": "object",
+  "required": ["seq", "event"],
+  "additionalProperties": false,
+  "properties": {
+    "seq": { "type": "integer", "minimum": 1 },
+    "event": { "$ref": "#/definitions/logEvent" }
+  },
+  "definitions": {
+    "logEvent": {
+      "type": "object",
+      "required": ["type", "phase", "kind", "level", "payload", "text", "ts"],
+      "additionalProperties": false,
+      "properties": {
+        "type": { "type": "string", "minLength": 1 },
+        "phase": { "enum": ["point", "enter", "exit"] },
+        "key": { "type": "string" },
+        "kind": { "enum": ["User", "World", "Tool", "Model"] },
+        "level": { "type": "integer", "enum": [2, 3, 4, 5] },
+        "payload": {},
+        "text": { "type": "string" },
+        "silent": { "type": "boolean" },
+        "ts": { "type": "integer" }
+      }
+    }
+  }
+}

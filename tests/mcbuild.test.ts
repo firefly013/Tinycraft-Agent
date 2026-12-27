@@ -1,0 +1,193 @@
+/** mc-build CLI 适配：build/emit 的 JSON 契约与失败语义。 */
+import test from 'node:test';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import assert from 'node:assert/strict';
+
+import { createMcBuild } from '../src/body/mcbuild.ts';
+import type { RunResult } from '../src/body/mcbuild.ts';
+
+const CHECKS = '/tmp/blueprint';
+const SCHEM = '/tmp/blueprint/plan.schem';
+
+function fakeRun(result: RunResult): {
+  calls: string[][];
+  cwds: string[];
+  run: (argv: string[], cwd: string) => Promise<RunResult>;
+} {
+  const calls: string[][] = [];
+  const cwds: string[] = [];
+  return {
+    calls,
+    cwds,
+    run: async (argv, cwd) => {
+      calls.push(argv);
+      cwds.push(cwd);
+      return result;
+    },
+  };
+}
+
+test('build：参数、cwd、JSON 解析都对', async () => {
+  const summary = {
+    out: SCHEM,
+    size: { x: 5, y: 4, z: 5 },
+    origin: { x: 0, y: 0, z: 0 },
+    dataVersion: 4189,
+    nonAir: 42,
+    paletteSize: 3,
+    warnings: ['w'],
+    selfcheck: { ok: true, errors: [], asciiPath: '/tmp/blueprint/house.ascii.txt', images: [] },
+  };
+  const fake = fakeRun({ code: 0, stdout: JSON.stringify(summary), stderr: 'note' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS });
+
+  assert.deepEqual(fake.calls[0], ['build', 'script.js', '-o', 'plan.schem', '--mc', '1.21.4', '--json']);
+  assert.deepEqual(fake.cwds, [CHECKS]);
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  assert.equal(outcome.summary.schem, SCHEM);
+  assert.equal(outcome.summary.blocks, 42);
+  assert.equal(outcome.summary.selfcheck?.asciiPath, '/tmp/blueprint/house.ascii.txt');
+  assert.equal(outcome.summary.selfcheck?.errors, 0);
+  assert.equal(outcome.summary.stderr, 'note');
+});
+
+test('build 失败：不抛异常，原样带回 stdout/stderr 与退出码', async () => {
+  const fake = fakeRun({ code: 1, stdout: 'partial', stderr: 'boom' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 1);
+  assert.equal(outcome.stderr, 'boom');
+});
+
+test('build 成功但输出不是 JSON：错误信息保留完整输出', async () => {
+  const stdout = `${'x'.repeat(500)}END-MARKER`;
+  const fake = fakeRun({ code: 0, stdout, stderr: '' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  await assert.rejects(
+    () => mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS }),
+    (error: unknown) => error instanceof Error && error.message.includes('END-MARKER'),
+  );
+});
+
+test('emit：默认不带 --clear-air，显式要求才带', async () => {
+  const plan = {
+    size: { x: 2, y: 1, z: 2 },
+    origin: { x: 10, y: 20, z: 30 },
+    commands: [
+      {
+        text: '/setblock 10 20 30 minecraft:stone replace',
+        state: 'minecraft:stone',
+        region: { x1: 10, y1: 20, z1: 30, x2: 10, y2: 20, z2: 30 },
+      },
+    ],
+    blocks: [{ x: 10, y: 20, z: 30, state: 'minecraft:stone' }],
+    stats: {
+      cells: 4,
+      nonAir: 1,
+      states: 1,
+      fills: 0,
+      setblocks: 1,
+      entities: 0,
+      commands: 1,
+      maxCommandLength: 40,
+      tooLong: 0,
+    },
+    forceload: { x1: 10, z1: 30, x2: 11, z2: 31 },
+    tooLong: [],
+  };
+  const fake = fakeRun({ code: 0, stdout: JSON.stringify(plan), stderr: '' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+
+  await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS });
+  assert.deepEqual(fake.calls[0], ['emit', SCHEM, '--origin', '10,20,30', '--json']);
+
+  await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS, clearAir: true });
+  assert.ok(fake.calls[1].includes('--clear-air'));
+});
+
+test('emit 退出码非 0：即使 stdout 有 JSON 也算失败', async () => {
+  const plan = { size: { x: 1, y: 1, z: 1 }, origin: { x: 0, y: 0, z: 0 }, commands: [], blocks: [] };
+  const fake = fakeRun({ code: 1, stdout: JSON.stringify(plan), stderr: '后半段失败' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.emit(SCHEM, { x: 0, y: 0, z: 0 }, { cwd: CHECKS });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 1);
+  assert.match(outcome.stderr, /后半段失败/);
+});
+
+test('emit 超长命令：退出码 1 但 stdout 有计划 JSON 时交回计划，由调用方拒绝', async () => {
+  const plan = {
+    size: { x: 1, y: 1, z: 1 },
+    origin: { x: 0, y: 0, z: 0 },
+    commands: [],
+    blocks: [],
+    stats: {
+      cells: 1,
+      nonAir: 0,
+      states: 0,
+      fills: 0,
+      setblocks: 0,
+      entities: 0,
+      commands: 0,
+      maxCommandLength: 300,
+      tooLong: 1,
+    },
+    forceload: { x1: 0, z1: 0, x2: 0, z2: 0 },
+    tooLong: ['/setblock ...'],
+  };
+  const fake = fakeRun({ code: 1, stdout: JSON.stringify(plan), stderr: '' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.emit(SCHEM, { x: 0, y: 0, z: 0 }, { cwd: CHECKS });
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  assert.equal(outcome.plan.stats.tooLong, 1);
+});
+
+test('emit 失败（stdout 为空）：ok=false，不尝试解析', async () => {
+  const fake = fakeRun({ code: 1, stdout: '', stderr: '读 .schem 失败' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.emit(SCHEM, { x: 0, y: 0, z: 0 }, { cwd: CHECKS });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 1);
+  assert.match(outcome.stderr, /读 \.schem 失败/);
+});
+
+test('默认不设子进程超时：创建时不传 timeoutMs，执行器收到 undefined', async () => {
+  let seen: number | undefined = 0;
+  const mc = createMcBuild({
+    dir: '/repo/mc-build',
+    run: async (_argv, _cwd, timeoutMs) => {
+      seen = timeoutMs;
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+  await mc.run(['tutorial', '--list'], CHECKS);
+  assert.equal(seen, undefined);
+});
+
+test('mc-build 不存在：默认执行器直接拒绝', async () => {
+  const mc = createMcBuild({ dir: '/definitely/not/here' });
+  await assert.rejects(() => mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS }), /mc-build 不存在/);
+});
+
+test('子进程超时：结果保留超时原因，不只返回退出码', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mc-build-timeout-'));
+  try {
+    mkdirSync(join(dir, 'src'));
+    writeFileSync(join(dir, 'src', 'cli.mjs'), 'setTimeout(() => {}, 5000);\n');
+    const mc = createMcBuild({ dir, timeoutMs: 50 });
+    const result = await mc.run(['x'], dir);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /超时/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

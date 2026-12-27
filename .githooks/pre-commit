@@ -1,0 +1,19 @@
+#!/bin/sh
+# 提交前只格式化暂存区里的文本文件；不动工作区其他改动。
+set -e
+
+ROOT=$(git rev-parse --show-toplevel)
+cd "$ROOT"
+
+files=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.(ts|tsx|js|mjs|cjs|json|md|ya?ml)$' || true)
+[ -z "$files" ] && exit 0
+
+oldIFS=$IFS
+IFS='
+'
+for file in $files; do
+  [ -f "$file" ] || continue
+  npx --no-install prettier --write "$file" >/dev/null
+done
+git add -- $files
+IFS=$oldIFS

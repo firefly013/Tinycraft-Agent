@@ -1,0 +1,21 @@
+# FengChaoSkills project memory configuration
+# 值一律不加引号：fengchao.py 的解析器只剥双引号，带引号的值会把引号带进路径
+# （fengwang --query 报 missing_required_file——B17 的根因）；
+# 且 prettier 钩子会把双引号规范回单引号，只有无引号标量能同时满足两者。
+project_name: tinycraft-labs
+memory_root: fengchao
+context_dir: business-context
+task_dir: task-records
+changelog_dir: changelog
+plan_dir: plan-records
+conversation_dir: conversation-records
+fengwang_dir: fengchao
+language: zh-CN
+store_conversation: summary-only
+plan_capture_policy: final-plan-only
+trigger_policy: after-real-development-only
+enabled: true
+agents: claude
+hook_mode: remind
+with_hooks: true
+installed_version: 0.3.0

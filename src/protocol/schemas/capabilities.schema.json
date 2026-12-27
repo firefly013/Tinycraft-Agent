@@ -1,0 +1,95 @@
+{
+  "$id": "capabilities.schema.json",
+  "description": "initialize 握手能力协商的请求/响应形状：定义在 definitions，顶层 $ref 指 initializeResponse",
+  "$ref": "#/definitions/initializeResponse",
+  "definitions": {
+    "initializeRequest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocolVersion", "clientInfo", "capabilities"],
+      "properties": {
+        "protocolVersion": { "type": "string" },
+        "clientInfo": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "version"],
+          "properties": {
+            "name": { "type": "string" },
+            "version": { "type": "string" }
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "images": { "type": "boolean" },
+            "subscriptions": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "initializeResponse": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["protocolVersion", "serverInfo", "capabilities"],
+      "properties": {
+        "protocolVersion": { "type": "string" },
+        "serverInfo": {
+          "type": "object",
+          "required": ["name", "implementation"],
+          "properties": {
+            "name": { "type": "string" },
+            "implementation": { "type": "string" }
+          }
+        },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["body", "contract", "tools"],
+          "properties": {
+            "body": {
+              "type": "object",
+              "required": ["implementation", "vision", "combat", "build"],
+              "properties": {
+                "implementation": { "type": "string" },
+                "vision": { "enum": ["off", "loading", "on", "failed"] },
+                "combat": { "type": "boolean" },
+                "build": { "type": "boolean" },
+                "serverVersion": { "type": "string" },
+                "maxChatChars": { "type": "integer" }
+              }
+            },
+            "contract": {
+              "type": "object",
+              "required": ["asyncActions", "idempotent", "pairing", "actionTimeoutMs", "resumable", "reflexes"],
+              "properties": {
+                "asyncActions": { "type": "boolean" },
+                "idempotent": { "type": "boolean" },
+                "pairing": { "type": "boolean" },
+                "actionTimeoutMs": { "type": "integer" },
+                "resumable": { "type": "array", "items": { "type": "string" } },
+                "reflexes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "priority", "armed"],
+                    "properties": {
+                      "name": { "type": "string" },
+                      "priority": { "type": "integer" },
+                      "armed": { "type": "boolean" }
+                    }
+                  }
+                }
+              }
+            },
+            "tools": {
+              "type": "array",
+              "items": { "$ref": "tool-declaration.schema.json" }
+            }
+          }
+        }
+      }
+    }
+  }
+}

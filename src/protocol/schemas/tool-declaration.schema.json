@@ -1,0 +1,38 @@
+{
+  "$id": "tool-declaration.schema.json",
+  "description": "协议目录中一条工具声明的形状（TS 孪生：src/shared/tools.ts ToolDeclaration）",
+  "type": "object",
+  "required": ["name", "description", "action"],
+  "additionalProperties": false,
+  "properties": {
+    "name": { "type": "string", "pattern": "^[A-Za-z][A-Za-z0-9]*$" },
+    "description": { "type": "string", "minLength": 1 },
+    "action": { "type": "boolean" },
+    "params": {
+      "type": "object",
+      "additionalProperties": { "$ref": "#/definitions/toolParam" }
+    }
+  },
+  "definitions": {
+    "toolParam": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": { "enum": ["string", "int", "float", "boolean", "array"] },
+        "description": { "type": "string" },
+        "optional": { "type": "boolean" },
+        "min": { "type": "number" },
+        "max": { "type": "number" },
+        "enum": { "type": "array", "items": { "type": "string" } },
+        "default": { "type": ["string", "number", "boolean"] },
+        "items": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": { "type": { "const": "string" } }
+        }
+      }
+    }
+  }
+}

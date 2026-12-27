@@ -1,0 +1,66 @@
+{
+  "name": "tinycraft-agent",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A minimal Minecraft agent: an agent loop and a handful of tools.",
+  "license": "SEE LICENSE IN LICENSE",
+  "keywords": [
+    "minecraft",
+    "agent",
+    "llm",
+    "mineflayer",
+    "typescript"
+  ],
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "scripts": {
+    "test": "node --test",
+    "typecheck": "tsc --noEmit",
+    "check": "tsc --noEmit && node --test",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "smoke": "node scripts/smoke.ts",
+    "smoke:portal": "node scripts/portal-smoke.ts",
+    "smoke:mlg": "node scripts/mlg-smoke.ts",
+    "smoke:nether": "node scripts/nether-smoke.ts",
+    "smoke:build": "node scripts/build-smoke.ts",
+    "smoke:design": "node scripts/design-smoke.ts",
+    "start": "node src/main.ts",
+    "manual": "node scripts/manual.ts"
+  },
+  "dependencies": {
+    "@earendil-works/chord": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "@earendil-works/pi-durable": "^1.10.0",
+    "canvas": "3.2.5",
+    "gl": "8.1.6",
+    "mineflayer": "^4.39.1",
+    "mineflayer-collectblock": "^1.6.0",
+    "mineflayer-pathfinder": "^2.4.5",
+    "mineflayer-pvp": "^1.3.2",
+    "node-canvas-webgl": "0.3.0",
+    "prismarine-viewer": "1.33.0",
+    "three": "0.158.0",
+    "vec3": "^0.2.0",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "ajv": "^8.20.0",
+    "minecraft-data": "^3.120.0",
+    "prettier": "^3.10.3",
+    "typescript": "^7.1.2"
+  },
+  "overrides": {
+    "canvas": "3.2.5",
+    "gl": "8.1.6",
+    "three": "0.158.0"
+  },
+  "allowScripts": {
+    "gl@8.1.6": true,
+    "protobufjs@7.6.6": true,
+    "canvas@3.2.5": true,
+    "@google/genai@3.6.1": true
+  }
+}

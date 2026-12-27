@@ -1,0 +1,8 @@
+{
+  "id": "siliconflow",
+  "name": "SiliconFlow（Qwen3.5-4B 免费）",
+  "module": "src/agent/siliconflow-provider.ts",
+  "factory": "siliconflowProvider",
+  "defaultModel": "Qwen/Qwen3.5-4B",
+  "models": ["Qwen/Qwen3.5-4B"]
+}

@@ -1,0 +1,8 @@
+{
+  "id": "ali-token-plan",
+  "name": "阿里 Token Plan（DeepSeek-V4.1-Flash-1214）",
+  "module": "src/agent/ali-token-plan-provider.ts",
+  "factory": "aliTokenPlanProvider",
+  "defaultModel": "deepseek-v4.1-flash-1214",
+  "models": ["deepseek-v4.1-flash-1214"]
+}
