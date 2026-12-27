@@ -226,7 +226,7 @@ state/
   - `boot`：启动配置（bot/host/port/username/provider/model/thinking/vision/combat）、视觉状态、关闭；
   - `provider`：每次模型请求终态（`provider`、`model`、`stopReason`、token 用量、`error`、`content` 类型列表，以及当轮世界快照文本字段 `snapshot`）；
   - `compact`：上下文压缩（原因、条数、保留位置、摘要失败错误）；
-  - `event`：所有进入装配线的事件（`type`、`phase`、`key`、`kind`、`level`、`silent`、`text`、`payload`、`eventTs`）；
+  - `event`：所有进入装配线的事件（`type`、`phase`、`key`、`kind`、`eventLevel`、`silent`、`text`、`payload`、`eventTs`）；事件等级 2–5 写在 `eventLevel`，不占用公共 `level`；
   - `trace`：控制面每次转移（`debug` 级；`TRACE=1` 同时打到终端）；
   - `guard`：挖掘/寻路/进食等守卫的拒绝或跳过记录（`guard` 标识 + `detail`）；
   - `reflex`：反射被准入拒绝/让位的观测（`event: 'blocked'`、反射名、原因）；

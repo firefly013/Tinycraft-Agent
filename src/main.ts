@@ -43,7 +43,7 @@ import {
   resolveSystemPrompt,
   resolveThinkingLevel,
 } from './agent/config.ts';
-import { createLogger, startMemorySampler } from './agent/log.ts';
+import { createLogger, eventLogFields, startMemorySampler } from './agent/log.ts';
 import { startupKickoff } from './agent/goal.ts';
 import { selfPrompt, takeRollbackNotice } from './agent/self.ts';
 import type { Runner } from './agent/runner.ts';
@@ -414,17 +414,7 @@ const baseline: Baseline = await startBaseline({
   compaction,
   // 结构化事件流单点：每条进入装配线的事件（含 tool.done、design.*）都带 phase/key 落盘，供事后还原。
   onEventLog: (event) => {
-    logger.with('event').info({
-      type: event.type,
-      phase: event.phase,
-      ...(event.key == null ? {} : { key: event.key }),
-      kind: event.kind,
-      level: event.level,
-      silent: event.silent === true,
-      text: event.text,
-      payload: event.payload ?? null,
-      eventTs: event.ts,
-    });
+    logger.with('event').info(eventLogFields(event));
   },
   onTrace: (note) => {
     logger.with('trace').debug({ kind: note.kind, detail: note.detail });

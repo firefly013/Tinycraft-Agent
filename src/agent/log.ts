@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { CompactionTask, GenerationTask, hook } from '@earendil-works/pi-durable';
 import type { HookRegistration } from '@earendil-works/pi-durable';
 import type { Message } from '@earendil-works/pi-ai';
+import type { LogEvent } from '../core/events.ts';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -45,6 +46,21 @@ export interface Logger extends ModuleLogger {
 
 export function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** 事件落盘字段：事件等级写在 eventLevel，不覆盖日志器的公共 level。 */
+export function eventLogFields(event: LogEvent): Record<string, unknown> {
+  return {
+    type: event.type,
+    phase: event.phase,
+    ...(event.key == null ? {} : { key: event.key }),
+    kind: event.kind,
+    eventLevel: event.level,
+    silent: event.silent === true,
+    text: event.text,
+    payload: event.payload ?? null,
+    eventTs: event.ts,
+  };
 }
 
 /** 保留原值；只有不能 JSON 序列化时才退成明确文本。 */

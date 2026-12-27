@@ -10,7 +10,8 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider } from '@earendil-works/pi-ai/providers/faux';
 import type { Message } from '@earendil-works/pi-ai';
 import { startBaseline } from '../src/agent/bot.ts';
-import { createLogger, createRequestLog, startMemorySampler } from '../src/agent/log.ts';
+import { createLogger, createRequestLog, eventLogFields, startMemorySampler } from '../src/agent/log.ts';
+import type { LogEvent } from '../src/core/events.ts';
 
 function tempDir(): string {
   return mkdtempSync(join(tmpdir(), 'baseline-log-'));
@@ -130,4 +131,23 @@ test('内存采样：定时落一行 memory，停止后不再写', async () => {
   assert.equal(typeof memory[0]?.rssMb, 'number');
   assert.equal(typeof memory[0]?.heapTotalMb, 'number');
   assert.equal(typeof memory[0]?.arrayBuffersMb, 'number');
+});
+
+test('事件日志字段：事件等级写 eventLevel，公共 level 保持 info', () => {
+  const logger = createLogger({ dir: tempDir(), now: () => new Date('2026-01-02T03:04:05Z') });
+  const event: LogEvent = {
+    type: 'self.death',
+    phase: 'point',
+    kind: 'World',
+    level: 5,
+    payload: { x: 1, y: 64, z: 2 },
+    text: '你死了',
+    ts: 1767323045123,
+  };
+  logger.with('event').info(eventLogFields(event));
+  const record = JSON.parse(readFileSync(logger.file, 'utf8').trim()) as Record<string, unknown>;
+  assert.equal(record.level, 'info', '公共日志级别不能被事件等级覆盖');
+  assert.equal(record.eventLevel, 5);
+  assert.equal(record.eventTs, 1767323045123);
+  assert.equal(record.type, 'self.death');
 });
