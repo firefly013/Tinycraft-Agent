@@ -273,13 +273,36 @@ export class Runner {
   canStartReflex(type: string): boolean {
     if (this.stopping) return false;
     const verdict = this.reflexVerdict({ type, phase: 'enter' });
+    if (verdict.kind === 'blocked') {
+      this.noteReflexBlocked(verdict.spec, verdict.reason);
+      return false;
+    }
     if (verdict.kind !== 'run') return false;
     // 与 startReflex 的守卫一致：已有反射在跑时，只有更高优先级且对方可中断才允许抢占。
     if (this.reflexWorks.size > 0) {
       const active = this.activeReflex();
-      if (active == null || !active.interruptible || verdict.spec.priority <= active.priority) return false;
+      if (active == null) {
+        this.noteReflexBlocked(verdict.spec, `${verdict.spec.name} 等上一条反射收手`);
+        return false;
+      }
+      if (!active.interruptible || verdict.spec.priority <= active.priority) {
+        const reason = active.interruptible
+          ? `${verdict.spec.name}(${verdict.spec.priority}) 让给 ${active.name}(${active.priority})`
+          : `${verdict.spec.name}(${verdict.spec.priority}) 无法抢占不可中断的 ${active.name}(${active.priority})`;
+        this.noteReflexBlocked(verdict.spec, reason);
+        return false;
+      }
     }
     return true;
+  }
+
+  /** 反射武装了但这次没跑（入口拒绝 / notify 让位）：统一落观测，吞错不影响控制面。 */
+  private noteReflexBlocked(spec: ReflexSpec, reason: string): void {
+    try {
+      this.onReflexBlocked?.(spec, reason);
+    } catch {
+      // 观测失败不影响准入与投递。
+    }
   }
 
   /** 一条事件进来：先落日志（单点），再给反射层（它可能抢占），最后投递（L5 写记录、不唤醒）。 */
@@ -305,14 +328,7 @@ export class Runner {
     }
     const verdict = this.reflexVerdict(event);
     // 武装了但跑不了：落观测（例行 ignore 不落——那是投递的事，不是观测的事）。
-    // 观测钩子不能打死事件链。
-    if (verdict.kind === 'blocked') {
-      try {
-        this.onReflexBlocked?.(verdict.spec, verdict.reason);
-      } catch {
-        // 吞掉：观测失败不影响投递。
-      }
-    }
+    if (verdict.kind === 'blocked') this.noteReflexBlocked(verdict.spec, verdict.reason);
     // 停机清理期间不放反射进来：清理要独占身体，抢进来就是两只手抢同一副身体。
     if (verdict.kind === 'run' && !this.stopping) this.startReflex(verdict.spec);
     // 静默事件不唤醒模型，但会写进上下文：模型下一轮能看到反射做过什么。

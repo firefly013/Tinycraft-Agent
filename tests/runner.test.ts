@@ -437,6 +437,64 @@ test('canStartReflex：空闲允许，被高优先级/已在跑/停机中直接�
   assert.equal(h.runner.canStartReflex('hostile'), true, '释放后恢复准入');
 });
 
+test('canStartReflex 入口拒绝也落 blocked 观测（让给 / 已在跑 / 不可中断）', async () => {
+  const blocked: Array<{ name: string; reason: string }> = [];
+  let release = (): void => {};
+  const h = harness({
+    reflexes: [FALL, COMBAT],
+    runReflex: async () => {
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    },
+    onReflexBlocked: (spec, reason) => blocked.push({ name: spec.name, reason }),
+  });
+  h.runner.notify(event('fall'));
+  await waitFor(() => h.runner.control.body?.by === 'reflex');
+  blocked.length = 0;
+
+  assert.equal(h.runner.canStartReflex('hostile'), false);
+  assert.deepEqual(
+    blocked.map((b) => b.name),
+    ['combat'],
+  );
+  assert.match(blocked[0]?.reason ?? '', /让给 landing_water/);
+
+  assert.equal(h.runner.canStartReflex('fall'), false);
+  assert.deepEqual(
+    blocked.map((b) => b.name),
+    ['combat', 'landing_water'],
+  );
+  assert.match(blocked[1]?.reason ?? '', /已经在跑/);
+  release();
+  await h.runner.settleReflexes();
+
+  // 更高优先级也抢不动“不可中断”的反射
+  const HARD: ReflexSpec = { name: 'hard', priority: 50, interruptible: false, types: ['hard'] };
+  const TOP: ReflexSpec = { name: 'top', priority: 80, interruptible: true, types: ['top'] };
+  let release2 = (): void => {};
+  const h2 = harness({
+    reflexes: [HARD, TOP],
+    runReflex: async () => {
+      await new Promise<void>((resolve) => {
+        release2 = resolve;
+      });
+    },
+    onReflexBlocked: (spec, reason) => blocked.push({ name: spec.name, reason }),
+  });
+  h2.runner.notify(event('hard'));
+  await waitFor(() => h2.runner.control.body?.by === 'reflex');
+  blocked.length = 0;
+  assert.equal(h2.runner.canStartReflex('top'), false);
+  assert.deepEqual(
+    blocked.map((b) => b.name),
+    ['top'],
+  );
+  assert.match(blocked[0]?.reason ?? '', /不可中断.*hard/);
+  release2();
+  await h2.runner.settleReflexes();
+});
+
 test('静默事件：触发反射，写进上下文但不唤醒', async () => {
   const h = harness();
   h.runner.notify({ ...event('hostile'), silent: true });
