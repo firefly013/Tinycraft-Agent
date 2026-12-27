@@ -495,6 +495,25 @@ test('canStartReflex 入口拒绝也落 blocked 观测（让给 / 已在跑 / �
   await h2.runner.settleReflexes();
 });
 
+test('canStartReflex：脚本覆盖声明的入口拒绝也落 blocked 观测', async () => {
+  const blocked: string[] = [];
+  const h = harness({
+    runReflex: async () => {},
+    onReflexBlocked: (_spec, reason) => blocked.push(reason),
+  });
+  h.body.resumable.add('RunScript');
+  h.body.suspendable.add('RunScript');
+  await h.runner.toolText('RunScript', { code: 'x' });
+  h.body.setOverrides(['combat']);
+  assert.equal(h.runner.canStartReflex('hostile'), false);
+  assert.ok(
+    blocked.some((reason) => reason.includes('脚本')),
+    '入口拒绝原因要说明是脚本声明负责',
+  );
+  h.body.finish('完了');
+  await waitFor(() => h.writes.some((line) => line.includes('完了')));
+});
+
 test('静默事件：触发反射，写进上下文但不唤醒', async () => {
   const h = harness();
   h.runner.notify({ ...event('hostile'), silent: true });

@@ -279,17 +279,19 @@ export class Runner {
     }
     if (verdict.kind !== 'run') return false;
     // 与 startReflex 的守卫一致：已有反射在跑时，只有更高优先级且对方可中断才允许抢占。
+    // selectReflex 已保证此时 verdict.spec.priority > active.priority（否则会返回 blocked），
+    // 所以这里只剩“对方不可中断”这一种拒绝。
     if (this.reflexWorks.size > 0) {
       const active = this.activeReflex();
       if (active == null) {
         this.noteReflexBlocked(verdict.spec, `${verdict.spec.name} 等上一条反射收手`);
         return false;
       }
-      if (!active.interruptible || verdict.spec.priority <= active.priority) {
-        const reason = active.interruptible
-          ? `${verdict.spec.name}(${verdict.spec.priority}) 让给 ${active.name}(${active.priority})`
-          : `${verdict.spec.name}(${verdict.spec.priority}) 无法抢占不可中断的 ${active.name}(${active.priority})`;
-        this.noteReflexBlocked(verdict.spec, reason);
+      if (!active.interruptible) {
+        this.noteReflexBlocked(
+          verdict.spec,
+          `${verdict.spec.name}(${verdict.spec.priority}) 无法抢占不可中断的 ${active.name}(${active.priority})`,
+        );
         return false;
       }
     }

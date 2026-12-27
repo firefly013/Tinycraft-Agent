@@ -3875,11 +3875,21 @@ test('useBlock：流动水/手里不是空桶时不触发右键且如实说明',
   assert.deepEqual(events, [], '两种情况都不触发 lookAt/activateItem/activateBlock');
 });
 
-test('useBlock：普通方块仍 activateBlock 并原样回执', async () => {
+test('useBlock：普通方块仍 activateBlock 并原样回执，自动关闭打开的窗口', async () => {
   let activated = 0;
+  const closed: unknown[] = [];
+  const handlers: Array<{ event: string; listener: (window: unknown) => void }> = [];
+  const currentWindow = { id: 1 };
   const block = { name: 'crafting_table', position: { x: 1, y: 64, z: 0 } };
   const bot = baseBot({
     blockAt: () => block,
+    once: (event: string, listener: (window: unknown) => void) => {
+      handlers.push({ event, listener });
+    },
+    currentWindow,
+    closeWindow: (window: unknown) => {
+      closed.push(window);
+    },
     activateBlock: async (b: unknown) => {
       activated += 1;
       assert.equal(b, block);
@@ -3888,6 +3898,12 @@ test('useBlock：普通方块仍 activateBlock 并原样回执', async () => {
   const text = await makePrimitives(bot).useBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
   assert.equal(text, '右键了 crafting_table（1,64,0）');
   assert.equal(activated, 1);
+  const listener = handlers.find((h) => h.event === 'windowOpen')?.listener;
+  assert.ok(listener != null, '必须监听 windowOpen 自动关窗');
+  const opened = { id: 2 };
+  listener(opened);
+  assert.ok(closed.includes(opened), 'windowOpen 打开的窗口必须立即关闭');
+  assert.ok(closed.includes(currentWindow), 'finally 里的 closeContainer 也必须关闭当前窗口');
 });
 
 test('合成：服务器抛出的已知英文错误翻译成中文并保留原始原因', async () => {
