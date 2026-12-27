@@ -1,7 +1,7 @@
 /** 外部轮询控制器（supervise/monitor）的共享纯函数：忙闲判定与日志增量定位。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { actionTiming, nextLogStart } from '../scripts/poll.ts';
+import { actionTiming, formatLogLine, nextLogStart } from '../scripts/poll.ts';
 import type { CurrentAction } from '../src/agent/runner.ts';
 
 const ACTION: CurrentAction = { name: 'mineBlock', by: 'model', startedAt: 5_000 };
@@ -28,4 +28,21 @@ test('nextLogStart：首poll展示窗口末尾 3 行；其后从最后处理行�
 
 test('nextLogStart：日志被截断/重写（绝对行号倒退）→ 回到窗口开头，宁可重放不可漏', () => {
   assert.equal(nextLogStart(5, { lines: ['x', 'y'], startLine: 50 }), 0);
+});
+
+test('formatLogLine：事件行展示 eventLevel，保留公共 level；debug/非 JSON 跳过', () => {
+  const line = JSON.stringify({
+    ts: '2026-12-27T00:00:00.000Z',
+    level: 'info',
+    mod: 'event',
+    type: 'self.death',
+    eventLevel: 5,
+    text: '你死了',
+  });
+  const formatted = formatLogLine(line);
+  assert.match(formatted ?? '', /^ {2}event\/info:/);
+  assert.match(formatted ?? '', /eventLevel=5/);
+  assert.match(formatted ?? '', /你死了/);
+  assert.equal(formatLogLine(JSON.stringify({ level: 'debug', mod: 'trace' })), null);
+  assert.equal(formatLogLine('not json'), null);
 });

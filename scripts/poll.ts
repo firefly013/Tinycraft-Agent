@@ -36,3 +36,21 @@ export function nextLogStart(
   if (lastLine == null) return Math.max(0, logWindow.lines.length - 3);
   return Math.max(0, lastLine + 1 - logWindow.startLine);
 }
+
+/** 把一行结构化日志压成可读文本；非 JSON 或调试/请求日志跳过。 */
+export function formatLogLine(raw: string): string | null {
+  try {
+    const event = JSON.parse(raw) as Record<string, unknown>;
+    const mod = String(event.mod ?? '?');
+    const level = String(event.level ?? 'info');
+    if (mod === 'request' || level === 'debug') return null;
+    const bits: string[] = [];
+    for (const key of ['event', 'state', 'eventLevel', 'tool', 'stopReason', 'kind', 'detail', 'error', 'percent']) {
+      if (event[key] != null) bits.push(`${key}=${String(event[key])}`);
+    }
+    const text = typeof event.text === 'string' ? event.text : '';
+    return `  ${mod}/${level}: ${bits.join(' ')}${text === '' ? '' : ' · ' + text}`;
+  } catch {
+    return null;
+  }
+}

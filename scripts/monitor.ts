@@ -5,7 +5,7 @@
  * 设置了 ADMIN_TOKEN 时请求自动带 x-admin-token 头。
  */
 import { appendFileSync, mkdirSync } from 'node:fs';
-import { actionTiming, nextLogStart } from './poll.ts';
+import { actionTiming, formatLogLine, nextLogStart } from './poll.ts';
 import type { CurrentAction } from '../src/agent/runner.ts';
 
 const args = process.argv.slice(2);
@@ -65,24 +65,6 @@ const post = async (path: string, body: unknown = {}): Promise<unknown> => {
   }
 };
 
-/** 把一行结构化日志压成可读文本；非 JSON 或调试/请求日志跳过。 */
-const parseLine = (raw: string): string | null => {
-  try {
-    const event = JSON.parse(raw) as Record<string, unknown>;
-    const mod = String(event.mod ?? '?');
-    const level = String(event.level ?? 'info');
-    if (mod === 'request' || level === 'debug') return null;
-    const bits: string[] = [];
-    for (const key of ['event', 'state', 'tool', 'stopReason', 'kind', 'detail', 'error', 'percent']) {
-      if (event[key] != null) bits.push(`${key}=${String(event[key])}`);
-    }
-    const text = typeof event.text === 'string' ? event.text : '';
-    return `  ${mod}/${level}: ${bits.join(' ')}${text === '' ? '' : ' · ' + text}`;
-  } catch {
-    return null;
-  }
-};
-
 let lastLine: number | null = null;
 let lastStopAt = 0;
 let polls = 0;
@@ -121,7 +103,7 @@ const tick = async (): Promise<void> => {
       const start = nextLogStart(lastLine, { lines, startLine: logs.startLine });
       for (let index = start; index < lines.length; index += 1) {
         lastLine = logs.startLine + index;
-        const text = parseLine(lines[index] ?? '');
+        const text = formatLogLine(lines[index] ?? '');
         if (text != null) out(text);
       }
     }
