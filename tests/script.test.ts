@@ -63,8 +63,8 @@ function makeHost() {
     canResume: (name) => name === 'goTo' || name === 'slow',
     observe: () => ({ body: { health: 20 }, position: { x: 1, y: 64, z: 2 } }),
     locateBlock: (name, radius) => (name === 'oak_log' ? { name, x: 3, y: 64, z: 4, distance: 5, radius } : null),
-    reflexNames: ['mlg', 'flee', 'combat', 'eat', 'hunt', 'pickup'],
-    overridableReflexes: ['flee', 'combat', 'eat', 'hunt', 'pickup'],
+    reflexNames: ['mlg', 'flee', 'combat', 'eat', 'hunt', 'pickup', 'locked'],
+    overridableReflexes: ['mlg', 'flee', 'combat', 'eat', 'hunt', 'pickup'],
   };
   return { host, calls, resumes, overrides, maxActive: () => maxActive };
 }
@@ -193,7 +193,7 @@ test('observe 与 locateBlock 返回结构化只读数据', async () => {
   }
 });
 
-test('反射覆盖声明经宿主下发；不可覆盖的反射被拒绝', async () => {
+test('反射覆盖声明经宿主下发；mlg 可声明，不可覆盖的反射被拒绝', async () => {
   const h = makeHost();
   const log: string[][] = [];
   const { primitive, shutdown } = createScriptPrimitive(h.host);
@@ -201,17 +201,17 @@ test('反射覆盖声明经宿主下发；不可覆盖的反射被拒绝', async
     const text = await primitive(
       {
         code: [
-          "await reflexes.claim('combat', 'flee', 'hunt');",
+          "await reflexes.claim('combat', 'flee', 'hunt', 'mlg');",
           "await reflexes.release('flee');",
-          "try { await reflexes.claim('mlg'); return 'no'; } catch (e) { return e.kind + ':' + e.message; }",
+          "try { await reflexes.claim('locked'); return 'no'; } catch (e) { return e.kind + ':' + e.message; }",
         ].join('\n'),
         timeoutSeconds: 30,
       },
       makeContext(log),
     );
     assert.match(text, /bad_argument:.*不可覆盖/);
-    assert.deepEqual(log[0], ['combat', 'flee', 'hunt'], 'hunt 可被脚本声明负责');
-    assert.deepEqual(log[1], ['combat', 'hunt']);
+    assert.deepEqual(log[0], ['combat', 'flee', 'hunt', 'mlg'], 'mlg 可被脚本声明负责');
+    assert.deepEqual(log[1], ['combat', 'hunt', 'mlg']);
   } finally {
     shutdown();
   }

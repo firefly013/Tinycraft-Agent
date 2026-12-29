@@ -21,9 +21,9 @@ export const PICKUP_REFLEX = 'pickup';
  * 触发，方向不进匹配键（`src/core/reflex.ts` 的 selectReflex 先判 phase）。
  */
 export const REFLEXES: readonly ReflexSpec[] = [
-  // 落地垫：最高优先级——摔死不能等，也不能被模型动作踩掉。
+  // 落地垫：最高优先级——摔死不能等，也不让位给模型动作；可由脚本显式声明负责（禁用自动落地垫）。
   // 触发条件是"正在快速下落 + 落点够高 + 背包有可用垫具"，由身体每 tick 检测。
-  { name: MLG_REFLEX, priority: 40, interruptible: false, overridable: false, types: ['mlg'] },
+  { name: MLG_REFLEX, priority: 40, interruptible: false, overridable: true, types: ['mlg'] },
   // 打不过：不是"提醒模型"，是身体真的撤；安全撤退模块按安全间距选真实干点并逐个受控行走。
   { name: FLEE_REFLEX, priority: 35, interruptible: true, overridable: true, types: ['flee'] },
   // 战斗：只在身体扫描判定"该动手"时收到 combat enter（L5 静默），所以优先级不高。

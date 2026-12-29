@@ -75,10 +75,9 @@ test('反射表：优先级唯一，每条都有名字与匹配类型', () => {
   }
 });
 
-test('反射表：落地垫不可覆盖，其余反射声明可覆盖', () => {
+test('反射表：全部反射声明可被脚本覆盖（含落地垫 mlg）', () => {
   const byName = new Map(REFLEXES.map((reflex) => [reflex.name, reflex]));
-  assert.equal(byName.get(MLG_REFLEX)?.overridable, false);
-  for (const name of [FLEE_REFLEX, COMBAT_REFLEX, EAT_REFLEX, HUNT_REFLEX, PICKUP_REFLEX]) {
+  for (const name of [MLG_REFLEX, FLEE_REFLEX, COMBAT_REFLEX, EAT_REFLEX, HUNT_REFLEX, PICKUP_REFLEX]) {
     assert.equal(byName.get(name)?.overridable, true, `${name} 应可覆盖`);
   }
 });

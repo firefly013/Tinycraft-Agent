@@ -39,6 +39,14 @@ const HUNT: ReflexSpec = {
   types: ['hunt'],
 };
 
+const MLG: ReflexSpec = {
+  name: 'mlg',
+  priority: 40,
+  interruptible: false,
+  overridable: true,
+  types: ['mlg'],
+};
+
 const event = (type: string, silent = true): LogEvent => ({
   type,
   phase: 'enter',
@@ -99,7 +107,7 @@ function makeHarness(
     observe: () => ({}),
     locateBlock: () => null,
     reflexNames: ['mlg', 'combat', 'flee', 'eat', 'hunt', 'pickup'],
-    overridableReflexes: ['combat', 'flee', 'eat', 'hunt', 'pickup'],
+    overridableReflexes: ['mlg', 'combat', 'flee', 'eat', 'hunt', 'pickup'],
   };
   const { primitive, shutdown } = createScriptPrimitive(host);
   let outerSignal: AbortSignal | null = null;
@@ -351,19 +359,38 @@ test('全链路：脚本执行中世界事件只写不唤醒，玩家消息立�
   }
 });
 
-test('全链路：不可覆盖反射被脚本 claim 拒绝，脚本可按业务错误处理', async () => {
-  const h = makeHarness();
+test('全链路：脚本 claim("mlg") 期间落地垫反射不启动，脚本结束后覆盖自动释放', async () => {
+  let started = 0;
+  let releaseWait = (): void => {};
+  const h = makeHarness({
+    reflexes: [MLG],
+    runReflex: async () => {
+      started += 1;
+    },
+  });
+  h.hold = async (name, args) => {
+    if (name === 'wait') {
+      return new Promise<string>((resolve) => {
+        releaseWait = () => resolve('等完了');
+      });
+    }
+    return `${name}:${JSON.stringify(args)}`;
+  };
   try {
-    const text = await h.runner.toolText('RunScript', {
-      code: "try { await reflexes.claim('mlg'); return 'no'; } catch (e) { return e.kind + ':' + e.message; }",
-      timeoutSeconds: 30,
-      descriptions: '测试',
-    });
-    // 动作是异步 accepted；等完成事件拿回执。
-    assert.equal(text, 'Accepted');
+    const code = ["await reflexes.claim('mlg');", 'await wait({});', "return '结束';"].join('\n');
+    await h.runner.toolText('RunScript', { code, timeoutSeconds: 30, descriptions: '测试' });
+    await waitFor(() => h.calls.some((call) => call.name === 'wait'));
+    assert.deepEqual(h.runner.control.body?.overrides, ['mlg']);
+    assert.equal(h.runner.canStartReflex('mlg'), false, '脚本覆盖期间落地垫反射入口拒绝');
+
+    h.runner.notify(event('mlg'));
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(started, 0, '被覆盖的落地垫反射不能启动');
+
+    releaseWait();
     await waitFor(() => h.writes.some((line) => line.includes('RunScript 完成')));
-    const done = h.writes.find((line) => line.includes('RunScript 完成')) ?? '';
-    assert.match(done, /bad_argument:.*不可覆盖/);
+    assert.equal(h.runner.control.body, null);
+    assert.equal(h.runner.canStartReflex('mlg'), true, '脚本结束后覆盖自动释放');
   } finally {
     h.shutdown();
   }

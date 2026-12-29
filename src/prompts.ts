@@ -236,7 +236,7 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
       '',
       '## 反射、挂起与覆盖',
       '反射（落地垫 mlg、逃跑 flee、战斗 combat、进食 eat、狩猎 hunt、拾取 pickup）默认全部照常触发，优先级高于脚本。脚本等待动作时被反射抢占：本次 await 暂停，反射结束后继续；可续做动作自动续做，不可续做调用收到 kind="interrupted" 的错误。变量与已产生的输出都保留；挂起时间计入 timeoutSeconds。',
-      '- await reflexes.claim(...names)：在脚本当前作用域内声明自己负责某些反射，让它们不启动。允许的名字：combat、flee、eat、hunt、pickup；mlg 不可覆盖（报 kind="bad_argument"），未知名字同样报 bad_argument。声明只影响本脚本；未声明的其他反射仍可抢占；脚本结束、失败、被 Stop/死亡时自动释放；挂起恢复后仍有效。',
+      '- await reflexes.claim(...names)：在脚本当前作用域内声明自己负责某些反射，让它们不启动。允许的名字：mlg、flee、combat、eat、hunt、pickup；未知名字报 kind="bad_argument"。声明只影响本脚本；未声明的其他反射仍可抢占；脚本结束、失败、被 Stop/死亡时自动释放；挂起恢复后仍有效。',
       '- await reflexes.release(...names)：手动释放指定反射；不传参数释放全部。',
       '- 例如 await reflexes.claim("combat") 表示“这只怪我负责打，别让自动战斗反射抢身体”；claim("flee") 负责逃跑；claim("eat") 控制进食时机（饱食未知停止消耗）；claim("hunt") 负责狩猎补给（无威胁且扫描已知时打同层干燥、不挖不放不过水的食物动物；预检缓存随世界/目标生命周期失效回收，作废不算不可达，空路径需近身可达；追猎中复核水状态与路线，目标超 16 格仍跟踪，进水/水未知/路线失效立即放弃，出现威胁立即让位）；claim("pickup") 负责空闲拾取（威胁/状态未知即停，含寻路/等待途中，并返回真实已捡数量）。',
       '',

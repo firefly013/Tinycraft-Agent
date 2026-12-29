@@ -3430,7 +3430,7 @@ test('RunScript：身体原语可执行脚本、观测世界，登记续做/挂�
   }
 });
 
-test('脚本覆盖名单从 REFLEXES 派生：hunt 可 claim，mlg 仍拒绝', async () => {
+test('脚本覆盖名单从 REFLEXES 派生：hunt 与 mlg 均可 claim', async () => {
   const { body } = wired();
   try {
     const ctx = { signal: new AbortController().signal, origin: 'model' as const, checkpoint: () => {} };
@@ -3450,8 +3450,8 @@ test('脚本覆盖名单从 REFLEXES 派生：hunt 可 claim，mlg 仍拒绝', a
     );
     // claim('hunt') 若被拒绝脚本会整体失败、没有返回值；能走到 return 即 hunt 在派生名单里。
     assert.match(result.text, /返回值：/, 'claim("hunt") 不报错：hunt 随 overridable 进入派生名单');
-    assert.match(result.text, /mlg-rejected/, 'mlg 仍不可覆盖');
-    assert.doesNotMatch(result.text, /mlg-allowed/);
+    assert.match(result.text, /mlg-allowed/, 'mlg 随 overridable 进入派生名单');
+    assert.doesNotMatch(result.text, /mlg-rejected/);
   } finally {
     body.close();
   }
