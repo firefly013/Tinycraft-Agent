@@ -3112,6 +3112,7 @@ test('建筑：MC 版本读同一个动态来源，握手后无需重建身体',
         emit: async () => ({
           ok: true,
           plan: {
+            ok: true,
             size: { x: 0, y: 0, z: 0 },
             origin: { x: 0, y: 64, z: 0 },
             commands: [],

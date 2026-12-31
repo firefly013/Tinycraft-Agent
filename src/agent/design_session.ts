@@ -52,11 +52,16 @@ export interface DesignSessionDeps {
  * 子命令、finish 会重新校验 SELFCHECK 等）；mc-build 参数与 Builder API 也不写
  * 静态副本——tutorial 命令是活来源，抄一份只会漂移（2026-12-12 token 审计）。
  */
-function architectPrompt(): string {
+function architectPrompt(mc: string | null): string {
+  const versionNote =
+    mc == null
+      ? '目标 Minecraft 版本：未知（服务器握手确定版本前，编译/预览/交卷会被拒绝）。'
+      : `目标 Minecraft 版本：${mc}（build/preview/finish 会自动使用该版本，不需要自己传 --mc/--data-version）。`;
   return [
     '你是 Minecraft 建筑架构师。你的产物是一份能通过自检的蓝图，不是聊天。',
     '',
     '工作目录：当前蓝图目录。script.js 与 plan.schem 归你；其它产物（png / ascii）也写在这里。',
+    versionNote,
     '',
     '工作方式（重要）：',
     '0. 不确定命令参数、Builder API 或错误含义时，先查教程：tutorial --list / tutorial <章节>；不要靠猜。',
@@ -111,6 +116,52 @@ function guardArgs(args: readonly string[], cwd: string, workspace: string): str
     if (!within(workspace, resolve(cwd, arg))) return `路径越界：${arg}`;
   }
   return null;
+}
+
+/**
+ * 为 build / preview 落实目标 MC 版本。
+ *
+ * 未传 `--mc` 时注入 `--mc <版本>`；显式传了只接受与目标一致的版本并保留该选项
+ * （`--mc=VALUE` 规范化成 mc-build 认识的 `--mc VALUE`）；`--data-version` 一律拒绝。
+ */
+function enforceTargetVersion(args: readonly string[], target: string): { args: string[] } | { error: string } {
+  const [verb, ...rest] = args;
+  let hasMc = false;
+  const normalized: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--data-version' || arg.startsWith('--data-version=')) {
+      return {
+        error: `目标 MC 版本由系统指定为 ${target}，不要传 --data-version（系统会自动使用该版本）。`,
+      };
+    }
+    if (arg === '--mc' || arg.startsWith('--mc=')) {
+      let value: string;
+      if (arg === '--mc') {
+        const next = rest[i + 1];
+        if (next == null || next.startsWith('-')) {
+          return { error: `--mc 由系统指定为 ${target}，不能缺值；不传 --mc 即可自动使用目标版本。` };
+        }
+        value = next;
+        i++;
+      } else {
+        value = arg.slice('--mc='.length);
+        if (value === '') {
+          return { error: `--mc 由系统指定为 ${target}，不能缺值；不传 --mc 即可自动使用目标版本。` };
+        }
+      }
+      if (value !== target) {
+        return {
+          error: `--mc 由系统指定为 ${target}，传入的 ${value} 与目标版本不一致；请去掉 --mc 或改为 ${target}。`,
+        };
+      }
+      hasMc = true;
+      normalized.push('--mc', value);
+      continue;
+    }
+    normalized.push(arg);
+  }
+  return hasMc ? { args: [verb, ...normalized] } : { args: [verb, '--mc', target, ...rest] };
 }
 
 /** 架构师能驱动的 mc-build 子命令：只读/构建/预览/校验，不含任意执行入口。 */
@@ -172,7 +223,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
         defineTool({
           name: 'runMcBuild',
           description:
-            '调用 mc-build：tutorial / build / preview / check / assets；调用方参数原样保留，系统内部会注入 --manifest 以读取 build/preview 产出图片；--manifest 保留给系统，调用方传入会被拒绝。',
+            '调用 mc-build：tutorial / build / preview / check / assets；调用方参数原样保留，build / preview 会自动使用目标 MC 版本（不能传 --data-version，--mc 只能与目标版本一致或不传）；系统内部会注入 --manifest 以读取 build/preview 产出图片；--manifest 保留给系统，调用方传入会被拒绝。',
           parameters: {
             type: 'object',
             properties: { args: { type: 'array', items: { type: 'string' } } },
@@ -187,14 +238,22 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
               return textResult(`不允许的子命令：${verb}（只能是 tutorial / build / preview / check / assets）`);
             const guard = guardArgs(args, dir, workspace);
             if (guard != null) return textResult(guard);
-            note(`runMcBuild ${args.join(' ')}`);
+            let effectiveArgs = args;
+            if (verb === 'build' || verb === 'preview') {
+              const target = deps.mc();
+              if (target == null) return textResult('还不知道目标 MC 版本，不能编译或预览');
+              const prepared = enforceTargetVersion(args, target);
+              if ('error' in prepared) return textResult(prepared.error);
+              effectiveArgs = prepared.args;
+            }
+            note(`runMcBuild ${effectiveArgs.join(' ')}`);
             let result: RunResult;
             let images: ToolImage[];
             let missing: string[] = [];
             if (verb === 'build' || verb === 'preview') {
-              ({ result, images, missing } = await runMcBuildWithImages(deps.mcBuild, args, dir));
+              ({ result, images, missing } = await runMcBuildWithImages(deps.mcBuild, effectiveArgs, dir));
             } else {
-              result = await deps.mcBuild.run(args, dir);
+              result = await deps.mcBuild.run(effectiveArgs, dir);
               images = [];
             }
             note(`runMcBuild → 退出码 ${result.code}`);
@@ -291,7 +350,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
           model: deps.model,
           ...(deps.thinkingLevel == null ? {} : { thinkingLevel: deps.thinkingLevel }),
           storage,
-          systemPrompt: () => architectPrompt(),
+          systemPrompt: () => architectPrompt(deps.mc()),
           tools: fullTools,
           hooks: deps.hooks ?? [],
           compaction: deps.compaction ?? resolveCompactionSettings(modelInfo?.contextWindow),

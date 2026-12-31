@@ -108,17 +108,20 @@ test('build 成功但输出不是 JSON：错误信息保留完整输出', async 
 });
 
 test('emit：默认不带 --clear-air，显式要求才带', async () => {
+  const raw = 'minecraft:oak_stairs[facing=east]';
+  const full = 'minecraft:oak_stairs[facing=east,half=bottom,shape=straight,waterlogged=false]';
   const plan = {
+    ok: true,
     size: { x: 2, y: 1, z: 2 },
     origin: { x: 10, y: 20, z: 30 },
     commands: [
       {
-        text: '/setblock 10 20 30 minecraft:stone replace',
-        state: 'minecraft:stone',
+        text: `/setblock 10 20 30 ${raw} replace`,
+        state: raw,
         region: { x1: 10, y1: 20, z1: 30, x2: 10, y2: 20, z2: 30 },
       },
     ],
-    blocks: [{ x: 10, y: 20, z: 30, state: 'minecraft:stone' }],
+    blocks: [{ x: 10, y: 20, z: 30, state: raw, fullState: full }],
     stats: {
       cells: 4,
       nonAir: 1,
@@ -140,7 +143,12 @@ test('emit：默认不带 --clear-air，显式要求才带', async () => {
   const first = await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS });
   assert.deepEqual(fake.calls[0], ['emit', SCHEM, '--origin', '10,20,30', '--json']);
   assert.equal(first.ok, true);
-  if (first.ok) assert.equal(first.plan.stats.maxCommandChars, 256);
+  if (first.ok) {
+    assert.equal(first.plan.stats.maxCommandChars, 256);
+    assert.equal(first.plan.commands[0].state, raw, 'commands[].state 保持原始状态');
+    assert.equal(first.plan.blocks[0].state, raw, 'blocks[].state 保持原始状态');
+    assert.equal(first.plan.blocks[0].fullState, full, 'fullState 完整状态原样保留');
+  }
 
   await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS, clearAir: true });
   assert.ok(fake.calls[1].includes('--clear-air'));
@@ -157,8 +165,9 @@ test('emit 退出码非 0：即使 stdout 有 JSON 也算失败', async () => {
   assert.match(outcome.stderr, /后半段失败/);
 });
 
-test('emit 超长命令：退出码 1 但 stdout 有计划 JSON 时交回计划，由调用方拒绝', async () => {
+test('emit 退出码非 0：即使 stdout 是含 tooLong 的完整计划 JSON 也按失败处理', async () => {
   const plan = {
+    ok: false,
     size: { x: 1, y: 1, z: 1 },
     origin: { x: 0, y: 0, z: 0 },
     commands: [],
@@ -181,9 +190,41 @@ test('emit 超长命令：退出码 1 但 stdout 有计划 JSON 时交回计划�
   const fake = fakeRun({ code: 1, stdout: JSON.stringify(plan), stderr: '' });
   const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
   const outcome = await mc.emit(SCHEM, { x: 0, y: 0, z: 0 }, { cwd: CHECKS });
+  assert.equal(outcome.ok, false);
+  if (outcome.ok) return;
+  assert.equal(outcome.code, 1);
+});
+
+test('emit 退出码 0 且计划内 ok=false：正常解析并返回计划，由调用方判断不可执行', async () => {
+  const plan = {
+    ok: false,
+    size: { x: 1, y: 1, z: 1 },
+    origin: { x: 0, y: 0, z: 0 },
+    commands: [],
+    blocks: [],
+    stats: {
+      cells: 1,
+      nonAir: 0,
+      states: 0,
+      fills: 0,
+      setblocks: 0,
+      entities: 0,
+      commands: 0,
+      maxCommandLength: 300,
+      maxCommandChars: 256,
+      tooLong: 1,
+    },
+    forceload: { x1: 0, z1: 0, x2: 0, z2: 0 },
+    tooLong: ['/setblock ...'],
+  };
+  const fake = fakeRun({ code: 0, stdout: JSON.stringify(plan), stderr: '' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.emit(SCHEM, { x: 0, y: 0, z: 0 }, { cwd: CHECKS });
   assert.equal(outcome.ok, true);
   if (!outcome.ok) return;
+  assert.equal(outcome.plan.ok, false);
   assert.equal(outcome.plan.stats.tooLong, 1);
+  assert.deepEqual(outcome.plan.tooLong, ['/setblock ...']);
 });
 
 test('emit 失败（stdout 为空）：ok=false，不尝试解析', async () => {

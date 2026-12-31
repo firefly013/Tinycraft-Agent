@@ -50,6 +50,7 @@ function fakeMcBuild(): McBuild {
     emit: async () => ({
       ok: true,
       plan: {
+        ok: true,
         size: { x: 1, y: 1, z: 1 },
         origin: { x: 0, y: 0, z: 0 },
         commands: [],
@@ -499,7 +500,7 @@ test('设计会话：preview 工具回执自动附加 shots 图片并以文件�
   assert.equal(seenArgv[0][0], 'preview');
   assert.equal(seenArgv[0][1], '--manifest');
   assert.match(seenArgv[0][2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
-  assert.deepEqual(seenArgv[0].slice(3), ['plan.schem', '--view', 'south', '--crop', '0,0,16,16']);
+  assert.deepEqual(seenArgv[0].slice(3), ['--mc', '1.21.4', 'plan.schem', '--view', 'south', '--crop', '0,0,16,16']);
   assert.equal(output.length, 3, '回执应为文本 + 图片说明 + 图片');
   assert.equal(output[0].type, 'text');
   assert.equal(output[0].text, '退出码 0\nOK preview');
@@ -773,6 +774,329 @@ test('设计会话：工具表与提示词不再提供 viewImage，也不再区�
   assert.ok(systemText.includes('直接附在工具结果里'), '提示词说明 build/preview 图片会直接附图');
   assert.ok(systemText.includes('直接看图判断'), '提示词要求直接看图判断');
   assert.equal(systemText.includes('不支持图片输入'), false, '提示词不再出现不支持图片输入的分支');
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：系统提示词按当前目标 MC 版本动态渲染（未知 → 已知）', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-prompt-version-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '版本提示', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let currentMc: string | null = null;
+  const prompts: string[] = [];
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-prompt-version',
+    mcBuild: fakeMcBuild(),
+    mc: () => currentMc,
+    hooks: [
+      hook(GenerationTask, {
+        beforeRequest: (request) => {
+          let text = '';
+          for (const message of request.messages) {
+            if (message.role !== 'system') continue;
+            text +=
+              typeof message.content === 'string' ? message.content : message.content.map((part) => part.text).join('');
+            if (message.sections != null) {
+              for (const section of Object.values(message.sections)) {
+                if (section != null) text += section;
+              }
+            }
+          }
+          prompts.push(text);
+          return undefined;
+        },
+      }),
+      hook(ToolTask, {
+        afterTool: (call) => {
+          if (call.name === 'writeScript') currentMc = '1.21.4';
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-prompt-version',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '版本提示',
+    message: '版本提示',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.ok(prompts.length >= 2, '每次生成请求都应渲染系统提示词');
+  assert.match(prompts[0] ?? '', /目标 Minecraft 版本：未知/);
+  assert.match(prompts[0] ?? '', /编译\/预览\/交卷会被拒绝/);
+  assert.ok((prompts[1] ?? '').includes('目标 Minecraft 版本：1.21.4'));
+  assert.ok((prompts[1] ?? '').includes('不需要自己传 --mc/--data-version'));
+  assert.ok((prompts[1] ?? '').includes('先查教程'), '提示词保留先查教程的工作方式');
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：build 未传 --mc 时自动注入目标版本并保持参数拼装', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-inject-mc-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '自动注入版本', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const seenArgv: string[][] = [];
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['build', 'script.js', '-o', 'plan.schem', '--views', 'top', '--json'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-inject-mc',
+    mcBuild: {
+      ...fakeMcBuild(),
+      run: async (argv) => {
+        seenArgv.push([...argv]);
+        return { code: 0, stdout: 'OK build → plan.schem', stderr: '' };
+      },
+    },
+    mc: () => '1.21.4',
+  });
+
+  const result = await session.run({
+    sessionId: 'session-inject-mc',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '自动注入版本',
+    message: '自动注入版本',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(seenArgv.length, 1);
+  assert.equal(seenArgv[0][0], 'build');
+  assert.equal(seenArgv[0][1], '--manifest');
+  assert.match(seenArgv[0][2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
+  assert.deepEqual(seenArgv[0].slice(3), [
+    '--mc',
+    '1.21.4',
+    'script.js',
+    '-o',
+    'plan.schem',
+    '--views',
+    'top',
+    '--json',
+  ]);
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：显式 --mc 只接受目标版本，--data-version 与不一致参数被拒且不启动子进程', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-mc-guard-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '版本校验', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runArgv: string[][] = [];
+  const runTexts: string[] = [];
+  let runCalls = 0;
+  const fake = fakeMcBuild();
+
+  faux.setResponses([
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--mc=1.21.4'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--mc', '1.20.6'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--mc'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--data-version', '3839'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '--data-version=4189'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--mc', '1.21.4'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-mc-guard',
+    mcBuild: {
+      ...fake,
+      run: async (argv, cwd) => {
+        runCalls++;
+        runArgv.push([...argv]);
+        return fake.run(argv, cwd);
+      },
+    },
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            runTexts.push(result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '');
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-mc-guard',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '版本校验',
+    message: '版本校验',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(runCalls, 2, '只有 --mc 与目标一致的两次调用能启动子进程');
+  assert.equal(runArgv.length, 2);
+  for (const argv of runArgv) {
+    assert.equal(argv[0], 'build');
+    assert.equal(argv[1], '--manifest');
+    assert.match(argv[2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
+    assert.deepEqual(argv.slice(3), ['script.js', '-o', 'plan.schem', '--mc', '1.21.4']);
+    assert.equal(argv.filter((arg) => arg === '--mc').length, 1, '不能重复出现 --mc');
+  }
+  assert.equal(runTexts.length, 6);
+  assert.match(runTexts[0] ?? '', /^退出码 0/);
+  assert.match(runTexts[1] ?? '', /--mc 由系统指定为 1\.21\.4/);
+  assert.match(runTexts[1] ?? '', /1\.20\.6.*不一致/);
+  assert.match(runTexts[2] ?? '', /--mc 由系统指定为 1\.21\.4/);
+  assert.match(runTexts[2] ?? '', /缺值/);
+  assert.match(runTexts[3] ?? '', /目标 MC 版本由系统指定为 1\.21\.4/);
+  assert.match(runTexts[3] ?? '', /不要传 --data-version/);
+  assert.match(runTexts[4] ?? '', /目标 MC 版本由系统指定为 1\.21\.4/);
+  assert.match(runTexts[4] ?? '', /不要传 --data-version/);
+  assert.match(runTexts[5] ?? '', /^退出码 0/);
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：目标版本未知时 build/preview 被拒，其它子命令仍可运行', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-unknown-mc-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '未知版本', {});
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const seenVerbs: string[] = [];
+  const runTexts: string[] = [];
+  let finishText = '';
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['tutorial', '--list'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['check', 'plan.schem'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['assets'] })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage('结束。'),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-unknown-mc',
+    mcBuild: {
+      ...fakeMcBuild(),
+      run: async (argv) => {
+        seenVerbs.push(argv[0] ?? '');
+        return { code: 0, stdout: `OK ${argv[0]}`, stderr: '' };
+      },
+    },
+    mc: () => null,
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          const text = result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '';
+          if (call.name === 'runMcBuild') runTexts.push(text);
+          if (call.name === 'finish') finishText = text;
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-unknown-mc',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '未知版本',
+    message: '未知版本',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.equal(result, null, '未知版本不能交卷');
+  assert.equal(runTexts.length, 5);
+  assert.equal(runTexts[0], '还不知道目标 MC 版本，不能编译或预览');
+  assert.equal(runTexts[1], '还不知道目标 MC 版本，不能编译或预览');
+  assert.deepEqual(seenVerbs, ['tutorial', 'check', 'assets'], '未知版本不影响 tutorial/check/assets');
+  assert.match(runTexts[2] ?? '', /^退出码 0\nOK tutorial/);
+  assert.match(runTexts[3] ?? '', /^退出码 0\nOK check/);
+  assert.match(runTexts[4] ?? '', /^退出码 0\nOK assets/);
+  assert.equal(finishText, '还不知道目标 MC 版本，不能交卷');
   rmSync(base, { recursive: true, force: true });
 });
 

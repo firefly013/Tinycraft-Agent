@@ -36,6 +36,7 @@ function worldBot(options: { rejectCommands?: boolean } = {}) {
 
 function planOfBlocks(blocks: EmitBlock[]): EmitPlan {
   return {
+    ok: true,
     size: { x: 1, y: 1, z: 1 },
     origin: { x: 0, y: 0, z: 0 },
     commands: blocks.map((block) => ({

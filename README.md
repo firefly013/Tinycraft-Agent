@@ -150,16 +150,16 @@ interface ControlState {
 
 ### 建筑（可选，需要外部 `mc-build`）
 
-| 工具             | 作用                                                                                                                                                       |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                                                                                                 |
-| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG（总是附带图片）；可追加 `preview` 参数看细节（不接受 `--json`/`--manifest`）                       |
-| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                                                                                                |
-| `AcceptBuild`    | 接受当前 revision                                                                                                                                          |
-| `BuildAt`        | 把蓝图建到指定原点；`clearAir` 默认 `true`（仅命令模式清场，显式 `false` 只写非空气格）；默认先尝试 `/fill`，世界校验拒绝时自动降级逐块放置，`mode` 可强制 |
-| `UndoBuild`      | 按施工前的现场快照还原                                                                                                                                     |
-| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记                                                                                                                 |
-| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                                                                                     |
+| 工具             | 作用                                                                                                                                                                                                     |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                                                                                                                                               |
+| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG（总是附带图片）；可追加 `preview` 参数看细节（不接受 `--json`/`--manifest`）                                                                     |
+| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                                                                                                                                              |
+| `AcceptBuild`    | 接受当前 revision                                                                                                                                                                                        |
+| `BuildAt`        | 把蓝图建到指定原点；`clearAir` 默认 `true`（仅命令模式清场，显式 `false` 只写非空气格）；默认先尝试 `/fill`，世界校验拒绝时自动降级逐块放置；显式 `mode: "command"` 失败不降级，`mode: "place"` 直接逐块 |
+| `UndoBuild`      | 按施工前的现场快照还原                                                                                                                                                                                   |
+| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记                                                                                                                                                               |
+| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                                                                                                                                   |
 
 设计任务不占身体、可以并发，`Stop` 不会停它们。每个子模型会话写入 SQLite，交付后关闭运行时；主模型可按 Session ID 重新唤醒。完整流程见 [建筑](#建筑)，完整工具参数、蓝图/会话产物与施工撤销细节见 [`docs/BUILDING.md`](docs/BUILDING.md)。
 
@@ -180,7 +180,9 @@ _上面这座 7×8×7、154 格的小屋，是子模型自己写脚本、编译�
    满意就 `AcceptBuild(sessionId)`。主模型不直接改脚本。
 3. **落盘**：蓝图是 `bots/<name>/build/blueprints/<id>/` 一个目录：`script.js`、`plan.schem`、
    `meta.json`、六视图 PNG 与 ASCII。组件复用就是把小蓝图 `pasteSchem` 进新脚本。
-4. **施工**：`BuildAt(blueprint, x, y, z)`。默认先尝试 `/fill` + `/setblock`，命令被世界校验拒绝时自动降级为逐块放置；显式 `mode` 可强制。`clearAir` 默认 `true`（仅 command 模式清场），显式 `false` 只写蓝图非空气格；place 与自动降级都不带 `clearAir`。施工前记现场快照，`UndoBuild` 按同一条路还原。
+4. **施工**：`BuildAt(blueprint, x, y, z)`。默认先尝试 `/fill` + `/setblock`，命令被世界校验拒绝时自动降级为逐块放置；显式 `mode: "command"` 失败不降级，`mode: "place"` 直接逐块。`clearAir` 默认 `true`（仅 command 模式清场），显式 `false` 只写蓝图非空气格；place 与自动降级都不带 `clearAir`。状态判断按蓝图声明的属性子集比较，施工前快照按补全默认值的完整状态比较（命令自动重置的属性也能正确撤销）。逐块模式无法保留方块实体数据（如带文字的告示牌），这类格子与其它规划跳过（不支持的物品、区块未加载、无依附面、不可挖等）一并跳过，规划跳过原因全量附在施工回执末尾；多数量/成对状态（如多层蜡烛、门上半、床头）在逐块模式也会明确跳过；命令模式不受影响。施工计划不可执行（例如命令超长或未标记 `ok=true`）会在发命令前直接拒绝。施工前记现场快照，`UndoBuild` 按同一条路还原：逐块撤销共用同一物品解析入口，目标 MC 版本未知时直接返回还原失败并保留快照；原状态解析失败或放完状态不符计入跳过并保留快照，可重试（已还原格幂等处理）。
+
+设计、编译和施工共用同一个目标 MC 版本（来自 `mc.version` / `MC_VERSION` 或服务器握手）：子模型的 `build` / `preview` 与 `finish` 自动使用该版本，版本未知时编译、预览、交卷和 `BuildAt` 会拒绝，逐块撤销也会直接失败并保留快照。
 
 子模型直接驱动 mc-build 的 CLI：不确定参数或 API 时先用 `tutorial --list` / `tutorial <章节>` 查内置完整教程；
 `build --views` 挑视角、`preview --crop --persp --ruler` 放大审查、`check` 校验 palette、`assets` 扫构件库；

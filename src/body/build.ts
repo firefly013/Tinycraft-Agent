@@ -15,8 +15,9 @@ import { join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
 import type { ActionContext } from '../shared/body.ts';
 import type { McBuild, EmitCommand, EmitPlan } from './mcbuild.ts';
-import { planBuild, isAirState, itemForState, satisfiesState } from './build_planner.ts';
-import type { PlacementStep, WorldView } from './build_planner.ts';
+import { planBuild, isAirState, satisfiesState } from './build_planner.ts';
+import { resolvePlaceItem } from './place_items.ts';
+import type { BuildPlan, PlacementStep, WorldView } from './build_planner.ts';
 import { alreadyThere, createPlaceBot, stateOf } from './place_bot.ts';
 import type { PlaceOps } from './place_bot.ts';
 import { appendUndo, clearUndo, readUndo, readUndoMode, resetUndo, setUndoMode } from './undo.ts';
@@ -85,27 +86,30 @@ function describePlan(plan: EmitPlan): string {
   return `${plan.size.x}x${plan.size.y}x${plan.size.z} · ${stats.nonAir} 格 · ${stats.commands} 条命令`;
 }
 
-/** 每 64 个区块一块地 forceload：原版一条 `/forceload` 最多 256 个区块。 */
-function forceloadCommands(plan: EmitPlan): string[] {
-  const commands: string[] = [];
-  const { x1, z1, x2, z2 } = plan.forceload;
-  const tile = 15;
-  for (let x = x1; x <= x2; x += tile) {
-    for (let z = z1; z <= z2; z += tile) {
-      commands.push(`/forceload add ${x} ${z} ${Math.min(x + tile, x2)} ${Math.min(z + tile, z2)}`);
-    }
-  }
-  return commands;
+interface ForceloadArea {
+  x1: number;
+  z1: number;
+  x2: number;
+  z2: number;
 }
 
-/** 撤掉同一批区块。 */
-function unforceloadCommands(plan: EmitPlan): string[] {
+type ForceloadAction = 'add' | 'remove';
+
+/**
+ * 把矩形范围按 16 格区间拆成 `/forceload add|remove` 命令。
+ *
+ * `/forceload` 的 x/z 参数是方块坐标，起止两端都包含（服务器内部换算到对应区块，
+ * 单条命令最多加载 256 个区块）。这里 x/z 每轮各前进 15，一条命令覆盖
+ * `x..min(x+15, x2)` × `z..min(z+15, z2)` 至多 16×16 格的方块区域，
+ * 相邻区间在边界坐标上重叠 1 格。
+ */
+function forceloadCommands(area: ForceloadArea, action: ForceloadAction): string[] {
   const commands: string[] = [];
-  const { x1, z1, x2, z2 } = plan.forceload;
+  const { x1, z1, x2, z2 } = area;
   const tile = 15;
   for (let x = x1; x <= x2; x += tile) {
     for (let z = z1; z <= z2; z += tile) {
-      commands.push(`/forceload remove ${x} ${z} ${Math.min(x + tile, x2)} ${Math.min(z + tile, z2)}`);
+      commands.push(`/forceload ${action} ${x} ${z} ${Math.min(x + tile, x2)} ${Math.min(z + tile, z2)}`);
     }
   }
   return commands;
@@ -142,15 +146,21 @@ async function runCommandPlan(
   start: number,
   snapshot: () => void,
 ): Promise<CommandRunOutcome> {
-  if (plan.stats.tooLong > 0) {
-    throw new Error(`有 ${plan.stats.tooLong} 条命令超过 ${plan.stats.maxCommandChars} 字符，服务器会拒绝。`);
+  if (plan.ok !== true) {
+    if (plan.stats.tooLong > 0) {
+      throw new Error(
+        `施工计划不可执行：有 ${plan.stats.tooLong} 条命令超过 ${plan.stats.maxCommandChars} 字符，服务器会拒绝。`,
+      );
+    }
+    // 旧版 mc-build 的计划没有 ok 字段或未标记 ok=true：明确报契约不配套，不误报“有 0 条超过”。
+    throw new Error('施工计划不可执行：施工计划未标记 ok=true（检查 mc-build 版本是否配套）');
   }
   const batchSize = deps.batchSize ?? 10;
   const throttle = deps.throttleMs ?? 50;
   const batches = chunk(plan.commands, batchSize);
 
   try {
-    for (const command of forceloadCommands(plan)) {
+    for (const command of forceloadCommands(plan.forceload, 'add')) {
       if (context.signal.aborted) throw new Error('aborted');
       bot.chat(command);
       await sleep(throttle);
@@ -189,7 +199,7 @@ async function runCommandPlan(
       report: `施工完成：${describePlan(plan)}，全部 ${batches.length} 批校验通过（${verified} 格，命令模式）`,
     };
   } finally {
-    for (const command of unforceloadCommands(plan)) {
+    for (const command of forceloadCommands(plan.forceload, 'remove')) {
       try {
         bot.chat(command);
       } catch {
@@ -214,6 +224,7 @@ interface RegionCheck {
 
 /**
  * 校验一批命令的目标方块与世界是否一致：satisfiesState + stateOf，与 place 模式同一套结构化比较。
+ * command.state 是蓝图声明状态（可只含部分属性），按声明属性子集比较；世界一侧带完整属性与自动 shape。
  * blockAt 是区块缓存读取，无网络往返。region 来自 mc-build emit 的结构化字段——不解析命令文本。
  * 已知真机确认项：重力方块（sand/gravel）放置后会下落 → 原位校验会不符；若成问题，
  * 应由规划器处理支撑顺序，不在校验层打补丁。
@@ -255,13 +266,9 @@ async function runCommandUndo(
   const x2 = Math.max(...xs);
   const z1 = Math.min(...zs);
   const z2 = Math.max(...zs);
-  const tile = 15;
-  const load: string[] = [];
-  for (let x = x1; x <= x2; x += tile) {
-    for (let z = z1; z <= z2; z += tile) {
-      load.push(`/forceload add ${x} ${z} ${Math.min(x + tile, x2)} ${Math.min(z + tile, z2)}`);
-    }
-  }
+  const area = { x1, z1, x2, z2 };
+  const load = forceloadCommands(area, 'add');
+  const unload = forceloadCommands(area, 'remove');
   try {
     for (const command of load) {
       if (context.signal.aborted) throw new Error('aborted');
@@ -277,9 +284,9 @@ async function runCommandUndo(
     }
     await sleep(200);
   } finally {
-    for (const command of load) {
+    for (const command of unload) {
       try {
-        bot.chat(command.replace('/forceload add', '/forceload remove'));
+        bot.chat(command);
       } catch {
         // 清理失败不改变还原结果。
       }
@@ -297,6 +304,14 @@ function worldView(ops: PlaceOps): WorldView {
       return { state, solid: ops.solidAt({ x, y, z }) };
     },
   };
+}
+
+/** 规划阶段被跳过的格子汇总（全量列出，不截断）；无规划跳过返回空串。 */
+function describePlanSkips(build: BuildPlan): string {
+  if (build.skipped.length === 0) return '';
+  const head = `规划跳过（${build.skipped.length} 格；蓝图共 ${build.counts.planned} 格，其中已满足 ${build.counts.satisfied} 格、计划 ${build.steps.length} 步）：`;
+  const lines = build.skipped.map((item) => `(${item.x},${item.y},${item.z}) ${item.reason}`);
+  return `${head}\n${lines.join('\n')}`;
 }
 
 /** 逐块放置：单块失败跳过，连续 10 块失败整体停（设计 Q25）。 */
@@ -399,14 +414,20 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     const snapshot = (): void => {
       for (const block of plan.blocks) {
         const current = ops.stateAt(block);
-        // 用目标状态语义比较：stateOf 不带命名空间，与 emit 的状态串直接 !== 会把已满足的格也记下来。
-        if (current != null && !satisfiesState(current, block.state)) record(block, current);
+        // 快照判断“世界是否会被改到”用完整默认状态：世界若带非默认自动属性（如 outer_left）
+        // 而完整默认目标是 straight，要记录原状态；世界已等于完整默认状态则不记。
+        const fullTarget = block.fullState ?? block.state;
+        if (current != null && !satisfiesState(current, fullTarget)) record(block, current);
       }
     };
 
     /** 逐块放置分支：planBuild 排步骤 → 执行（材料不足不开工；逐块 alreadyThere 校验）。 */
     const runPlace = async (placePlan: EmitPlan, placeStart: number): Promise<string> => {
-      const build = planBuild(placePlan.blocks, { world: worldView(ops), inventory: ops.inventory() });
+      const build = planBuild(placePlan.blocks, {
+        world: worldView(ops),
+        inventory: ops.inventory(),
+        mcVersion: version,
+      });
       if (build.missing.length > 0) {
         const lines = build.missing.map((entry) => `${entry.item} 需要 ${entry.need}，只有 ${entry.have}`);
         return `材料不足，未开工：\n${lines.join('\n')}`;
@@ -422,7 +443,9 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
       const stop = (): void => ops.stop();
       context.signal.addEventListener('abort', stop, { once: true });
       try {
-        return await runPlacePlan(ops, build.steps, context, placeIndex, record);
+        const report = await runPlacePlan(ops, build.steps, context, placeIndex, record);
+        const planSkips = describePlanSkips(build);
+        return planSkips === '' ? report : `${report}\n${planSkips}`;
       } finally {
         context.signal.removeEventListener('abort', stop);
       }
@@ -465,6 +488,9 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
       return text;
     }
 
+    const version = deps.mc();
+    if (version == null) return '还原失败：还不知道目标 MC 版本，无法按逐块方式还原';
+
     const stop = (): void => ops.stop();
     context.signal.addEventListener('abort', stop, { once: true });
     let restored = 0;
@@ -476,12 +502,18 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
           const current = ops.stateAt(record);
           if (isAirState(record.state)) {
             if (current != null && !isAirState(current)) await ops.dig(record);
+            const after = ops.stateAt(record);
+            if (after == null || !isAirState(after)) throw new Error('挖完状态不符：目标应为空气');
           } else {
             if (current != null && alreadyThere(current, record.state)) continue;
+            // 先解析物品再挖：解析失败时不破坏现场原方块。
+            const resolved = resolvePlaceItem(record.state, version);
+            if ('reason' in resolved) throw new Error(`无法确定还原物品：${resolved.reason}`);
             if (current != null && !isAirState(current)) await ops.dig(record);
-            await ops.equip(itemForState(record.state));
+            await ops.equip(resolved.item);
             await ops.reach(record, context);
             await ops.place(record, record.state);
+            if (!alreadyThere(ops.stateAt(record), record.state)) throw new Error('放完状态不符');
           }
           restored += 1;
         } catch {
@@ -491,8 +523,11 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     } finally {
       context.signal.removeEventListener('abort', stop);
     }
-    clearUndo(dir);
-    return `还原完成：${restored} 格，跳过 ${skipped}`;
+    if (skipped === 0) {
+      clearUndo(dir);
+      return `还原完成：${restored} 格，跳过 ${skipped}`;
+    }
+    return `还原完成：${restored} 格，跳过 ${skipped}（现场快照已保留，可重试）`;
   };
 
   return {

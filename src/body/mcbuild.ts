@@ -83,19 +83,22 @@ export interface BuildSummary {
 export type BuildOutcome =
   { ok: true; summary: BuildSummary; json: BuildJson } | { ok: false; code: number; stdout: string; stderr: string };
 
-/** 计划里的一个方块；坐标是世界坐标，`state` 是完整状态串。 */
+/** 计划里的一个方块；坐标是世界坐标，`state` 是原始蓝图状态串（可只含部分属性）。 */
 export interface EmitBlock {
   x: number;
   y: number;
   z: number;
+  /** 原始蓝图状态串（可只含部分属性）。 */
   state: string;
+  /** 补全完整属性（含默认值）的规范状态；未知/无法补全时等于 `state`。 */
+  fullState?: string;
   entity?: string;
 }
 
 /** 一条施工命令：text 原样发送；state/region 是命令模式世界校验的结构化依据（消费者不解析命令文本）。 */
 export interface EmitCommand {
   text: string;
-  /** 目标方块状态（与 blocks[].state 同构）。 */
+  /** 原始蓝图目标状态串（可只含部分属性）；校验按声明属性子集比较。 */
   state: string;
   /** 该命令覆盖的世界坐标范围（含端点）；setblock 的 x1==x2、y1==y2、z1==z2。 */
   region: { x1: number; y1: number; z1: number; x2: number; y2: number; z2: number };
@@ -103,6 +106,8 @@ export interface EmitCommand {
 
 /** `mc-build emit --json` 的施工计划：命令模式与逐块模式共用同一份方块清单。 */
 export interface EmitPlan {
+  /** 退出码 0 时，计划是否可执行；false 当且仅当存在超长命令（`tooLong` 非空），计划 JSON 仍完整输出。 */
+  ok: boolean;
   size: { x: number; y: number; z: number };
   origin: { x: number; y: number; z: number };
   /** 命令序列（命令模式用）：text 原样发送，state/region 供世界校验。 */
@@ -227,7 +232,12 @@ export function createMcBuild(options: McBuildOptions) {
       };
     },
 
-    /** `.schem` → 命令 + 方块清单。`tooLong` 非空时 `ok` 仍为 true，由调用方决定。 */
+    /**
+     * `.schem` → 命令 + 方块清单。
+     *
+     * 退出码 0 即计划有效（计划内 `ok:false` 当且仅当存在超长命令，仍完整返回 JSON，
+     * 由调用方按 `plan.ok` 拒绝可执行性）；非 0 一律返回失败，即使 stdout 是完整计划 JSON。
+     */
     async emit(
       schem: string,
       origin: { x: number; y: number; z: number },
@@ -236,21 +246,7 @@ export function createMcBuild(options: McBuildOptions) {
       const argv = ['emit', schem, '--origin', `${origin.x},${origin.y},${origin.z}`, '--json'];
       if (opts.clearAir === true) argv.push('--clear-air');
       const result = await run(argv, opts.cwd, timeoutMs);
-      if (result.stdout.trim() === '') {
-        return { ok: false, code: result.code, stdout: result.stdout, stderr: result.stderr };
-      }
       if (result.code !== 0) {
-        // mc-build emit --json 在存在超长命令时以退出码 1 结束但 stdout 仍是完整计划 JSON；
-        // 只有这种“计划成功生成了、只是 tooLong>0”的失败把计划交回给调用方，由 BuildAt 给出
-        // “有 N 条命令超过 maxCommandChars 字符”的明确拒绝；其他非零退出码即使带 JSON 也按失败处理。
-        try {
-          const parsed = JSON.parse(result.stdout) as { stats?: { tooLong?: unknown } } | null;
-          if (typeof parsed?.stats?.tooLong === 'number' && parsed.stats.tooLong > 0) {
-            return { ok: true, plan: parseJson<EmitPlan>(result.stdout, 'mc-build emit') };
-          }
-        } catch {
-          // 不是可解析 JSON：保留原始失败结果。
-        }
         return { ok: false, code: result.code, stdout: result.stdout, stderr: result.stderr };
       }
       const plan = parseJson<EmitPlan>(result.stdout, 'mc-build emit');
