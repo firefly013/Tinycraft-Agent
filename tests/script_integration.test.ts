@@ -1,4 +1,4 @@
-/** 全链路：Runner + 控制面 + 反射 + 真实脚本子进程原语。 */
+/** 全链路：Runner + 控制面 + 反射 + 进程内脚本原语。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Runner } from '../src/agent/runner.ts';
@@ -68,11 +68,13 @@ const waitFor = async (check: () => boolean, timeoutMs = 5000): Promise<void> =>
 
 interface IntegHarness {
   runner: Runner;
+  bot: Record<string, unknown>;
   writes: string[];
   wakes: () => number;
   aborts: () => number;
   calls: Array<{ name: string; args: Record<string, unknown> }>;
   resumes: Array<{ name: string; args: Record<string, unknown>; checkpoint: unknown }>;
+  stops: Array<{ name: string; args: Record<string, unknown>; checkpoint: unknown; at: number }>;
   outerAborted: () => boolean;
   hold: (name: string, args: Record<string, unknown>, context: ActionContext) => Promise<string>;
   shutdown: () => void;
@@ -82,14 +84,23 @@ function makeHarness(
   options: {
     reflexes?: readonly ReflexSpec[];
     runReflex?: (name: string, signal: AbortSignal) => Promise<void>;
+    stop?: (
+      name: string,
+      args: Record<string, unknown>,
+      context: ActionContext,
+      checkpoint: unknown,
+    ) => string | Promise<string>;
   } = {},
 ): IntegHarness {
   const calls: Array<{ name: string; args: Record<string, unknown> }> = [];
   const resumes: Array<{ name: string; args: Record<string, unknown>; checkpoint: unknown }> = [];
+  const stops: IntegHarness['stops'] = [];
+  const bot: Record<string, unknown> = {};
   let hold: IntegHarness['hold'] = async (name, args, _context) => {
     return `${name}:${JSON.stringify(args)}`;
   };
   const host: ScriptHost = {
+    bot,
     actions: ['goTo', 'wait'],
     validateAction(name, args) {
       if (!['goTo', 'wait'].includes(name)) return { ok: false, message: `没有可用的动作：${name}` };
@@ -109,6 +120,13 @@ function makeHarness(
     reflexNames: ['mlg', 'combat', 'flee', 'eat', 'hunt', 'pickup'],
     overridableReflexes: ['mlg', 'combat', 'flee', 'eat', 'hunt', 'pickup'],
   };
+  const stopImpl = options.stop;
+  if (stopImpl != null) {
+    host.stop = async (name, args, context, checkpoint) => {
+      stops.push({ name, args, checkpoint, at: Date.now() });
+      return (await stopImpl(name, args, context, checkpoint)) ?? '';
+    };
+  }
   const { primitive, shutdown } = createScriptPrimitive(host);
   let outerSignal: AbortSignal | null = null;
   const body: Body = {
@@ -148,11 +166,13 @@ function makeHarness(
   });
   return {
     runner,
+    bot,
     writes,
     wakes: () => wakes,
     aborts: () => aborts,
     calls,
     resumes,
+    stops,
     outerAborted: () => outerSignal?.aborted === true,
     get hold() {
       return hold;
@@ -286,7 +306,7 @@ test('全链路：脚本 claim("hunt") 合法，狩猎反射在覆盖期间不�
   }
 });
 
-test('全链路：Stop 杀死运行中的脚本进程，不产生完成事件', async () => {
+test('全链路：Stop 终止运行中的脚本会话，不产生完成事件', async () => {
   const observed: { signal: AbortSignal | null } = { signal: null };
   const h = makeHarness();
   h.hold = async (name, _args, context) => {
@@ -395,13 +415,14 @@ test('全链路：脚本 claim("mlg") 期间落地垫反射不启动，脚本结
     h.shutdown();
   }
 });
-test('全链路：Stop 杀死脚本时调用脚本内当前动作登记的清理钩子', async () => {
+test('全链路：Stop 终止脚本时调用脚本内当前动作登记的清理钩子', async () => {
   const stops: Array<{ name: string; checkpoint: unknown }> = [];
   let cleanupHostSignal: AbortSignal | null = null;
   // 通过 body 的 stop 钩子验证清理链：给脚本宿主补一个 stop 实现。
-  // makeHarness 没暴露 host，所以直接用一个独立的沙箱原语构造最小身体。
+  // makeHarness 没暴露 host，所以直接用一个独立的进程内原语构造最小身体。
   const calls: string[] = [];
   const host: ScriptHost = {
+    bot: {},
     actions: ['furnace'],
     validateAction: (name, args) => ({ ok: true, args: { ...args, descriptions: '脚本调用' } }),
     async invoke(name, args, context) {
@@ -460,5 +481,145 @@ test('全链路：Stop 杀死脚本时调用脚本内当前动作登记的清理
     assert.ok(cleanupHostSignal != null, '清理钩子拿到自己的信号');
   } finally {
     shutdown();
+  }
+});
+
+test('全链路：死亡终止运行中的脚本会话：abort signal、清理计时器、拒绝等待动作且不补发完成事件', async () => {
+  const observed: { signal: AbortSignal | null } = { signal: null };
+  let actionRejected = false;
+  const h = makeHarness();
+  h.hold = async (_name, _args, context) => {
+    observed.signal = context.signal;
+    return new Promise<string>((_resolve, reject) => {
+      context.signal.addEventListener(
+        'abort',
+        () => {
+          actionRejected = true;
+          reject(new Error('aborted'));
+        },
+        { once: true },
+      );
+    });
+  };
+  try {
+    const code = [
+      'bot.aborted = false;',
+      'bot.waitError = null;',
+      'bot.sleepRejected = false;',
+      'bot.timerFired = false;',
+      "signal.addEventListener('abort', () => { bot.aborted = true; });",
+      'sleep(1000).then(',
+      '  () => { bot.sleepResolved = true; },',
+      '  () => { bot.sleepRejected = true; },',
+      ');',
+      'setTimeout(() => { bot.timerFired = true; }, 30);',
+      'try {',
+      '  await wait({});',
+      '} catch (e) {',
+      '  bot.waitError = e.message;',
+      '}',
+      "return '死亡后不该完成';",
+    ].join('\n');
+    const accepted = await h.runner.toolText('RunScript', {
+      code,
+      timeoutSeconds: 30,
+      descriptions: '测试死亡终止',
+    });
+    assert.equal(accepted, 'Accepted');
+    await waitFor(() => observed.signal != null);
+    assert.equal(h.runner.control.body?.name, 'RunScript', '死亡前脚本占用身体锁');
+
+    h.runner.notify(event('self.death'));
+    await waitFor(() => h.bot.aborted === true);
+    await waitFor(() => h.bot.waitError === '脚本会话已结束');
+    await waitFor(() => h.bot.sleepRejected === true);
+    await waitFor(() => actionRejected);
+    assert.equal(observed.signal?.aborted, true, '死亡必须 abort 等待中的受控动作');
+    assert.match(h.runner.describe(), /body=idle/, '死亡释放身体锁');
+
+    await h.runner.settleDelivery();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    assert.equal(h.bot.timerFired, false, '脚本会话结束清理脚本计时器');
+    assert.equal(
+      h.writes.some((line) => line.includes('RunScript 完成')),
+      false,
+      '死亡终止脚本不补发完成事件',
+    );
+    assert.equal(h.wakes(), 0, '死亡终止脚本不唤醒模型');
+    assert.equal(h.resumes.length, 0, '旧脚本不得续做');
+
+    h.runner.notify({
+      type: 'self.respawn',
+      phase: 'point',
+      kind: 'World',
+      level: 3,
+      payload: {},
+      text: '重生了',
+      ts: 0,
+    });
+    await h.runner.settleDelivery();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(h.calls.length, 1, '旧脚本等待的动作只执行过一次，不因重生重跑');
+    assert.equal(
+      h.writes.some((line) => line.includes('RunScript 完成')),
+      false,
+      '重生后旧脚本也不补发完成事件',
+    );
+  } finally {
+    h.shutdown();
+  }
+});
+
+test('全链路：Stop 等待在飞动作 abort 后收手，再调用 host.stop 清理钩子且只调用一次', async () => {
+  const sequence: string[] = [];
+  const observed: { signal: AbortSignal | null } = { signal: null };
+  let abortedAt = 0;
+  let settledAt = 0;
+  let stopAt = 0;
+  const h = makeHarness({
+    stop: async () => {
+      stopAt = Date.now();
+      sequence.push('host.stop');
+      return '现场已清理';
+    },
+  });
+  h.hold = async (name, _args, context) => {
+    if (name !== 'wait') return `${name}`;
+    observed.signal = context.signal;
+    return new Promise<string>((_resolve, reject) => {
+      context.signal.addEventListener(
+        'abort',
+        () => {
+          abortedAt = Date.now();
+          sequence.push('action-aborted');
+          setTimeout(() => {
+            settledAt = Date.now();
+            sequence.push('action-settled');
+            reject(new Error('aborted'));
+          }, 40);
+        },
+        { once: true },
+      );
+    });
+  };
+  try {
+    await h.runner.toolText('RunScript', {
+      code: "await wait({}); return '不该到';",
+      timeoutSeconds: 30,
+      descriptions: '测试等待动作收手',
+    });
+    await waitFor(() => observed.signal != null);
+    const stopped = await h.runner.stop();
+    assert.match(stopped, /已停止 RunScript/);
+    assert.match(stopped, /现场已清理/);
+    assert.equal(observed.signal?.aborted, true, 'Stop 必须 abort 脚本等待中的原语');
+    assert.equal(h.stops.length, 1, 'host.stop 只调用一次');
+    assert.equal(h.stops[0]?.name, 'wait');
+    assert.deepEqual(sequence, ['action-aborted', 'action-settled', 'host.stop']);
+    assert.ok(settledAt - abortedAt >= 30, '动作在 abort 后延迟约 40ms 才收手');
+    assert.ok(stopAt >= settledAt, 'host.stop 在动作 settle 之后才调用');
+    assert.ok(stopAt > abortedAt, 'host.stop 不在 abort 当下提前调用');
+  } finally {
+    h.shutdown();
   }
 });
