@@ -108,6 +108,12 @@
 - **来源**：[2026-12-29_001_脚本可通过-reflexes.claim-禁用落地垫-mlg.md](../../task-records/2026-12-29_001_脚本可通过-reflexes.claim-禁用落地垫-mlg.md)
 - **生效**：2026-12-29
 
+### 规则：脚本执行模型与能力面
+- **规则**：RunScript 从独立子进程受控沙箱（无 bot/事件/定时器/eval、不能接触 Mineflayer、超时/Stop 杀子进程）改为在宿主进程内 vm 上下文执行，并直接注入当前连接真实完整 Mineflayer bot（全部同步/异步方法、属性、事件、插件、bot._client），同时保留受控便利层（同名动作函数、observe/locateBlock/print/sleep/reflexes.claim/release）与新增运行支持（定时器、queueMicrotask、importModule、signal 等）；脚本会话结束时清理定时器、abort signal、拒绝未决 sleep 并结算挂起与排队的受控调用；超时与 Stop 只在让出事件循环的边界结束会话，无法打断同步阻塞代码，原始 bot 操作与监听不受挂起/守卫/清理控制；脚本按可信代码运行、不再是安全沙箱，不主动注入 process/require/fetch/Node 内置模块。
+- **场景**：模型在 RunScript 中可直接使用 bot.blockAt/entities、bot.on 事件、插件与 bot._client，也可用 eval/Function 与 importModule('vec3')，同时仍可 await goTo、observe()、reflexes.claim()；会话超时或 Stop 后未决 sleep 与受控调用以 failed 拒绝且脚本 signal abort；但同步死循环或已发出的原始 bot 操作无法被超时/Stop 强制中断，脚本需自行用 try/finally 与 signal 清理由原始 bot 监听等副作用。
+- **来源**：[2026-12-31_001_runscript-进程内完整-mineflayer-暴露.md](../../task-records/2026-12-31_001_runscript-进程内完整-mineflayer-暴露.md)
+- **生效**：2026-12-31
+
 ## 已废除规则
 
 （暂无）

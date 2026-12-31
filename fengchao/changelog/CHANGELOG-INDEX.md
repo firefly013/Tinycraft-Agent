@@ -64,3 +64,4 @@
 | 2026-12-27 | `general` | 日志运行问题修复与观测补口 | `development` | [2026-12-27_009_日志运行问题修复与观测补口.md](2026-12-27_009_日志运行问题修复与观测补口.md) |
 | 2026-12-27 | `general` | 修复日志修复分支审查遗留的 5 个次要问题 | `development` | [2026-12-27_010_修复日志修复分支审查遗留的-5-个次要问题.md](2026-12-27_010_修复日志修复分支审查遗留的-5-个次要问题.md) |
 | 2026-12-29 | `general` | 脚本可通过 reflexes.claim 禁用落地垫 MLG | `development` | [2026-12-29_001_脚本可通过-reflexes.claim-禁用落地垫-mlg.md](2026-12-29_001_脚本可通过-reflexes.claim-禁用落地垫-mlg.md) |
+| 2026-12-31 | `general` | RunScript 进程内完整 Mineflayer 暴露 | `development` | [2026-12-31_001_runscript-进程内完整-mineflayer-暴露.md](2026-12-31_001_runscript-进程内完整-mineflayer-暴露.md) |
