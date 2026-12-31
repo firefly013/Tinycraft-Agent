@@ -68,6 +68,38 @@ test('build：参数、cwd、JSON 解析都对', async () => {
   assert.equal(outcome.summary.stderr, 'note');
 });
 
+test('build：传 importRoot 时追加 --import-root，不传不带', async () => {
+  const summary = {
+    out: SCHEM,
+    size: { x: 1, y: 1, z: 1 },
+    origin: { x: 0, y: 0, z: 0 },
+    dataVersion: 4189,
+    nonAir: 1,
+    paletteSize: 1,
+    warnings: [],
+    selfcheck: { ok: true, errors: [], asciiPath: null, images: [], materials: [] },
+  };
+  const fake = fakeRun({ code: 0, stdout: JSON.stringify(summary), stderr: '' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+
+  await mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS, importRoot: '/workspace' });
+  assert.deepEqual(fake.calls[0], [
+    'build',
+    'script.js',
+    '-o',
+    'plan.schem',
+    '--mc',
+    '1.21.4',
+    '--json',
+    '--import-root',
+    '/workspace',
+  ]);
+
+  await mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS });
+  assert.deepEqual(fake.calls[1], ['build', 'script.js', '-o', 'plan.schem', '--mc', '1.21.4', '--json']);
+  assert.equal(fake.calls[1].includes('--import-root'), false);
+});
+
 test('build：selfcheck 没给 materials 时摘要给空数组', async () => {
   const summary = {
     out: SCHEM,

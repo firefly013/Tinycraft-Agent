@@ -17,7 +17,7 @@ test('docs/TOOLS.md 覆盖全部工具名', () => {
   }
 });
 
-test('docs/BUILDING.md 覆盖 8 个建筑工具及参数', () => {
+test('docs/BUILDING.md 覆盖 9 个建筑工具及参数', () => {
   const text = doc('BUILDING.md');
   const building = CATALOG.filter((tool) =>
     [
@@ -27,11 +27,12 @@ test('docs/BUILDING.md 覆盖 8 个建筑工具及参数', () => {
       'AcceptBuild',
       'CancelDesign',
       'ListBlueprints',
+      'MarkReusable',
       'BuildAt',
       'UndoBuild',
     ].includes(tool.name),
   );
-  assert.equal(building.length, 8);
+  assert.equal(building.length, 9);
   for (const tool of building) {
     assert.ok(text.includes(tool.name), `docs/BUILDING.md 缺少工具 ${tool.name}`);
     for (const param of Object.keys(tool.params ?? {})) {
@@ -39,6 +40,40 @@ test('docs/BUILDING.md 覆盖 8 个建筑工具及参数', () => {
       assert.ok(text.includes(param), `docs/BUILDING.md 缺少参数 ${tool.name}.${param}`);
     }
   }
+});
+
+test('docs/BUILDING.md 与 docs/TOOLS.md 同步可复用组件库、MarkReusable、ListBlueprints 与导入根', () => {
+  const building = doc('BUILDING.md');
+  const tools = doc('TOOLS.md');
+  for (const [label, text] of [
+    ['docs/BUILDING.md', building],
+    ['docs/TOOLS.md', tools],
+  ] as const) {
+    assert.match(text, /MarkReusable/, `${label} 应覆盖 MarkReusable`);
+    assert.match(text, /library/, `${label} 应说明可复用组件库目录`);
+    assert.match(text, /31/, `${label} 应写工具总数 31`);
+    assert.match(text, /9 个建筑工具/, `${label} 应写 9 个建筑工具`);
+  }
+  for (const token of [
+    'bots/<name>/build/library/',
+    '<blueprintId>.schem',
+    '<blueprintId>.json',
+    'query',
+    'tag',
+    'reusable',
+    '（没有匹配的蓝图）',
+    '已声明可复用并加入组件库：',
+    '已取消可复用并移出组件库：',
+    '--import-root',
+    '../../library/',
+    'pasteSchem',
+    '子模型 `finish`',
+  ]) {
+    assert.ok(building.includes(token), `docs/BUILDING.md 缺少 ${token}`);
+  }
+  assert.match(tools, /query/);
+  assert.match(tools, /tag/);
+  assert.match(tools, /reusable/);
 });
 
 test('docs/NETHER.md 覆盖三个下界脚本及参数', () => {

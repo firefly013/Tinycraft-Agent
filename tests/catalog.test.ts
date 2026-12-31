@@ -5,13 +5,14 @@ import { CATALOG, TOOL_BY_NAME } from '../src/body/catalog.ts';
 import { TOOL_TEXT } from '../src/prompts.ts';
 import { checkArgs } from '../src/shared/tools.ts';
 
-test('工具面是 30 个，名字唯一', () => {
-  assert.equal(CATALOG.length, 30);
-  assert.equal(new Set(CATALOG.map((tool) => tool.name)).size, 30);
+test('工具面是 31 个，名字唯一', () => {
+  assert.equal(CATALOG.length, 31);
+  assert.equal(new Set(CATALOG.map((tool) => tool.name)).size, 31);
   assert.ok(TOOL_BY_NAME.has('RunScript'));
   assert.ok(TOOL_BY_NAME.has('ReviewBuild'));
   assert.ok(TOOL_BY_NAME.has('SendToSubagent'));
   assert.ok(TOOL_BY_NAME.has('AcceptBuild'));
+  assert.ok(TOOL_BY_NAME.has('MarkReusable'));
   assert.ok(!TOOL_BY_NAME.has('ReworkDesign'));
 });
 
@@ -58,7 +59,7 @@ test('身体原语与大脑工具分得开', () => {
   const bodyTools = CATALOG.filter((tool) => tool.action);
   assert.equal(bodyTools.length, 20);
   const localTools = CATALOG.filter((tool) => !tool.action);
-  assert.equal(localTools.length, 10);
+  assert.equal(localTools.length, 11);
   // 占身体的动作与本地查询分得开。
   assert.equal(TOOL_BY_NAME.get('inventory')?.action, true);
   assert.equal(TOOL_BY_NAME.get('mineBlock')?.action, true);
@@ -66,6 +67,46 @@ test('身体原语与大脑工具分得开', () => {
   assert.equal(TOOL_BY_NAME.get('inspectItem')?.action, true);
   assert.equal(TOOL_BY_NAME.get('BuildAt')?.action, true);
   assert.equal(TOOL_BY_NAME.get('DesignBuild')?.action, false);
+  assert.equal(TOOL_BY_NAME.get('ListBlueprints')?.action, false);
+  assert.equal(TOOL_BY_NAME.get('MarkReusable')?.action, false);
+});
+
+test('ListBlueprints 过滤参数与 MarkReusable 声明符合契约', () => {
+  const list = TOOL_BY_NAME.get('ListBlueprints');
+  assert.ok(list != null);
+  assert.deepEqual(
+    Object.keys(list.params ?? {}).sort(),
+    ['descriptions', 'query', 'reusable', 'tag'],
+    'ListBlueprints 参数应为 query/tag/reusable + descriptions',
+  );
+  assert.equal(list.params?.query?.type, 'string');
+  assert.equal(list.params?.query?.optional, true);
+  assert.equal(list.params?.tag?.type, 'string');
+  assert.equal(list.params?.tag?.optional, true);
+  assert.equal(list.params?.reusable?.type, 'boolean');
+  assert.equal(list.params?.reusable?.optional, true);
+  for (const token of ['sessionId', 'blueprintId', 'brief', 'tags', 'reusable', 'tag']) {
+    assert.ok(JSON.stringify(list.params).includes(token), `ListBlueprints 文案应说明 ${token} 过滤`);
+  }
+
+  const mark = TOOL_BY_NAME.get('MarkReusable');
+  assert.ok(mark != null);
+  assert.equal(mark.action, false, 'MarkReusable 是本地工具，不占身体');
+  assert.deepEqual(Object.keys(mark.params ?? {}).sort(), ['blueprint', 'descriptions', 'reusable']);
+  assert.equal(mark.params?.blueprint?.type, 'string');
+  assert.equal(mark.params?.blueprint?.optional, undefined, 'blueprint 必填');
+  assert.equal(mark.params?.reusable?.type, 'boolean');
+  assert.equal(mark.params?.reusable?.optional, true);
+  assert.equal(mark.params?.reusable?.default, true, 'reusable 默认 true');
+
+  const defaulted = checkArgs(mark, { blueprint: 'tower-1', descriptions: '声明可复用' });
+  assert.equal(defaulted.ok, true);
+  assert.equal(defaulted.ok === true ? defaulted.args.reusable : undefined, true, '缺省填 true');
+  const cancelled = checkArgs(mark, { blueprint: 'tower-1', reusable: false, descriptions: '取消可复用' });
+  assert.equal(cancelled.ok, true);
+  assert.equal(cancelled.ok === true ? cancelled.args.reusable : undefined, false);
+  const missing = checkArgs(mark, { descriptions: '声明可复用' });
+  assert.equal(missing.ok, false, '缺 blueprint 必须拒绝');
 });
 
 test('prompts 与 catalog 的参数集合完全一致（文案承诺的参数，schema 必须放行）', () => {

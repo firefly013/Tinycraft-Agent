@@ -116,8 +116,8 @@ const initializeResponseSample = {
   },
 };
 
-test('CATALOG 全部 30 条工具声明符合 tool-declaration.schema.json', () => {
-  assert.equal(CATALOG.length, 30);
+test('CATALOG 全部 31 条工具声明符合 tool-declaration.schema.json', () => {
+  assert.equal(CATALOG.length, 31);
   for (const declaration of CATALOG) {
     expectValid(validateToolDeclaration, declaration, `声明 ${declaration.name}`);
   }

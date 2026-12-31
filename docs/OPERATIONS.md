@@ -72,7 +72,7 @@ bots/<name>/*.md          可选的系统提示词、初始消息、人设文件
 | `mc.host` / `mc.port` / `mc.username` / `mc.version` / `mc.auth` | —       | Minecraft 连接信息；`auth` 为 `offline` 或 `microsoft`；`version` 不写时自动探测                                                     |
 | `combat`                                                         | boolean | 是否启用自动战斗/危险提醒；默认 `true`；手动 `attack` 工具不受影响                                                                   |
 | `toolChat`                                                       | boolean | 是否在游戏公聊逐条打印工具调用；默认 `false`                                                                                         |
-| `build.mcBuildDir`                                               | string  | `mc-build` 仓库根目录；配置后启用 8 个建筑工具                                                                                       |
+| `build.mcBuildDir`                                               | string  | `mc-build` 仓库根目录；配置后启用 9 个建筑工具                                                                                       |
 | `build.architect.provider` / `build.architect.model`             | string  | 建筑子模型的供应商/模型覆盖；不写则沿用主模型                                                                                        |
 
 `vision` 字段不是有效配置：视觉是强制依赖，始终启用（见第 4 节），旧配置里写 `"vision": true` 也不会被读取。
@@ -178,7 +178,7 @@ Token 预算细节：
 2. 解析 MC 连接、思考等级、工具子集、快照配置、压缩设置、提示词与出生消息。
 3. 初始化 Token 预算（若已耗尽则直接退出）。
 4. 打开 `bots/<name>/session.db`（会话历史持久化）。
-5. 若配置了建筑目录，初始化建筑调度器、蓝图/会话目录与子模型装配；未配置则隐藏 8 个建筑工具。
+5. 若配置了建筑目录，初始化建筑调度器（构造时全量同步可复用组件库，失败不中断启动，逐条写入 `library` 模块日志）、蓝图/会话目录与子模型装配；未配置则隐藏 9 个建筑工具。
 6. 视觉依赖检查：缺少 `prismarine-viewer`、`three`、`node-canvas-webgl` 或实体贴图资产时启动直接失败退出。
 7. 构造身体（连接服务器、装反射/视觉/建筑原语）并启动装配线（Runner、工具注册、日志与请求 hooks）。
 8. 若 `ADMIN_PORT` 有效，启动本机 HTTP 管理口（在等出生之前启动，连不上 MC 时仍可查看）。
@@ -199,7 +199,8 @@ bots/<name>/
 │   └── screenshot_<时间戳>.jpg
 └── build/                    仅在配置了 mc-build 时存在（见 BUILDING.md）
     ├── blueprints/
-    └── sessions/
+    ├── sessions/
+    └── library/              可复用组件库（<blueprintId>.schem / <blueprintId>.json 镜像）
 
 state/
 ├── token-budget.json         Token 用量与上限
@@ -230,6 +231,7 @@ state/
   - `trace`：控制面每次转移（`debug` 级；`TRACE=1` 同时打到终端）；
   - `guard`：挖掘/寻路/进食等守卫的拒绝或跳过记录（`guard` 标识 + `detail`）；
   - `reflex`：反射被准入拒绝/让位的观测（`event: 'blocked'`、反射名、原因）；
+  - `library`：启动时建筑调度器全量同步可复用组件库的逐条错误（`message`，宿主路径已替换为 `build/library` / `build/blueprints` / `蓝图 <id>` / `[路径]`）；
   - `retreat`：安全撤退每轮/候选/受控行走的结构化记录；
   - `budget`：Token 用量更新；`memory`：每 60 秒一行 `rss`/`heap`。
 
@@ -265,7 +267,7 @@ node scripts/manual.ts --port 51234 [--host 127.0.0.1] [--user ManualBot] [--ver
 | 命令                   | 作用                                                                                  |
 | ---------------------- | ------------------------------------------------------------------------------------- |
 | `snapshot`             | 打印当前世界快照文本                                                                  |
-| `tools`                | 列出可直调的身体工具（排除 `Finish`/`Stop`/`UpdateGoal`/`findBlock` 与 8 个建筑工具） |
+| `tools`                | 列出可直调的身体工具（排除 `Finish`/`Stop`/`UpdateGoal`/`findBlock` 与 9 个建筑工具） |
 | `scan`                 | 让身体扫一次并等异步狩猎预检完成（会打印反射接管事件；回执「扫描完成」）              |
 | `say <文字>`           | 在游戏公聊说一句                                                                      |
 | `reflex <名字>`        | 手动跑一次反射执行体（如 `combat`、`eat`）                                            |

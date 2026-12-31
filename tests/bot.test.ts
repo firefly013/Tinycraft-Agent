@@ -12,6 +12,7 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 import { splitChatText, startBaseline, withToolChoice } from '../src/agent/bot.ts';
 import type { Baseline, BuildingBridge } from '../src/agent/bot.ts';
+import type { BlueprintListFilter } from '../src/agent/blueprint_list.ts';
 import { startupKickoff } from '../src/agent/goal.ts';
 import type { ReflexSpec } from '../src/core/reflex.ts';
 
@@ -254,9 +255,11 @@ test('withToolChoice：只在有 tools 时注入；auto 原样不动', () => {
   assert.equal(withToolChoice(null, 'required'), undefined);
 });
 
-test('建筑：Session ID、审稿、打回、接受工具完整接线', async () => {
+test('建筑：Session ID、审稿、打回、接受、检索与可复用工具完整接线', async () => {
   const calls: string[] = [];
   const reviews: string[][] = [];
+  const listFilters: BlueprintListFilter[] = [];
+  const markCalls: Array<[string, boolean]> = [];
   const building: BuildingBridge = {
     design: (brief, tags) => {
       calls.push(`${brief}:${tags ?? '-'}`);
@@ -272,11 +275,20 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
     },
     accept: (sessionId) => (sessionId === 'session-1' ? '已接受 session-1' : '不能接受'),
     cancel: (sessionId) => sessionId === 'session-1',
-    list: () => 'session-1 b1 revision 1 awaiting_review',
+    list: (filter) => {
+      listFilters.push({ ...(filter ?? {}) });
+      return 'session-1 b1 revision 1 awaiting_review';
+    },
+    markReusable: (blueprintId, reusable) => {
+      markCalls.push([blueprintId, reusable]);
+      return `${reusable ? '已声明' : '已取消'}：${blueprintId}`;
+    },
   };
   const { start } = await setup(new MemoryStorage(), building);
   const baseline = await start();
-  assert.equal(baseline.toolNames.length, 30);
+  assert.equal(baseline.toolNames.length, 31);
+  assert.ok(baseline.toolNames.includes('MarkReusable'));
+  assert.ok(baseline.toolNames.includes('ListBlueprints'));
   assert.match(await baseline.runner.toolText('DesignBuild', { brief: '小塔', descriptions: '设计小塔' }), /session-1/);
   assert.deepEqual(calls, ['小塔:-']);
   assert.match(
@@ -305,15 +317,44 @@ test('建筑：Session ID、审稿、打回、接受工具完整接线', async (
     '已取消会话 session-1',
   );
   assert.match(await baseline.runner.toolText('ListBlueprints', { descriptions: '看看蓝图' }), /revision 1/);
+  assert.deepEqual(listFilters.at(-1), {}, '无过滤条件时传空过滤对象');
+  assert.match(
+    await baseline.runner.toolText('ListBlueprints', {
+      query: 'tower',
+      tag: 'stone',
+      reusable: true,
+      descriptions: '搜可复用石塔',
+    }),
+    /revision 1/,
+  );
+  assert.deepEqual(listFilters.at(-1), { query: 'tower', tag: 'stone', reusable: true });
+  assert.equal(
+    await baseline.runner.toolText('MarkReusable', { blueprint: 'b1', descriptions: '声明可复用' }),
+    '已声明：b1',
+  );
+  assert.equal(
+    await baseline.runner.toolText('MarkReusable', {
+      blueprint: 'b1',
+      reusable: false,
+      descriptions: '取消可复用',
+    }),
+    '已取消：b1',
+  );
+  assert.deepEqual(markCalls, [
+    ['b1', true],
+    ['b1', false],
+  ]);
   await baseline.close();
 });
 
-test('建筑：没配置 mc-build 时，8 个建筑工具不出现在工具表里', async () => {
+test('建筑：没配置 mc-build 时，9 个建筑工具不出现在工具表里', async () => {
   const { start } = await setup();
   const baseline = await start();
   assert.equal(baseline.toolNames.length, 22);
   assert.ok(!baseline.toolNames.includes('DesignBuild'));
   assert.ok(!baseline.toolNames.includes('BuildAt'));
+  assert.ok(!baseline.toolNames.includes('ListBlueprints'));
+  assert.ok(!baseline.toolNames.includes('MarkReusable'));
   await baseline.close();
 });
 

@@ -14,9 +14,9 @@
  *   CONFIG_ROOT    配置/人设从哪个目录读（自我修复时指向主仓库；默认当前目录）
  *   TRACE=1        把控制面每次转移打到控制台
  */
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { dirname, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { ensureViewerEntityTextures } from './body/vision/assets.ts';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
@@ -25,7 +25,9 @@ import { startAdmin } from './agent/admin.ts';
 import type { AdminServer } from './agent/admin.ts';
 import { createArchitecture } from './agent/architect.ts';
 import type { Architecture } from './agent/architect.ts';
-import { describeBlueprint, readBlueprint } from './agent/blueprints.ts';
+import { formatBlueprintList, searchBlueprints } from './agent/blueprint_list.ts';
+import { checkedBlueprintDir, readBlueprint } from './agent/blueprints.ts';
+import { sanitizeErrorText, setBlueprintReusable } from './agent/library.ts';
 import { buildSessionStoragePath } from './agent/build_sessions.ts';
 import { reviewBuild } from './agent/build_review.ts';
 import { createDesignSession } from './agent/design_session.ts';
@@ -227,7 +229,7 @@ let notify: ((event: LogEvent) => void) | null = null;
 // 控制面在 baseline 之后才有；快照的 currentAction 用闭包延后取。
 let runnerRef: Runner | null = null;
 
-// 建筑：只在配置了 mc-build 时启用；否则这 8 个工具整组不给模型。
+// 建筑：只在配置了 mc-build 时启用；否则这 9 个工具整组不给模型。
 const buildConfig = bot.config.build;
 const mcBuildDir = env.MC_BUILD_DIR ?? buildConfig?.mcBuildDir;
 let buildVersion: string | null = version ?? null;
@@ -275,6 +277,7 @@ if (mcBuildDir != null && mcBuildDir !== '') {
         ts: Date.now(),
       });
     },
+    onLibraryError: (message) => logger.with('library').error({ message }),
   });
 }
 
@@ -316,23 +319,25 @@ const building: BuildingBridge | null =
           }
         },
         cancel: (sessionId) => architecture!.cancel(sessionId),
-        list: (query) => {
-          const text = query?.toLowerCase();
-          const sessions = architecture!
+        list: (filter) => formatBlueprintList(searchBlueprints(blueprintsRoot!, filter ?? {}, architecture!.list())),
+        markReusable: (blueprintId, reusable) => {
+          if (checkedBlueprintDir(blueprintsRoot!, blueprintId) == null) return `蓝图 id 越界：${blueprintId}`;
+          const blueprint = readBlueprint(blueprintsRoot!, blueprintId);
+          if (blueprint == null) return `没有这个蓝图：${blueprintId}`;
+          const running = architecture!
             .list()
-            .filter(
-              (session) =>
-                text == null ||
-                `${session.sessionId} ${session.blueprintId} ${session.brief}`.toLowerCase().includes(text),
-            );
-          if (sessions.length === 0) return '（还没有建筑会话）';
-          return sessions
-            .map((session) => {
-              const blueprint = readBlueprint(blueprintsRoot!, session.blueprintId);
-              const detail = blueprint == null ? `${session.blueprintId} 未编译` : describeBlueprint(blueprint);
-              return `${session.sessionId} ${detail} revision ${session.revision} ${session.state}`;
-            })
-            .join('\n');
+            .some((session) => session.blueprintId === blueprintId && session.state === 'running');
+          if (running) return `蓝图 ${blueprintId} 的设计会话正在运行，等交付后再改可复用标记`;
+          if (reusable && !existsSync(join(blueprint.dir, 'plan.schem'))) {
+            return `蓝图 ${blueprintId} 还没有 plan.schem，不能声明可复用`;
+          }
+          try {
+            setBlueprintReusable(blueprintsRoot!, blueprintId, reusable);
+          } catch (error: unknown) {
+            const reason = sanitizeErrorText(error instanceof Error ? error.message : String(error), blueprintsRoot!);
+            return `修改可复用失败：${reason}`;
+          }
+          return reusable ? `已声明可复用并加入组件库：${blueprintId}` : `已取消可复用并移出组件库：${blueprintId}`;
         },
       };
 

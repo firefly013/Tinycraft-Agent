@@ -8,7 +8,7 @@ import { createModels } from '@earendil-works/pi-ai/models';
 import { CompactionTask, GenerationTask, ToolTask, hook } from '@earendil-works/pi-durable';
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from '@earendil-works/pi-ai/providers/faux';
 
-import { createBlueprint } from '../src/agent/blueprints.ts';
+import { createBlueprint, updateBlueprint } from '../src/agent/blueprints.ts';
 import { createDesignSession } from '../src/agent/design_session.ts';
 import type { McBuild } from '../src/body/mcbuild.ts';
 import type { DesignInput } from '../src/agent/architect.ts';
@@ -101,8 +101,13 @@ test('设计会话：写脚本 → 编译 → 交卷，产出尺寸/材料/标�
 
   const fake = fakeMcBuild();
   let emitCalls = 0;
+  const buildOpts: { mc: string; cwd: string; importRoot?: string }[] = [];
   const mcBuild: McBuild = {
     ...fake,
+    build: async (script, out, opts) => {
+      buildOpts.push(opts);
+      return fake.build(script, out, opts);
+    },
     emit: async (...args) => {
       emitCalls++;
       return fake.emit(...args);
@@ -135,6 +140,10 @@ test('设计会话：写脚本 → 编译 → 交卷，产出尺寸/材料/标�
   assert.deepEqual(result.size, { x: 1, y: 1, z: 1 });
   assert.deepEqual(result.materials, { stone: 1 });
   assert.equal(emitCalls, 0, '交付材料取自 SELFCHECK，不再额外调用 emit');
+  assert.equal(buildOpts.length, 1, 'finish 会内部重新编译一次');
+  assert.equal(buildOpts[0]?.cwd, blueprint.dir);
+  assert.equal(buildOpts[0]?.mc, '1.21.4');
+  assert.equal(buildOpts[0]?.importRoot, base, 'finish 重编译注入工作区 importRoot');
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -409,6 +418,8 @@ test('设计会话：build 工具回执自动附加 manifest 声明的视图图�
   assert.equal(seenArgv[0][1], '--manifest');
   assert.match(seenArgv[0][2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
   assert.deepEqual(seenArgv[0].slice(3), [
+    '--import-root',
+    base,
     'script.js',
     '-o',
     'plan.schem',
@@ -418,6 +429,7 @@ test('设计会话：build 工具回执自动附加 manifest 声明的视图图�
     'south',
     '--json',
   ]);
+  assert.equal(seenArgv[0].includes('--import-root'), true, 'build 自动注入 --import-root');
   assert.equal(output.length, 3, '回执应为文本 + 图片说明 + 图片');
   assert.equal(output[0].type, 'text');
   assert.equal(output[0].text, '退出码 0\nOK build → plan.schem');
@@ -501,6 +513,7 @@ test('设计会话：preview 工具回执自动附加 shots 图片并以文件�
   assert.equal(seenArgv[0][1], '--manifest');
   assert.match(seenArgv[0][2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
   assert.deepEqual(seenArgv[0].slice(3), ['--mc', '1.21.4', 'plan.schem', '--view', 'south', '--crop', '0,0,16,16']);
+  assert.equal(seenArgv[0].includes('--import-root'), false, 'preview 不注入 --import-root');
   assert.equal(output.length, 3, '回执应为文本 + 图片说明 + 图片');
   assert.equal(output[0].type, 'text');
   assert.equal(output[0].text, '退出码 0\nOK preview');
@@ -691,6 +704,528 @@ test('设计会话：调用方传入 --manifest 被明确拒绝，不启动子�
   rmSync(base, { recursive: true, force: true });
 });
 
+test('设计会话：调用方传入 --import-root 被明确拒绝，不启动子进程', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-import-root-guard-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '拒绝 import-root', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const seen: string[] = [];
+  let runCalls = 0;
+  const fake = fakeMcBuild();
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['build', 'script.js', '-o', 'plan.schem', '--import-root', '/tmp/evil'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['build', '--import-root=/tmp/evil'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['preview', 'plan.schem', '--import-root=/tmp/evil'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-import-root-guard',
+    mcBuild: {
+      ...fake,
+      run: async (argv, cwd) => {
+        runCalls++;
+        return fake.run(argv, cwd);
+      },
+    },
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen.push(result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '');
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-import-root-guard',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '拒绝 import-root',
+    message: '拒绝 import-root',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(runCalls, 0, '被拒的调用不能启动 mc-build 子进程');
+  assert.equal(seen.length, 3);
+  for (const text of seen) {
+    assert.match(text, /--import-root 由系统内部使用，不能传入/);
+  }
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：路径守卫放行 ../../library 内路径并拒绝越界路径', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-library-path-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '组件库路径', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const seenArgv: string[][] = [];
+  const seen: string[] = [];
+
+  faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall('writeScript', {
+          content: "builder.pasteSchem('../../library/tower.schem', 0, 0, 0);",
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['build', 'script.js', '-o', 'plan.schem', '--json'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['assets', '../../library'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['assets', '../../../outside'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-library-path',
+    mcBuild: {
+      ...fakeMcBuild(),
+      run: async (argv) => {
+        seenArgv.push([...argv]);
+        return { code: 0, stdout: `OK ${argv[0]}`, stderr: '' };
+      },
+    },
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen.push(result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '');
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-library-path',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '组件库路径',
+    message: '组件库路径',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(seenArgv.length, 2, 'build 与库内 assets 各启动一次子进程，越界 assets 不启动');
+  assert.equal(seenArgv[0][0], 'build');
+  assert.equal(seenArgv[0].includes('--manifest'), true);
+  assert.equal(seenArgv[0][seenArgv[0].indexOf('--import-root') + 1], base);
+  assert.deepEqual(seenArgv[1], ['assets', '../../library']);
+  assert.equal(seen.length, 3);
+  assert.match(seen[2] ?? '', /路径越界：\.\.\/\.\.\/\.\.\/outside/);
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：写选项只能落在当前蓝图目录内，越界、等号写法与缺值被拒且不启动子进程', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-write-guard-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '写路径边界', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runArgv: string[][] = [];
+  const seen: string[] = [];
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('writeScript', { content: "builder.set(0, 0, 0, 'stone');" })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--shots', 'shots'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'sub/plan.schem'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '-o', 'detail.png'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', '../../library/victim.schem'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['build', 'script.js', '-o', 'plan.schem', '--shots', '../../library'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', '../other/plan.schem'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', '../../sessions/x'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [
+        fauxToolCall('runMcBuild', {
+          args: ['build', 'script.js', '-o', 'plan.schem', '--shots=../../library'],
+        }),
+      ],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '--shots'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-write-guard',
+    mcBuild: {
+      ...fakeMcBuild(),
+      run: async (argv) => {
+        runArgv.push([...argv]);
+        return { code: 0, stdout: `OK ${argv[0]}`, stderr: '' };
+      },
+    },
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen.push(result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '');
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-write-guard',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '写路径边界',
+    message: '写路径边界',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(runArgv.length, 3, '只有蓝图目录内的三次写调用能启动子进程');
+  assert.equal(runArgv[0][0], 'build');
+  assert.deepEqual(runArgv[0].slice(-4), ['-o', 'plan.schem', '--shots', 'shots']);
+  assert.deepEqual(runArgv[1].slice(-2), ['-o', 'sub/plan.schem']);
+  assert.equal(runArgv[2][0], 'preview');
+  assert.deepEqual(runArgv[2].slice(-4), ['1.21.4', 'plan.schem', '-o', 'detail.png']);
+  assert.equal(seen.length, 10);
+  assert.match(seen[0] ?? '', /^退出码 0/);
+  assert.match(seen[1] ?? '', /^退出码 0/);
+  assert.match(seen[2] ?? '', /^退出码 0/);
+  assert.match(seen[3] ?? '', /输出路径越界：\.\.\/\.\.\/library\/victim\.schem/);
+  assert.match(seen[4] ?? '', /输出路径越界：\.\.\/\.\.\/library/);
+  assert.match(seen[5] ?? '', /输出路径越界：\.\.\/other\/plan\.schem/);
+  assert.match(seen[6] ?? '', /输出路径越界：\.\.\/\.\.\/sessions\/x/);
+  assert.match(seen[7] ?? '', /等号写法/);
+  assert.match(seen[8] ?? '', /-o 缺路径/);
+  assert.match(seen[9] ?? '', /--shots 缺路径/);
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：写选项不能覆盖蓝图系统管理文件，子目录同名与普通产物放行', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-system-file-guard-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '系统文件保护', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runArgv: string[][] = [];
+  const seen: string[] = [];
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '-o', 'meta.json'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '-o', './meta.json'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'meta.json.tmp'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'undo.jsonl'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'undo.mode'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '--shots', 'meta.json'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '--out', 'meta.json'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'plan.schem', '--shots', 'shots'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['preview', 'plan.schem', '-o', 'detail.png'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('runMcBuild', { args: ['build', 'script.js', '-o', 'sub/meta.json'] })], {
+      stopReason: 'toolUse',
+    }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-system-file-guard',
+    mcBuild: {
+      ...fakeMcBuild(),
+      run: async (argv) => {
+        runArgv.push([...argv]);
+        return { code: 0, stdout: `OK ${argv[0]}`, stderr: '' };
+      },
+    },
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen.push(result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '');
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-system-file-guard',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '系统文件保护',
+    message: '系统文件保护',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(runArgv.length, 3, '只有合法写路径的三次调用能启动子进程');
+  assert.equal(seen.length, 10);
+  assert.equal(seen[0], '不能写入蓝图系统文件：meta.json');
+  assert.equal(seen[1], '不能写入蓝图系统文件：./meta.json');
+  assert.equal(seen[2], '不能写入蓝图系统文件：meta.json.tmp');
+  assert.equal(seen[3], '不能写入蓝图系统文件：undo.jsonl');
+  assert.equal(seen[4], '不能写入蓝图系统文件：undo.mode');
+  assert.equal(seen[5], '不能写入蓝图系统文件：meta.json');
+  assert.equal(seen[6], '不能写入蓝图系统文件：meta.json');
+  assert.match(seen[7] ?? '', /^退出码 0/);
+  assert.match(seen[8] ?? '', /^退出码 0/);
+  assert.match(seen[9] ?? '', /^退出码 0/);
+  assert.equal(runArgv[0][0], 'build');
+  assert.deepEqual(runArgv[0].slice(-4), ['-o', 'plan.schem', '--shots', 'shots']);
+  assert.equal(runArgv[1][0], 'preview');
+  assert.deepEqual(runArgv[1].slice(-4), ['1.21.4', 'plan.schem', '-o', 'detail.png']);
+  assert.equal(runArgv[2][0], 'build');
+  assert.ok(runArgv[2].includes('sub/meta.json'), '子目录里的同名文件不属于系统文件，允许写入');
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：preview 输入路径可在工作区内读取组件库，越界仍拒且不启动子进程', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-preview-read-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '预览读路径', { mc: '1.21.4' });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  const runArgv: string[][] = [];
+  const seen: string[] = [];
+
+  faux.setResponses([
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['preview', '../../library/x.schem', '-o', 'detail.png'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage(
+      [fauxToolCall('runMcBuild', { args: ['preview', '../../../outside.schem', '-o', 'detail.png'] })],
+      { stopReason: 'toolUse' },
+    ),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-preview-read',
+    mcBuild: {
+      ...fakeMcBuild(),
+      run: async (argv) => {
+        runArgv.push([...argv]);
+        return { code: 0, stdout: `OK ${argv[0]}`, stderr: '' };
+      },
+    },
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'runMcBuild')
+            seen.push(result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '');
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-preview-read',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '预览读路径',
+    message: '预览读路径',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.equal(runArgv.length, 1, '工作区内的 preview 输入允许，越界输入不启动子进程');
+  assert.equal(runArgv[0][0], 'preview');
+  assert.ok(runArgv[0].includes('../../library/x.schem'));
+  assert.equal(runArgv[0].includes('../../../outside.schem'), false);
+  assert.equal(seen.length, 2);
+  assert.match(seen[0] ?? '', /^退出码 0/);
+  assert.match(seen[1] ?? '', /路径越界：\.\.\/\.\.\/\.\.\/outside\.schem/);
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：listBlueprints 只对可复用且已有 plan.schem 的蓝图显示可复用', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-list-reusable-'));
+  const root = join(base, 'blueprints');
+  const current = createBlueprint(root, '当前蓝图', { mc: '1.21.4' });
+  const ready = createBlueprint(root, '已有成品', { mc: '1.21.4' });
+  updateBlueprint(root, ready.id, { reusable: true });
+  writeFileSync(join(ready.dir, 'plan.schem'), 'schem');
+  const missing = createBlueprint(root, '缺少成品', { mc: '1.21.4' });
+  updateBlueprint(root, missing.id, { reusable: true });
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let seen = '';
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('listBlueprints', {})], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-list-reusable',
+    mcBuild: fakeMcBuild(),
+    mc: () => '1.21.4',
+    hooks: [
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'listBlueprints')
+            seen = result.output?.map((part) => (part.type === 'text' ? part.text : '')).join('') ?? '';
+          return undefined;
+        },
+      }),
+    ],
+  });
+
+  const result = await session.run({
+    sessionId: 'session-list-reusable',
+    blueprintDir: current.dir,
+    blueprintId: current.id,
+    brief: '列蓝图',
+    message: '列蓝图',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  const lines = seen.split('\n');
+  const lineOf = (id: string): string | undefined => lines.find((line) => line.startsWith(`${id} `));
+  assert.ok(lineOf(ready.id)?.includes(' 可复用'), 'reusable 且已有 plan.schem 的蓝图显示可复用');
+  assert.equal(lineOf(missing.id)?.includes('可复用'), false, 'meta reusable 为 true 但缺 plan.schem 不显示可复用');
+  assert.equal(lineOf(current.id)?.includes('可复用'), false, '未声明可复用的蓝图不显示可复用');
+  rmSync(base, { recursive: true, force: true });
+});
+
 test('设计会话：工具表与提示词不再提供 viewImage，也不再区分模型是否支持图片', async () => {
   const base = mkdtempSync(join(tmpdir(), 'tc-design-no-vision-'));
   const root = join(base, 'blueprints');
@@ -762,6 +1297,10 @@ test('设计会话：工具表与提示词不再提供 viewImage，也不再区�
   const runMcBuildDescription = toolDescriptions.get('runMcBuild') ?? '';
   assert.ok(runMcBuildDescription.includes('调用方参数原样保留'), 'runMcBuild 说明应写明参数原样保留');
   assert.ok(
+    runMcBuildDescription.includes('不能覆盖蓝图目录根下的系统文件'),
+    'runMcBuild 说明应写明写选项不能覆盖蓝图系统文件',
+  );
+  assert.ok(
     runMcBuildDescription.includes('系统内部会注入 --manifest 以读取 build/preview 产出图片'),
     'runMcBuild 说明应写明系统注入 --manifest 读取 build/preview 图片',
   );
@@ -769,11 +1308,20 @@ test('设计会话：工具表与提示词不再提供 viewImage，也不再区�
     runMcBuildDescription.includes('--manifest 保留给系统，调用方传入会被拒绝'),
     'runMcBuild 说明应写明调用方传入 --manifest 会被拒绝',
   );
+  assert.ok(
+    runMcBuildDescription.includes('--import-root 同样保留给系统，调用方传入会被拒绝'),
+    'runMcBuild 说明应写明调用方传入 --import-root 会被拒绝',
+  );
   assert.equal(runMcBuildDescription.includes('参数原样透传'), false, 'runMcBuild 说明不再声称完全原样透传');
   assert.ok(systemText.includes('先查教程'), '提示词保留先查教程的工作方式');
   assert.ok(systemText.includes('直接附在工具结果里'), '提示词说明 build/preview 图片会直接附图');
   assert.ok(systemText.includes('直接看图判断'), '提示词要求直接看图判断');
   assert.equal(systemText.includes('不支持图片输入'), false, '提示词不再出现不支持图片输入的分支');
+  assert.ok(systemText.includes('../../library/'), '提示词写明可复用组件库位置');
+  assert.ok(systemText.includes('pasteSchem'), '提示词写明用 pasteSchem 复用库内构件');
+  assert.ok(systemText.includes('assets'), '提示词写明用 assets 扫描组件库');
+  assert.ok(systemText.includes('listBlueprints'), '提示词写明 listBlueprints 的可复用 id 对应库内文件名');
+  assert.ok(systemText.includes('可复用'), '提示词说明可复用蓝图与库的关系');
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -909,6 +1457,8 @@ test('设计会话：build 未传 --mc 时自动注入目标版本并保持参�
   assert.equal(seenArgv[0][1], '--manifest');
   assert.match(seenArgv[0][2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
   assert.deepEqual(seenArgv[0].slice(3), [
+    '--import-root',
+    base,
     '--mc',
     '1.21.4',
     'script.js',
@@ -918,6 +1468,8 @@ test('设计会话：build 未传 --mc 时自动注入目标版本并保持参�
     'top',
     '--json',
   ]);
+  assert.equal(seenArgv[0].filter((arg) => arg === '--import-root').length, 1, '不能重复出现 --import-root');
+  assert.equal(seenArgv[0].filter((arg) => arg === '--mc').length, 1, '不能重复出现 --mc');
   rmSync(base, { recursive: true, force: true });
 });
 
@@ -1004,8 +1556,9 @@ test('设计会话：显式 --mc 只接受目标版本，--data-version 与不�
     assert.equal(argv[0], 'build');
     assert.equal(argv[1], '--manifest');
     assert.match(argv[2] ?? '', /mc-build-manifest-[0-9a-f]+\.json$/);
-    assert.deepEqual(argv.slice(3), ['script.js', '-o', 'plan.schem', '--mc', '1.21.4']);
+    assert.deepEqual(argv.slice(3), ['--import-root', base, 'script.js', '-o', 'plan.schem', '--mc', '1.21.4']);
     assert.equal(argv.filter((arg) => arg === '--mc').length, 1, '不能重复出现 --mc');
+    assert.equal(argv.filter((arg) => arg === '--import-root').length, 1, '不能重复出现 --import-root');
   }
   assert.equal(runTexts.length, 6);
   assert.match(runTexts[0] ?? '', /^退出码 0/);

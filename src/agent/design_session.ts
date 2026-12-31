@@ -14,7 +14,7 @@ import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite
 import type { HookRegistration, ModelRef, ToolRegistration } from '@earendil-works/pi-durable';
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
 import type { BuildSummary, McBuild, RunResult } from '../body/mcbuild.ts';
-import { listBlueprints, materialsToRecord } from './blueprints.ts';
+import { isBlueprintReusable, listBlueprints, materialsToRecord } from './blueprints.ts';
 import type { CompactionSettings } from '@earendil-works/pi-durable';
 import { UNLIMITED_OUTPUT } from '../shared/output.ts';
 import { imageOutputParts } from '../shared/tools.ts';
@@ -68,7 +68,7 @@ function architectPrompt(mc: string | null): string {
     '1. 先写脚本并 build。用 --views 只挑你要看的立面，别每次都渲全部。',
     '2. build / preview 产出的图片会直接附在工具结果里，直接看图判断。读 SELFCHECK 的坐标簇：悬空、不连通、楼梯无支撑。用 preview --crop 放大问题区域，',
     '   用 --persp 看空间感，用 --ruler 看大场地，用 --ascii 拿文本侧影。',
-    '3. 复杂构件先 assets 扫已有蓝图/构件库，能 pasteSchem/use 就不重写。',
+    '3. 可复用组件库在 ../../library/（相对当前蓝图目录），扁平存放可复用构件的 <id>.schem 与 <id>.json。复杂构件先用 runMcBuild(["assets", "../../library"]) 扫描，再用 builder.pasteSchem(\'../../library/<id>.schem\', x, y, z) 贴进当前脚本复用；listBlueprints 里标“可复用”的蓝图 id 就是库内文件名。已有可复用构件直接用，不要重写。',
     '4. 小建筑 3~6 次 build 内收尾；大建筑可以多，但每次 build 要解决一个具体问题，不要无限打磨。',
   ].join('\n');
 }
@@ -91,13 +91,25 @@ function within(root: string, target: string): boolean {
   return full === root || full.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
+/** mc-build 会写文件的选项，值只能落在当前蓝图目录内。 */
+const WRITE_OPTIONS = new Set(['-o', '--out', '--shots']);
+
+/** 当前蓝图目录根下的系统管理文件：写选项不能覆盖它们（子目录里的同名文件不属于系统文件）。 */
+const BLUEPRINT_SYSTEM_FILES = ['meta.json', 'meta.json.tmp', 'undo.jsonl', 'undo.mode'] as const;
+
 /**
- * 检查透传给 mc-build 的参数里所有“像路径”的值都落在工作区。
+ * 检查透传给 mc-build 的参数路径边界。
  *
- * 只做机械拦截：`-o/--out` 的值和带路径分隔符/已知扩展名的位置参数；
- * 子命令本身由 `ALLOWED_VERBS` 白名单挡住，不在这里判断语义。
+ * 写选项（`-o/--out`、`--shots`）的值必须落在当前蓝图目录（cwd）之内，且不能覆盖
+ * 目录根下的系统管理文件（meta.json / meta.json.tmp / undo.jsonl / undo.mode）：
+ * 子模型只能写自己的产物，不能覆写组件库、其他蓝图、会话目录或蓝图系统文件；其余像
+ * 路径的位置参数（`assets` 扫描目录、`preview` 输入等）仍允许落在工作区内，以便读取
+ * `../../library/` 组件库。只做机械拦截；子命令本身由 `ALLOWED_VERBS` 白名单挡住，
+ * 不在这里判断语义。
  */
 function guardArgs(args: readonly string[], cwd: string, workspace: string): string | null {
+  const blueprintRoot = resolve(cwd);
+  const workspaceRoot = resolve(workspace);
   const pathLike = (value: string): boolean =>
     /[\\/]/.test(value) || /\.(js|ts|schem|schematic|png|json|txt)$/i.test(value);
   for (let i = 0; i < args.length; i++) {
@@ -105,15 +117,26 @@ function guardArgs(args: readonly string[], cwd: string, workspace: string): str
     if (arg === '--manifest' || arg.startsWith('--manifest=')) {
       return '--manifest 由系统内部使用，不能传入';
     }
-    if (arg === '-o' || arg === '--out') {
+    if (arg === '--import-root' || arg.startsWith('--import-root=')) {
+      return '--import-root 由系统内部使用，不能传入';
+    }
+    const eq = arg.indexOf('=');
+    if (arg.startsWith('-') && eq > 1 && WRITE_OPTIONS.has(arg.slice(0, eq))) {
+      return `写路径选项不支持等号写法：${arg}（请用空格分隔参数）`;
+    }
+    if (WRITE_OPTIONS.has(arg)) {
       const value = args[++i];
-      if (value == null) return '-o 缺路径';
-      if (!within(workspace, resolve(cwd, value))) return `输出路径越界：${value}`;
+      if (value == null || value === '' || value.startsWith('-')) return `${arg} 缺路径`;
+      const target = resolve(blueprintRoot, value);
+      if (!within(blueprintRoot, target)) return `输出路径越界：${value}`;
+      if (BLUEPRINT_SYSTEM_FILES.some((name) => target === resolve(blueprintRoot, name))) {
+        return `不能写入蓝图系统文件：${value}`;
+      }
       continue;
     }
     if (arg.startsWith('-')) continue;
     if (!pathLike(arg)) continue;
-    if (!within(workspace, resolve(cwd, arg))) return `路径越界：${arg}`;
+    if (!within(workspaceRoot, resolve(blueprintRoot, arg))) return `路径越界：${arg}`;
   }
   return null;
 }
@@ -223,7 +246,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
         defineTool({
           name: 'runMcBuild',
           description:
-            '调用 mc-build：tutorial / build / preview / check / assets；调用方参数原样保留，build / preview 会自动使用目标 MC 版本（不能传 --data-version，--mc 只能与目标版本一致或不传）；系统内部会注入 --manifest 以读取 build/preview 产出图片；--manifest 保留给系统，调用方传入会被拒绝。',
+            '调用 mc-build：tutorial / build / preview / check / assets；调用方参数原样保留，build / preview 会自动使用目标 MC 版本（不能传 --data-version，--mc 只能与目标版本一致或不传）；写路径选项 -o/--out、--shots 必须落在当前蓝图目录内，且不能覆盖蓝图目录根下的系统文件（meta.json / meta.json.tmp / undo.jsonl / undo.mode）；读取组件库的路径仍可在工作区内；系统内部会注入 --manifest 以读取 build/preview 产出图片、并为 build 注入 --import-root 以解析 ../../library/ 组件；--manifest 保留给系统，调用方传入会被拒绝；--import-root 同样保留给系统，调用方传入会被拒绝。',
           parameters: {
             type: 'object',
             properties: { args: { type: 'array', items: { type: 'string' } } },
@@ -245,6 +268,10 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
               const prepared = enforceTargetVersion(args, target);
               if ('error' in prepared) return textResult(prepared.error);
               effectiveArgs = prepared.args;
+            }
+            // build 的 importRoot 由系统注入；用户传入 --import-root 已在 guardArgs 拒绝。
+            if (verb === 'build') {
+              effectiveArgs = [verb, '--import-root', workspace, ...effectiveArgs.slice(1)];
             }
             note(`runMcBuild ${effectiveArgs.join(' ')}`);
             let result: RunResult;
@@ -268,7 +295,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
         }),
         defineTool({
           name: 'listBlueprints',
-          description: '列出已有蓝图；可复用的可以直接 pasteSchem。',
+          description: '列出已有蓝图；标“可复用”的蓝图 id 即 ../../library/<id>.schem，可直接 pasteSchem。',
           parameters: {
             type: 'object',
             properties: { query: { type: 'string' } },
@@ -280,7 +307,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             if (all.length === 0) return textResult('（还没有蓝图）');
             const lines = all.map(
               (blueprint) =>
-                `${blueprint.id} ${blueprint.size.x}x${blueprint.size.y}x${blueprint.size.z} · ${blueprint.blocks} 格${blueprint.reusable ? ' 可复用' : ''}${blueprint.tags.length === 0 ? '' : ` [${blueprint.tags.join(',')}]`}`,
+                `${blueprint.id} ${blueprint.size.x}x${blueprint.size.y}x${blueprint.size.z} · ${blueprint.blocks} 格${isBlueprintReusable(blueprint) ? ' 可复用' : ''}${blueprint.tags.length === 0 ? '' : ` [${blueprint.tags.join(',')}]`}`,
             );
             return textResult(lines.join('\n'));
           },
@@ -302,7 +329,11 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             note('finish（内部重新编译校验）');
             const mc = deps.mc();
             if (mc == null) return textResult('还不知道目标 MC 版本，不能交卷');
-            const outcome = await deps.mcBuild.build('script.js', 'plan.schem', { mc, cwd: dir });
+            const outcome = await deps.mcBuild.build('script.js', 'plan.schem', {
+              mc,
+              cwd: dir,
+              importRoot: workspace,
+            });
             if (!outcome.ok) {
               const detail = (outcome.stderr || outcome.stdout || '').trim();
               note(`finish 失败：编译 ${outcome.code}`);

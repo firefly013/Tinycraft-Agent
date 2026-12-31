@@ -27,6 +27,7 @@
 | 建筑子模型会话与 revision      | `src/agent/build_sessions.ts` / `src/agent/architect.ts` / `src/agent/design_session.ts` / `src/agent/build_images.ts`       |
 | 主模型建筑审稿                 | `src/agent/build_review.ts` / `src/agent/build_images.ts` / `src/main.ts`                                                    |
 | 建筑蓝图、施工与撤销           | `src/agent/blueprints.ts` / `src/body/build.ts` / `build_planner.ts` / `place_items.ts` / `undo.ts`；文档 `docs/BUILDING.md` |
+| 可复用组件库与主模型蓝图检索   | `src/agent/library.ts` / `src/agent/blueprint_list.ts`；组件库目录 `bots/<name>/build/library/`；文档 `docs/BUILDING.md`     |
 | 下界三个单用途脚本             | `src/body/portal.ts` / `fortress.ts` / `trade.ts`；文档 `docs/NETHER.md`                                                     |
 | 配置、日志、管理口与运维脚本   | `src/agent/config.ts` / `log.ts` / `admin.ts` / `src/main.ts`；文档 `docs/OPERATIONS.md`                                     |
 | 传输协议骨架                   | `src/protocol/`；文档 `docs/PROTOCOL.md`                                                                                     |

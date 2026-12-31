@@ -18,7 +18,7 @@ import { createBody } from '../src/body/index.ts';
 import { checkArgs } from '../src/shared/tools.ts';
 
 /**
- * 不经过身体原语的工具：3 个流程工具由装配层实现，8 个建筑工具需要额外装配 mc-build。
+ * 不经过身体原语的工具：3 个流程工具由装配层实现，9 个建筑工具需要额外装配 mc-build。
  * manual 只接身体，所以这些都不列、也不直调。
  */
 const NON_BODY_TOOLS = new Set([
@@ -32,6 +32,7 @@ const NON_BODY_TOOLS = new Set([
   'AcceptBuild',
   'CancelDesign',
   'ListBlueprints',
+  'MarkReusable',
   'BuildAt',
   'UndoBuild',
 ]);

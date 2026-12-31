@@ -12,8 +12,9 @@
  */
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
-import type { BlueprintMeta } from './blueprints.ts';
-import { createBlueprint, updateBlueprint } from './blueprints.ts';
+import type { Blueprint } from './blueprints.ts';
+import { createBlueprint, isBlueprintReusable, readBlueprint, updateBlueprint, writeMeta } from './blueprints.ts';
+import { sanitizeErrorText, syncBlueprintLibrary, syncLibrary } from './library.ts';
 import type { BuildDelivery, BuildSessionMeta } from './build_sessions.ts';
 import {
   createBuildSession,
@@ -60,6 +61,8 @@ export interface ArchitectureOptions {
   mc: () => string | null;
   createSession: (sessionId: string, blueprintId: string) => DesignSession;
   onEvent: (event: DesignEvent) => void;
+  /** 组件库同步失败的逐条上报出口；启动同步失败不阻断构造，只通过它上报。 */
+  onLibraryError?: (message: string) => void;
 }
 
 /** 给管理口/工具看的会话视图（不暴露 lastDelivery 等大字段）。 */
@@ -110,9 +113,22 @@ function view(meta: BuildSessionMeta): DesignTaskView {
   };
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** 建调度器；构造时先把上次进程遗留的 `running` 会话标记为失败。 */
 export function createArchitecture(options: ArchitectureOptions): Architecture {
   const active = new Map<string, ActiveRun>();
+  // 组件库是蓝图可复用状态的镜像：构造时全量对齐一次，历史可复用蓝图迁入库、过期条目不残留。
+  // 同步失败逐条上报，不阻断调度器构造。
+  for (const error of syncLibrary(options.blueprintsRoot).errors) {
+    try {
+      options.onLibraryError?.(error.message);
+    } catch {
+      // 错误上报出口自身失败不影响启动。
+    }
+  }
   recoverInterruptedSessions(options.sessionsRoot, new Set());
 
   /** 开一次运行：立刻把状态写回 running 并在后台跑，事件在终态发出。 */
@@ -163,20 +179,46 @@ export function createArchitecture(options: ArchitectureOptions): Architecture {
           return;
         }
         const delivery: BuildDelivery = { ...result, revision };
-        const updated = updateBlueprint(options.blueprintsRoot, running.blueprintId, {
-          tags: delivery.tags,
-          reusable: delivery.reusable,
-          size: delivery.size,
-          blocks: delivery.blocks,
-          materials: delivery.materials,
-          mc: options.mc(),
-        });
+        const before = readBlueprint(options.blueprintsRoot, running.blueprintId);
+        if (before == null) throw new Error(`蓝图 ${running.blueprintId} 的 meta 读取失败`);
+        const { dir: beforeDir, ...beforeMeta } = before;
+        // 主模型用 MarkReusable 锁定可复用后，子模型交付不得把它改回 false。
+        const finalDelivery: BuildDelivery = {
+          ...delivery,
+          reusable: before.reusableByMain === true ? true : delivery.reusable,
+        };
+        let updated: Blueprint | null;
+        try {
+          updated = updateBlueprint(options.blueprintsRoot, running.blueprintId, {
+            tags: finalDelivery.tags,
+            reusable: finalDelivery.reusable,
+            ...(before.reusableByMain === true ? {} : { reusableByMain: undefined }),
+            size: finalDelivery.size,
+            blocks: finalDelivery.blocks,
+            materials: finalDelivery.materials,
+            mc: options.mc(),
+          });
+        } catch (error: unknown) {
+          throw new Error(sanitizeErrorText(errorText(error), options.blueprintsRoot));
+        }
         if (updated == null) throw new Error(`蓝图 ${running.blueprintId} 的 meta 写不进去`);
+        try {
+          syncBlueprintLibrary(options.blueprintsRoot, running.blueprintId);
+        } catch (syncError: unknown) {
+          const reason = sanitizeErrorText(errorText(syncError), options.blueprintsRoot);
+          let rollbackNote = '';
+          try {
+            writeMeta(beforeDir, beforeMeta);
+          } catch (rollbackError: unknown) {
+            rollbackNote = `；回滚蓝图 meta 也失败：${sanitizeErrorText(errorText(rollbackError), options.blueprintsRoot)}`;
+          }
+          throw new Error(`${reason}${rollbackNote}`);
+        }
         writeBuildSession(options.sessionsRoot, {
           ...running,
           state: 'awaiting_review',
           revision,
-          lastDelivery: delivery,
+          lastDelivery: finalDelivery,
           lastError: undefined,
         });
         options.onEvent({
@@ -184,11 +226,11 @@ export function createArchitecture(options: ArchitectureOptions): Architecture {
           sessionId: running.sessionId,
           blueprintId: running.blueprintId,
           revision,
-          text: doneText(updated, delivery, running.sessionId),
+          text: doneText(updated, finalDelivery, running.sessionId),
         });
       } catch (error: unknown) {
         const cancelled = controller.signal.aborted;
-        const reason = error instanceof Error ? error.message : String(error);
+        const reason = sanitizeErrorText(errorText(error), options.blueprintsRoot);
         writeBuildSession(options.sessionsRoot, {
           ...running,
           state: cancelled ? 'cancelled' : 'failed',
@@ -262,10 +304,10 @@ export function createArchitecture(options: ArchitectureOptions): Architecture {
 }
 
 /** 交付成功的事件正文：尺寸、方块数、标签、可复用标记和目录。 */
-function doneText(meta: BlueprintMeta, delivery: BuildDelivery, sessionId: string): string {
+function doneText(meta: Blueprint, delivery: BuildDelivery, sessionId: string): string {
   const { x, y, z } = delivery.size;
   const tags = delivery.tags.length === 0 ? '' : ` · ${delivery.tags.join(',')}`;
-  const reusable = delivery.reusable ? ' · 可复用' : '';
+  const reusable = isBlueprintReusable(meta) ? ' · 可复用' : '';
   return (
     `设计完成：会话 ${sessionId} revision ${delivery.revision} ${x}x${y}x${z} · ${delivery.blocks} 格${tags}${reusable}\n` +
     `${delivery.summary}\n` +

@@ -200,8 +200,14 @@ export function createMcBuild(options: McBuildOptions) {
      *
      * `--mc` 由调用方给；返回的文件路径是绝对路径（mc-build 把 `-o` 解析成绝对路径）。
      */
-    async build(script: string, out: string, opts: { mc: string; cwd: string }): Promise<BuildOutcome> {
-      const result = await run(['build', script, '-o', out, '--mc', opts.mc, '--json'], opts.cwd, timeoutMs);
+    async build(
+      script: string,
+      out: string,
+      opts: { mc: string; cwd: string; importRoot?: string },
+    ): Promise<BuildOutcome> {
+      const argv = ['build', script, '-o', out, '--mc', opts.mc, '--json'];
+      if (opts.importRoot != null) argv.push('--import-root', opts.importRoot);
+      const result = await run(argv, opts.cwd, timeoutMs);
       if (result.code !== 0) {
         return { ok: false, code: result.code, stdout: result.stdout, stderr: result.stderr };
       }

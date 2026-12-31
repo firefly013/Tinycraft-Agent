@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 
 import { reviewBuild } from '../src/agent/build_review.ts';
 import type { BuildReviewDeps } from '../src/agent/build_review.ts';
@@ -118,6 +118,53 @@ test('审稿报告列出六视图标签并始终直接附带图片', async () =>
     assert.equal(result.images?.length, 6);
     assert.equal(result.images?.[0].mimeType, 'image/png');
     assert.equal(Buffer.from(result.images?.[0].data ?? '', 'base64').toString(), 'png-main');
+  } finally {
+    rmSync(env.base, { recursive: true, force: true });
+  }
+});
+
+test('审稿重新编译传入 importRoot 为构建工作区根目录', async () => {
+  const env = fixture();
+  try {
+    const seenOpts: { mc: string; cwd: string; importRoot?: string }[] = [];
+    const mcBuild: McBuild = {
+      ...env.mcBuild,
+      build: async (script, out, opts) => {
+        seenOpts.push(opts);
+        return env.mcBuild.build(script, out, opts);
+      },
+    };
+    const result = await review(env, { mcBuild });
+    assert.doesNotMatch(result.text, /审稿失败/);
+    assert.equal(seenOpts.length, 1);
+    assert.equal(seenOpts[0]?.mc, '1.21.4');
+    assert.equal(seenOpts[0]?.cwd, env.blueprint.dir);
+    assert.equal(seenOpts[0]?.importRoot, env.base, 'blueprintsRoot 的父目录即工作区构建根');
+    assert.ok(seenOpts[0]?.importRoot != null && isAbsolute(seenOpts[0].importRoot), 'importRoot 必须是绝对路径');
+  } finally {
+    rmSync(env.base, { recursive: true, force: true });
+  }
+});
+
+test('审稿：blueprintsRoot 为相对路径时仍向 build 传入绝对 importRoot', async () => {
+  const env = fixture();
+  try {
+    const seenOpts: { mc: string; cwd: string; importRoot?: string }[] = [];
+    const mcBuild: McBuild = {
+      ...env.mcBuild,
+      build: async (script, out, opts) => {
+        seenOpts.push(opts);
+        return env.mcBuild.build(script, out, opts);
+      },
+    };
+    const relativeRoot = relative(process.cwd(), env.blueprintsRoot);
+    const result = await review(env, { blueprintsRoot: relativeRoot, mcBuild });
+    assert.doesNotMatch(result.text, /审稿失败/);
+    assert.equal(seenOpts.length, 1);
+    const importRoot = seenOpts[0]?.importRoot;
+    assert.ok(importRoot != null && isAbsolute(importRoot), 'importRoot 必须是绝对路径');
+    assert.equal(importRoot, resolve(dirname(relativeRoot)), 'importRoot 应为相对根父目录 resolve 后的绝对路径');
+    assert.equal(importRoot, env.base);
   } finally {
     rmSync(env.base, { recursive: true, force: true });
   }

@@ -2,7 +2,7 @@
  * 所有模型可见的提示词，集中在这一个文件。
  *
  * 想改机器人的行为、语气、工具说明，只改这里，不用翻别的文件。
- * 修改范围：系统提示词、初始消息、22 个核心工具（18 动作 + 4 本地/查询；配置建筑后另有 8 个）及其参数描述。
+ * 修改范围：系统提示词、初始消息、22 个核心工具（18 动作 + 4 本地/查询；配置建筑后另有 9 个）及其参数描述。
  *
  * 运行期回执（"身体正忙"、"没走到"、事件文本）不在这里——那些是行为的
  * 一部分，和逻辑强耦合，改它们等于改代码。
@@ -391,9 +391,18 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   ListBlueprints: {
-    description: '列出建筑会话：sessionId、蓝图、revision、状态与摘要。',
+    description: '搜索建筑蓝图（含历史成品与可复用组件），可按条件过滤；拿到 blueprintId 后可直接 BuildAt 施工。',
     params: {
-      query: '可选；按 id/brief/tag 文本过滤',
+      query: '可选；按 sessionId/blueprintId/brief/tags 文本过滤（不区分大小写）',
+      tag: '可选；精确标签过滤',
+      reusable: '可选；true 只看可复用（组件库），false 只看不可复用',
+    },
+  },
+  MarkReusable: {
+    description: '声明或取消蓝图可复用并同步组件库；声明需已有 plan.schem，会话运行中不能改。',
+    params: {
+      blueprint: '蓝图 id',
+      reusable: '可选；默认 true 声明可复用，false 取消并移出组件库',
     },
   },
   BuildAt: {

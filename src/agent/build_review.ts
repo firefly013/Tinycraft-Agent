@@ -3,7 +3,7 @@
  * 主模型不修改脚本；不满意时通过 SendToSubagent 打回。
  */
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { resolve, sep } from 'node:path';
+import { dirname, resolve, sep } from 'node:path';
 import type { BuildJson, McBuild } from '../body/mcbuild.ts';
 import type { ToolImage, ToolOutcome } from '../shared/tools.ts';
 import { loadImageAttachments, runMcBuildWithImages } from './build_images.ts';
@@ -135,7 +135,11 @@ export async function reviewBuild(deps: BuildReviewDeps): Promise<ToolOutcome> {
     previewOuts = checked.outputs;
   }
 
-  const built = await deps.mcBuild.build('script.js', 'plan.schem', { mc, cwd: dir });
+  const built = await deps.mcBuild.build('script.js', 'plan.schem', {
+    mc,
+    cwd: dir,
+    importRoot: resolve(dirname(deps.blueprintsRoot)),
+  });
   if (!built.ok) {
     return { text: `审稿失败：编译退出码 ${built.code}\n${built.stderr || built.stdout}`, images: [] };
   }
