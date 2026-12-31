@@ -225,6 +225,7 @@ export class TestWorld implements WorldLike {
   private readonly ultraWarmFlag: boolean
   private readonly border: WorldBorderLike
   private readonly unloadedChunks: boolean
+  private revisionValue = 0
 
   constructor (opts: TestWorldOptions = {}) {
     this.minY = opts.minY ?? -64
@@ -234,9 +235,14 @@ export class TestWorld implements WorldLike {
     this.unloadedChunks = opts.unloadedChunks ?? false
   }
 
+  get revision (): number {
+    return this.revisionValue
+  }
+
   set (x: number, y: number, z: number, state: BlockState | string, props?: Record<string, string | number | boolean>): this {
     const s = typeof state === 'string' ? BlockState.fromName(state, props) : state
     this.states.set(`${x},${y},${z}`, s)
+    this.revisionValue++
     return this
   }
 

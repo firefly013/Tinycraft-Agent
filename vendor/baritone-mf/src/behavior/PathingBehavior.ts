@@ -351,7 +351,8 @@ class WorkerSearch implements InProgressSearch {
   constructor (
     private readonly worker: PathWorkerSearchLike,
     private readonly goal: Goal,
-    private readonly start: BetterBlockPos
+    private readonly start: BetterBlockPos,
+    readonly epoch: number
   ) {}
 
   getGoal (): Goal {
@@ -425,12 +426,29 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   private calcTimedOutLastTickValue = false
   private pendingCalcTimeout = false
   private lastCalcFailureReasonValue: PathFailureReason | null = null
+  private lastCalcErrorValue: string | null = null
+  private lastCalcFailureEpochValue = 0
+
+  /**
+   * Monotonic goal-session epoch. Advances whenever a new goal/search session begins
+   * (CustomGoalProcess#setGoal/setGoalAndPath/path, direct search requests for a new goal) and
+   * on explicit cancellation. Continuation/plan-ahead searches and automatic timeout retries of
+   * an in-flight goal reuse the current epoch. Outcomes from searches whose epoch no longer
+   * matches are dropped; failures record this epoch so old queued CALC_FAILED events and
+   * residual failure state can never be attributed to a newer goal/search.
+   */
+  private goalEpochValue = 0
+  /**
+   * True after CustomGoalProcess synchronously began a session (beginGoalSession): the next
+   * actual search start belongs to that epoch instead of starting yet another one.
+   */
+  private goalEpochPrepared = false
 
   private inProgress: WorkerSearch | null = null
 
   private expectedSegmentStart: BetterBlockPos | null = null
 
-  private readonly toDispatch: PathEvent[] = []
+  private toDispatch: Array<{ event: PathEvent; epoch: number }> = []
 
   private readonly injectedWorker: PathWorkerSearchLike | null
 
@@ -470,23 +488,86 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   }
 
   private queuePathEvent (event: PathEvent): void {
-    this.toDispatch.push(event)
+    this.toDispatch.push({ event, epoch: this.goalEpochValue })
   }
 
   private dispatchEvents (): void {
     const curr = this.toDispatch.splice(0, this.toDispatch.length)
-    this.calcFailedLastTickValue = curr.includes(PathEvent.CALC_FAILED)
-    this.calcTimedOutLastTickValue = this.pendingCalcTimeout
-    this.pendingCalcTimeout = false
-    for (const event of curr) {
+    const epochAtDispatch = this.goalEpochValue
+    let calcFailed = false
+    for (const { event, epoch } of curr) {
+      // A failure event from a superseded session must not influence or be delivered to listeners
+      // of the newer session (PathEvent carries no payload; epoch ownership is queried via
+      // getLastCalcFailureEpoch()).
+      if (
+        (event === PathEvent.CALC_FAILED || event === PathEvent.NEXT_CALC_FAILED) &&
+        epoch !== this.goalEpochValue
+      ) {
+        continue
+      }
+      if (event === PathEvent.CALC_FAILED) {
+        calcFailed = true
+      }
       this.baritone.getGameEventHandler().onPathEvent?.(event)
     }
+    // A listener may have started a new goal/session while handling an event; never clobber the
+    // freshly cleared state of that newer epoch.
+    if (this.goalEpochValue === epochAtDispatch) {
+      this.calcFailedLastTickValue = calcFailed
+      this.calcTimedOutLastTickValue = this.pendingCalcTimeout
+      this.pendingCalcTimeout = false
+    }
+  }
+
+  /**
+   * Advance the goal/search session epoch and clear all failure/timeout/error state from the
+   * previous session, including queued failure events that have not been dispatched yet.
+   */
+  private resetGoalSessionState (): number {
+    this.goalEpochValue++
+    this.goalEpochPrepared = false
+    this.clearCalcFailureState()
+    this.purgeStaleFailureEvents()
+    return this.goalEpochValue
+  }
+
+  /**
+   * Begin a new goal/path session on behalf of CustomGoalProcess (synchronous with the caller's
+   * setGoal/setGoalAndPath/path call). The next search started for this goal reuses this epoch
+   * instead of bumping it again. Any in-flight search from the previous session is cancelled and
+   * dropped so its late outcome cannot be mistaken for the new session.
+   */
+  beginGoalSession (): number {
+    const epoch = this.resetGoalSessionState()
+    this.goalEpochPrepared = true
+    if (this.inProgress !== null) {
+      this.inProgress.cancel()
+      this.inProgress = null
+    }
+    return epoch
+  }
+
+  private clearCalcFailureState (): void {
+    this.lastCalcFailureReasonValue = null
+    this.lastCalcErrorValue = null
+    this.lastCalcFailureEpochValue = 0
+    this.calcFailedLastTickValue = false
+    this.calcTimedOutLastTickValue = false
+    this.pendingCalcTimeout = false
+  }
+
+  private purgeStaleFailureEvents (): void {
+    this.toDispatch = this.toDispatch.filter(({ event, epoch }) =>
+      (event !== PathEvent.CALC_FAILED && event !== PathEvent.NEXT_CALC_FAILED) ||
+      epoch === this.goalEpochValue
+    )
   }
 
   override onTick (event: TickEvent): void {
     setGoalSettings(this.baritone.settings())
     this.dispatchEvents()
     if (event.getType() === TickType.OUT) {
+      this.resetGoalSessionState()
       this.secretInternalSegmentCancel()
       this.controlManager().cancelEverything()
       return
@@ -595,7 +676,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       }
       // we aren't calculating
       this.queuePathEvent(PathEvent.CALC_STARTED)
-      this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.requireContext())
+      this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.requireContext(), false)
       return
     }
     // at this point, we know current is in progress
@@ -635,7 +716,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       // if we actually included current, it wouldn't start planning ahead until the last movement was done, if the last movement took more than 7.5 seconds on its own
       this.baritone.logDebug('Path almost over. Planning ahead...')
       this.queuePathEvent(PathEvent.NEXT_SEGMENT_CALC_STARTED)
-      this.findPathInNewThread(dest, false, this.requireContext())
+      this.findPathInNewThread(dest, false, this.requireContext(), false)
     }
   }
 
@@ -644,6 +725,12 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   }
 
   secretInternalSetGoalAndPath (command: PathingCommand): boolean {
+    // An automatic retry of the same goal after a non-terminal timeout stays in the same goal
+    // session epoch (a caller that captured getGoalEpoch() after setGoalAndPath() keeps matching
+    // later failures of that goto); every new goal/direct search request starts a new epoch.
+    const isTimeoutRetry = !this.goalEpochPrepared &&
+      this.goal !== null && this.goal === command.goal &&
+      this.lastCalcFailureReasonValue === 'timeout'
     this.secretInternalSetGoal(command.goal)
     if (command instanceof PathingCommandContext) {
       this.context = command.desiredCalcContext
@@ -651,10 +738,12 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       this.context = new CalculationContext(this.baritone, true)
     }
     if (this.goal === null) {
+      this.goalEpochPrepared = false
       return false
     }
     const feet = this.ctx.playerFeet()
     if (goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world())) {
+      this.goalEpochPrepared = false
       return false
     }
     if (this.current !== null) {
@@ -664,7 +753,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       return false
     }
     this.queuePathEvent(PathEvent.CALC_STARTED)
-    this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.context)
+    this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.context, !isTimeoutRetry)
     return true
   }
 
@@ -728,6 +817,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   }
 
   cancelEverything (): boolean {
+    this.resetGoalSessionState()
     const doIt = this.isSafeToCancel()
     if (doIt) {
       this.secretInternalSegmentCancel()
@@ -741,11 +831,31 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   }
 
   /**
-   * Why the last failed search stopped: 'exhausted' (proven no path) or 'timeout' (search
-   * deadline; non-terminal and retryable). Null after a successful search or before any failure.
+   * Why the last failed search stopped: 'exhausted' (proven no path), 'timeout' (search
+   * deadline; non-terminal and retryable) or 'exception' (engine/worker error or malformed
+   * result). Null after a successful search, before any failure, or after a new session reset.
    */
   getLastCalcFailureReason (): PathFailureReason | null {
     return this.lastCalcFailureReasonValue
+  }
+
+  /** Error text for a search failure with reason 'exception'; null otherwise / after reset. */
+  getLastCalcError (): string | null {
+    return this.lastCalcErrorValue
+  }
+
+  /** Current monotonic goal/search session epoch (starts at 0; first session is 1). */
+  getGoalEpoch (): number {
+    return this.goalEpochValue
+  }
+
+  /**
+   * Epoch of the last recorded calc failure (exhausted/timeout/exception); 0 when no failure is
+   * recorded. A failure is attributed only to the search that ran in that epoch; starting a new
+   * goal/search or cancelling clears it to 0.
+   */
+  getLastCalcFailureEpoch (): number {
+    return this.lastCalcFailureEpochValue
   }
 
   /** True after a search timed out, until the next tick's event dispatch consumes it. */
@@ -883,7 +993,12 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
    * Start an asynchronous path search in the path worker to target blockpos.
    * This must be called when inProgress is null.
    */
-  private findPathInNewThread (start: BetterBlockPos, talkAboutIt: boolean, context: CalculationContext): void {
+  private findPathInNewThread (
+    start: BetterBlockPos,
+    talkAboutIt: boolean,
+    context: CalculationContext,
+    newSession: boolean = true
+  ): void {
     if (this.inProgress !== null) {
       throw new Error('Already doing it')
     }
@@ -892,6 +1007,18 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       this.baritone.logDebug('no goal')
       return
     }
+    // Every new goal/search session request advances the epoch and clears stale failure state.
+    // CustomGoalProcess#beginGoalSession already advanced it synchronously (so the epoch observed
+    // right after setGoalAndPath() matches this search); direct search requests advance it here.
+    // Continuation/plan-ahead searches and automatic timeout retries of an in-flight goal reuse
+    // the goal-session epoch so a caller that captured it after setGoalAndPath() keeps matching
+    // subsequent failures of that goto.
+    if (this.goalEpochPrepared) {
+      this.goalEpochPrepared = false
+    } else if (newSession) {
+      this.resetGoalSessionState()
+    }
+    this.clearCalcFailureState()
     const settings = this.baritone.settings()
     const primaryTimeout = this.current === null
       ? settings.primaryTimeoutMS.value
@@ -935,8 +1062,9 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     const snapshot = buildCalculationContextSnapshot(this.baritone, borderSnapshot, context)
     const avoidance = buildAvoidanceSnapshot(this.baritone)
 
+    this.goalEpochPrepared = false
     const worker = this.resolveWorker()
-    const search = new WorkerSearch(worker, transformed, new BetterBlockPos(start))
+    const search = new WorkerSearch(worker, transformed, new BetterBlockPos(start), this.goalEpochValue)
     const request: PathSearchRequest = {
       start: { x: start.x, y: start.y, z: start.z },
       realStart: { x: realStart.x, y: realStart.y, z: realStart.z },
@@ -980,7 +1108,6 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
           return
         }
         const message = error instanceof Error ? error.message : String(error)
-        console.error('Pathing exception: ' + message)
         if (error instanceof Error && error.stack !== undefined) {
           console.error(error.stack)
         }
@@ -995,6 +1122,24 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     )
   }
 
+  private recordCalcSuccess (): void {
+    this.lastCalcFailureReasonValue = null
+    this.lastCalcErrorValue = null
+    this.lastCalcFailureEpochValue = 0
+    this.pendingCalcTimeout = false
+  }
+
+  private recordCalcFailure (reason: PathFailureReason, errorText: string | null): void {
+    this.lastCalcFailureReasonValue = reason
+    this.lastCalcErrorValue = reason === 'exception' ? errorText : null
+    this.lastCalcFailureEpochValue = this.goalEpochValue
+    if (reason === 'timeout') {
+      this.pendingCalcTimeout = true
+    } else {
+      this.pendingCalcTimeout = false
+    }
+  }
+
   private handleSearchOutcome (
     search: WorkerSearch,
     start: BetterBlockPos,
@@ -1007,10 +1152,17 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       // Cancelled through forceCancel (which clears inProgress) or superseded by a new worker.
       return
     }
+    if (search.epoch !== this.goalEpochValue) {
+      // Superseded by a new goal/search session. Drop the result without recording failure or
+      // emitting events, and clear inProgress so the new session can start its own search.
+      this.inProgress = null
+      return
+    }
     withGoalSettings(this.baritone.settings(), () => {
       let executor: PathExecutor | null = null
       let resultType: PathCalculationResultType
       let failureReason: PathFailureReason | null = null
+      let failureError: string | null = null
       try {
         if (outcome.status === 'success') {
           if (outcome.positions === null || outcome.steps === null) {
@@ -1028,15 +1180,23 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
         } else if (outcome.status === 'cancelled') {
           resultType = PathCalculationResultType.CANCELLATION
         } else {
-          console.error('Pathing exception: ' + (outcome.error ?? 'unknown error'))
+          const message = outcome.error !== undefined && outcome.error !== ''
+            ? outcome.error
+            : 'unknown path calculation error'
+          console.error('Pathing exception: ' + message)
           resultType = PathCalculationResultType.EXCEPTION
+          failureReason = 'exception'
+          failureError = message
         }
       } catch (error) {
-        console.error('Pathing exception: ' + String(error))
+        const message = error instanceof Error ? error.message : String(error)
+        console.error('Pathing exception: ' + message)
         if (error instanceof Error && error.stack !== undefined) {
           console.error(error.stack)
         }
         resultType = PathCalculationResultType.EXCEPTION
+        failureReason = 'exception'
+        failureError = message
         executor = null
       }
 
@@ -1045,20 +1205,19 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
           if (positionsContain(executor.getPath().positions(), this.expectedSegmentStart)) {
             this.queuePathEvent(PathEvent.CALC_FINISHED_NOW_EXECUTING)
             this.current = executor
-            this.lastCalcFailureReasonValue = null
+            this.recordCalcSuccess()
             this.resetEstimatedTicksToGoal(start)
           } else {
             this.baritone.logDebug('Warning: discarding orphan path segment with incorrect start')
           }
-        } else if (resultType !== PathCalculationResultType.CANCELLATION && resultType !== PathCalculationResultType.EXCEPTION) {
-          // don't dispatch CALC_FAILED on cancellation or exception (upstream PathingBehavior.java).
-          // CALC_FAILED means the search space was exhausted (proven no path); a timeout is
-          // non-terminal and exposed through getLastCalcFailureReason()/calcTimedOutLastTick().
+        } else if (resultType !== PathCalculationResultType.CANCELLATION) {
+          // exhausted and exception are terminal: dispatch CALC_FAILED so CustomGoalProcess stops
+          // (onLostControl) instead of retrying the same failing worker/result every tick.
+          // A timeout is non-terminal: expose it through getLastCalcFailureReason()/epoch and
+          // calcTimedOutLastTick() without dispatching CALC_FAILED.
           const reason = failureReason ?? 'exhausted'
-          this.lastCalcFailureReasonValue = reason
-          if (reason === 'timeout') {
-            this.pendingCalcTimeout = true
-          } else {
+          this.recordCalcFailure(reason, failureError)
+          if (reason !== 'timeout') {
             this.queuePathEvent(PathEvent.CALC_FAILED)
           }
         }
@@ -1068,11 +1227,16 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
             if (executor.getPath().getSrc().equals(this.current.getPath().getDest())) {
               this.queuePathEvent(PathEvent.NEXT_SEGMENT_CALC_FINISHED)
               this.next = executor
+              this.recordCalcSuccess()
             } else {
               this.baritone.logDebug('Warning: discarding orphan next segment with incorrect start')
             }
-          } else if (failureReason !== 'timeout') {
-            this.queuePathEvent(PathEvent.NEXT_CALC_FAILED)
+          } else if (resultType !== PathCalculationResultType.CANCELLATION) {
+            const reason = failureReason ?? 'exhausted'
+            this.recordCalcFailure(reason, failureError)
+            if (reason !== 'timeout') {
+              this.queuePathEvent(PathEvent.NEXT_CALC_FAILED)
+            }
           }
         } else {
           // no point in throwing an exception here, and it gets it stuck with inProgress being not null

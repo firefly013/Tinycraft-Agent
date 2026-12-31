@@ -139,6 +139,7 @@ describe('Baritone core + command execution', () => {
     h.baritone.getCommandManager().execute('goto 1 100 0')
     h.bot.emit('physicsTick')
     expect(h.worker.requests).toHaveLength(1)
+    const timedOutEpoch = h.baritone.getPathingBehavior().getGoalEpoch()
 
     h.worker.resolve(0, {
       status: 'failure',
@@ -149,12 +150,104 @@ describe('Baritone core + command execution', () => {
     })
     await flush()
     expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBe('timeout')
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureEpoch()).toBe(timedOutEpoch)
+    expect(h.baritone.getPathingBehavior().calcTimedOutLastTick()).toBe(true)
 
     h.bot.emit('physicsTick')
     expect(h.events).not.toContain(PathEvent.CALC_FAILED)
     expect(h.baritone.getCustomGoalProcess().isActive()).toBe(true)
     expect(h.baritone.getPathingBehavior().getGoal()?.toString()).toBe('GoalBlock{x=1,y=100,z=0}')
     expect(h.worker.requests).toHaveLength(2)
+    // The automatic retry starts a fresh search within the same goal-session epoch: previous
+    // timeout state was cleared but the epoch captured for this goto stays valid.
+    expect(h.baritone.getPathingBehavior().getGoalEpoch()).toBe(timedOutEpoch)
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBeNull()
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureEpoch()).toBe(0)
+    await flush()
+  })
+
+  it('stops the goal process on a worker exception and does not retry the failing search every tick', async () => {
+    const h = setup()
+    h.baritone.getCommandManager().execute('goto 1 100 0')
+    h.bot.emit('physicsTick')
+    expect(h.worker.requests).toHaveLength(1)
+    const epoch = h.baritone.getPathingBehavior().getGoalEpoch()
+
+    h.worker.resolve(0, {
+      status: 'exception',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 0,
+      error: 'worker exploded'
+    })
+    await flush()
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBe('exception')
+    expect(h.baritone.getPathingBehavior().getLastCalcError()).toBe('worker exploded')
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureEpoch()).toBe(epoch)
+
+    h.bot.emit('physicsTick')
+    expect(h.events).toContain(PathEvent.CALC_FAILED)
+    expect(h.events).toContain(PathEvent.CANCELED)
+    expect(h.baritone.getCustomGoalProcess().isActive()).toBe(false)
+    expect(h.baritone.getPathingBehavior().getGoal()).toBeNull()
+    expect(h.baritone.getPathingBehavior().getCurrent()).toBeNull()
+
+    // The goal process lost control: further ticks must not start a fresh search for the same goal.
+    const requestsAfter = h.worker.requests.length
+    h.bot.emit('physicsTick')
+    h.bot.emit('physicsTick')
+    expect(h.worker.requests).toHaveLength(requestsAfter)
+    await flush()
+  })
+
+  it('starts a new goto immediately after an old failure without inheriting queued CALC_FAILED or failure state', async () => {
+    const h = setup()
+    h.baritone.getCommandManager().execute('goto 1 100 0')
+    h.bot.emit('physicsTick')
+    expect(h.worker.requests).toHaveLength(1)
+    const oldEpoch = h.baritone.getPathingBehavior().getGoalEpoch()
+
+    h.worker.resolve(0, {
+      status: 'failure',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 4,
+      failureReason: 'exhausted'
+    })
+    await flush()
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBe('exhausted')
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureEpoch()).toBe(oldEpoch)
+
+    // New goto before the queued old CALC_FAILED is dispatched: epoch advances, stale failure
+    // state is cleared, and the old event is dropped.
+    h.baritone.getCommandManager().execute('goto 2 100 0')
+    const newEpoch = h.baritone.getPathingBehavior().getGoalEpoch()
+    expect(newEpoch).toBeGreaterThan(oldEpoch)
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBeNull()
+    expect(h.baritone.getPathingBehavior().getLastCalcError()).toBeNull()
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureEpoch()).toBe(0)
+    expect(h.baritone.getPathingBehavior().calcFailedLastTick()).toBe(false)
+
+    h.bot.emit('physicsTick')
+    expect(h.events).not.toContain(PathEvent.CALC_FAILED)
+    expect(h.baritone.getCustomGoalProcess().isActive()).toBe(true)
+    expect(h.baritone.getCustomGoalProcess().getGoal()?.toString()).toBe('GoalBlock{x=2,y=100,z=0}')
+    expect(h.worker.requests).toHaveLength(2)
+
+    // A failure of the new search is attributed to the new epoch and does stop the process.
+    h.worker.resolve(1, {
+      status: 'failure',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 4,
+      failureReason: 'exhausted'
+    })
+    await flush()
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBe('exhausted')
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureEpoch()).toBe(newEpoch)
+    h.bot.emit('physicsTick')
+    expect(h.events).toContain(PathEvent.CALC_FAILED)
+    expect(h.baritone.getCustomGoalProcess().isActive()).toBe(false)
     await flush()
   })
 

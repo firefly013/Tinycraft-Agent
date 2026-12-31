@@ -80,8 +80,67 @@ export function isBoundedTimeout(error: unknown): boolean {
   return (error as Record<symbol, unknown> | null | undefined)?.[BOUNDED_TIMEOUT] === true;
 }
 
+/** Navigator 掉血中止错误（name='HealthDrop'，起止血量在 message/属性里）。调用方必须按中止处理，不得当普通走不到降级继续。 */
+export function isHealthDrop(error: unknown): boolean {
+  return error instanceof Error && error.name === 'HealthDrop';
+}
+
+/** 取消/停止导致的中止错误（Navigator.stop() 或 signal abort 以 'aborted' 拒绝）。 */
+export function isAbortedError(error: unknown): boolean {
+  return error instanceof Error && (error.message === 'aborted' || error.name === 'AbortError');
+}
+
+/** 寻路引擎证明目标不可达（NoPath）。 */
+export function isNoPathError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  if (error.name === 'NoPath') return true;
+  return /NoPath|No path/i.test(error.message);
+}
+
+/** 寻路引擎未就绪/不可用（fail-closed）。 */
+export function isNavigationUnavailable(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  return error.name === 'NavigationUnavailable' || error.message.startsWith('寻路不可用');
+}
+
+/** Node 定时器可接受的最大延时（2^31-1 ms）；更大的有限值与 Infinity 需要分段/不设。 */
+const MAX_TIMER_DELAY_MS = 2_147_483_647;
+
 /**
- * 超时不只是"不再等"：到点必须 abort 底层操作（stopDigging / pathfinder.stop），
+ * 安排一个延时；返回取消函数。
+ * - Infinity：不设超时（不创建定时器）；
+ * - 超过 2^31-1 ms 的有限值：分段续排，不会像原生 setTimeout 那样被 Node 溢出成 1ms；
+ * - NaN/非正数：按立即到期异步触发（调用方仍应先做参数校验）。
+ */
+export function scheduleTimeout(delayMs: number, fn: () => void): () => void {
+  if (delayMs === Number.POSITIVE_INFINITY) return () => {};
+  if (typeof delayMs !== 'number' || Number.isNaN(delayMs) || delayMs <= 0) {
+    const immediate = setTimeout(fn, 0);
+    (immediate as { unref?: () => void }).unref?.();
+    return () => clearTimeout(immediate);
+  }
+  let cancelled = false;
+  let timer: NodeJS.Timeout | null = null;
+  const deadline = Date.now() + delayMs;
+  const arm = (): void => {
+    if (cancelled) return;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      fn();
+      return;
+    }
+    timer = setTimeout(arm, Math.min(remaining, MAX_TIMER_DELAY_MS));
+    (timer as { unref?: () => void }).unref?.();
+  };
+  arm();
+  return () => {
+    cancelled = true;
+    if (timer != null) clearTimeout(timer);
+  };
+}
+
+/**
+ * 超时不只是"不再等"：到点必须 abort 底层操作（stopDigging / Navigator.stop），
  * 否则回执已经返回、锁已经释放，身体却还在动。
  *
  * 三条拒绝路径：超时（带 bounded-timeout 标记）、取消（'aborted'）、底层错误（原样透传）。
@@ -95,12 +154,12 @@ export function bounded<T>(
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     let settled = false;
-    let timer: NodeJS.Timeout | null = null;
+    let cancelTimer: (() => void) | null = null;
     const onOuter = (): void => {
       stop(new Error('aborted'));
     };
     const cleanup = (): void => {
-      if (timer != null) clearTimeout(timer);
+      cancelTimer?.();
       context.signal.removeEventListener('abort', onOuter);
     };
     const finish = (fn: () => void): void => {
@@ -121,12 +180,11 @@ export function bounded<T>(
       stop(new Error('aborted'));
       return;
     }
-    timer = setTimeout(() => {
+    cancelTimer = scheduleTimeout(timeoutMs, function fire() {
       const error = new Error(timeoutText);
       (error as unknown as Record<symbol, unknown>)[BOUNDED_TIMEOUT] = true;
       stop(error);
-    }, timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
+    });
     context.signal.addEventListener('abort', onOuter, { once: true });
     work.then(
       (value) => finish(() => resolve(value)),
@@ -138,7 +196,7 @@ export function bounded<T>(
 /**
  * 把一段可能立刻返回、也可能跑很久的操作接到取消信号上。
  *
- * 取消时先调 `onAbort`（停掉底层动作，比如 `stopDigging` / `pathfinder.stop`），
+ * 取消时先调 `onAbort`（停掉底层动作，比如 `stopDigging` / `Navigator.stop`），
  * 再以 `aborted` 拒绝——否则回执已经返回、锁已经释放，身体却还在动。
  */
 export function withAbort<T>(work: Promise<T>, signal: AbortSignal, onAbort?: () => void): Promise<T> {

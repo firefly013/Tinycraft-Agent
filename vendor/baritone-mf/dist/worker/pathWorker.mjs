@@ -8036,7 +8036,14 @@ var CalculationContext = class _CalculationContext {
     this.waterWalkSpeed = waterSpeed;
     this.waterPathCost = settings.waterPathCost.value;
     this.breakGuard = baritone.getBreakGuard?.() ?? getRegisteredBreakGuard();
+    const worldRevision = () => {
+      const revision = world.revision;
+      return typeof revision === "number" ? revision : 0;
+    };
     this.breakGuardWorld = {
+      get revision() {
+        return worldRevision();
+      },
       getBlockState: (x, y, z) => world.getState(x, y, z),
       isLoaded: (x, z) => world.isLoaded(x, z)
     };
@@ -9779,20 +9786,28 @@ var WorldMirror = class {
   minY;
   height;
   chunks = /* @__PURE__ */ new Map();
+  revisionValue = 0;
   constructor(minY, height) {
     this.minY = minY;
     this.height = height;
+  }
+  /** Monotonic revision of the mirrored loaded-chunk block states (BreakGuardWorld.revision). */
+  get revision() {
+    return this.revisionValue;
   }
   get loadedChunkCount() {
     return this.chunks.size;
   }
   applyChunkLoad(message) {
     this.chunks.set(chunkKey(message.chunkX, message.chunkZ), message);
+    this.revisionValue++;
   }
   applyChunkUnload(message) {
     this.chunks.delete(chunkKey(message.chunkX, message.chunkZ));
+    this.revisionValue++;
   }
   applyBlockUpdate(message) {
+    this.revisionValue++;
     const chunk = this.chunks.get(chunkKey(message.x >> 4, message.z >> 4));
     if (chunk === void 0) {
       return;
@@ -10510,8 +10525,13 @@ var MirrorCachedRegion = class {
 var MirrorCachedWorld = class {
   regions = /* @__PURE__ */ new Map();
   dimension;
+  revisionValue = 0;
   constructor(dimension) {
     this.dimension = dimension;
+  }
+  /** Monotonic revision of the cached-chunk mirror contents (included in BreakGuardWorld.revision). */
+  get revision() {
+    return this.revisionValue;
   }
   getDimension() {
     return this.dimension;
@@ -10539,12 +10559,15 @@ var MirrorCachedWorld = class {
   }
   putChunk(message) {
     this.regionFor(message.x, message.z).putChunk(message);
+    this.revisionValue++;
   }
   /** Used by the scan worker when loading an uncached region from disk off the main thread. */
   putCachedChunk(chunk) {
     this.regionFor(chunk.x, chunk.z).putCachedChunk(chunk);
+    this.revisionValue++;
   }
   evictChunk(chunkX, chunkZ) {
+    this.revisionValue++;
     const regionX = chunkX >> 5;
     const regionZ = chunkZ >> 5;
     const key = `${regionX},${regionZ}`;
@@ -10558,6 +10581,7 @@ var MirrorCachedWorld = class {
     }
   }
   evictRegion(regionX, regionZ) {
+    this.revisionValue++;
     const key = `${regionX},${regionZ}`;
     this.regions.delete(key);
   }
@@ -10823,14 +10847,23 @@ var WorkerWorld = class {
   minY;
   height;
   mirror;
+  cachedWorld;
   border;
   dimension;
-  constructor(mirror, border, dimension) {
+  constructor(mirror, border, dimension, cachedWorld = null) {
     this.mirror = mirror;
+    this.cachedWorld = cachedWorld;
     this.minY = mirror.minY;
     this.height = mirror.height;
     this.border = border;
     this.dimension = dimension;
+  }
+  /**
+   * Combined monotonic revision of the loaded mirror and cached-chunk mirror; advances whenever
+   * either view may have changed so BreakGuardWorld caches invalidate on chunk/block/cache updates.
+   */
+  get revision() {
+    return this.mirror.revision + (this.cachedWorld?.revision ?? 0);
   }
   getState(x, y, z) {
     return this.mirror.getState(x, y, z);
@@ -11034,7 +11067,7 @@ function createCalculationContext(input, state) {
     getMinZ: () => border.minZ,
     getMaxZ: () => border.maxZ
   };
-  const world = new WorkerWorld(state.mirror, worldBorder, input.dimension);
+  const world = new WorkerWorld(state.mirror, worldBorder, input.dimension, state.cachedWorld);
   const entities = (input.avoidance?.entities ?? []).map((entity) => new WorkerAvoidanceEntity(entity));
   const worldData = input.worldData ?? avoidanceWorldData(state, input.dimension, input.avoidance?.spawners ?? []);
   const player = new WorkerPlayer(snapshot.player);
@@ -13843,6 +13876,7 @@ if (port !== null) {
       settings: new Settings(),
       postMessage: (message) => port.postMessage(message)
     };
+    port.postMessage({ type: "ready" });
     handler = (message) => {
       const result = handleWorkerMessage(message, state);
       if (result !== null) {

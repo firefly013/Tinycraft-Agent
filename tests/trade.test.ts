@@ -1,10 +1,52 @@
 /** TradeWithPiglin：金装备/金锭/猪灵前置、单次交易、停手与续做。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { PathEvent } from 'baritone-mf';
 import { stopTradeWithPiglin, tradeWithPiglin } from '../src/body/trade.ts';
 import { ThreatTracker } from '../src/body/threat.ts';
+import { createFakeNavigatorFixture, type FakeNavigatorFixture } from './navigator_fake.ts';
 
 const context = (): any => ({ signal: new AbortController().signal, checkpoint: () => {} });
+
+const FAR_FEET = { x: -1_000_000, y: 0, z: -1_000_000 };
+
+function goalPosition(goal: any): { x: number; y: number; z: number } {
+  const json = typeof goal?.toJSON === 'function' ? goal.toJSON() : goal;
+  return { x: json.x, y: json.y, z: json.z };
+}
+
+/**
+ * 给 fixture 装上可控的假导航到达：pickup 的每次 goto 由 handler 决定是否到达
+ * （返回 false 挂起；其它值把玩家脚部放到目标点并触发 AT_GOAL）。
+ * forceCancel 时脚部复位到远处，避免下一次 goto 被当成“已在目标内”。
+ */
+function installFakeGoto(fixture: FakeNavigatorFixture, onGoal?: (goal: any) => boolean | void): void {
+  const originalContext = fixture.baritone.getPlayerContext;
+  const originalForceCancel = fixture.pathingBehavior.forceCancel;
+  let feet = { ...FAR_FEET };
+  fixture.pathingBehavior.forceCancel = () => {
+    feet = { ...FAR_FEET };
+    originalForceCancel();
+  };
+  fixture.baritone.getPlayerContext = () => {
+    const ctx = originalContext();
+    return {
+      ...ctx,
+      playerFeet: () => ({ ...feet }),
+    };
+  };
+  const originalSetGoalAndPath = fixture.customGoalProcess.setGoalAndPath;
+  fixture.customGoalProcess.setGoalAndPath = (goal) => {
+    fixture.pathingBehavior.lastFailureReason = null;
+    fixture.pathingBehavior.calcTimedOut = false;
+    fixture.pathingBehavior.calcFailed = false;
+    originalSetGoalAndPath(goal);
+    if (goal == null) return;
+    if (onGoal != null && onGoal(goal) === false) return;
+    feet = goalPosition(goal);
+    fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+  };
+}
 
 function makeBot(options: {
   goldArmor?: boolean;
@@ -34,30 +76,33 @@ function makeBot(options: {
   }
   const metadataKeys = Array.from({ length: 17 }, (_, index) => `k${index}`);
   metadataKeys.push('baby');
+  const fixture = createFakeNavigatorFixture({ position: { x: 0, y: 64, z: 0 }, health: 20 });
+  const bot: any = fixture.bot;
   let nextDropId = 500;
-  const bot: any = {
-    health: 20,
-    registry: {
-      itemsByName: { gold_ingot: { id: 266 }, ender_pearl: { id: 381 }, golden_helmet: { id: 417 } },
-      entitiesByName: { piglin: { metadataKeys } },
-    },
-    inventory: { slots, items: () => slots.slice(5, 46).filter((item: any) => item != null) },
-    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
-    entities,
-    equip: async () => {},
-    activateEntity: async () => options.onBarter?.(bot),
-    waitForTicks: async () => {},
-    pathfinder: {
-      goto: async () => {
-        const key = Object.keys(bot.entities).find((id) => {
-          const entity = bot.entities[id];
-          return entity?.name === 'item' || entity?.name === 'Item';
-        });
-        if (key != null) delete bot.entities[key];
-      },
-      stop: () => {},
-    },
+  bot.entity.eyeHeight = 1.62;
+  bot.entities = entities;
+  bot.registry = {
+    itemsByName: { gold_ingot: { id: 266 }, ender_pearl: { id: 381 }, golden_helmet: { id: 417 } },
+    entitiesByName: { piglin: { metadataKeys } },
   };
+  bot.inventory = { slots, items: () => slots.slice(5, 46).filter((item: any) => item != null) };
+  bot.equip = async () => {};
+  bot.activateEntity = async () => options.onBarter?.(bot);
+  bot.waitForTicks = async () => {};
+  let pickupGotoHandler: ((goal: any) => boolean | void) | null = null;
+  const defaultPickupGoto = (): boolean => {
+    const key = Object.keys(bot.entities).find((id) => {
+      const entity = bot.entities[id];
+      return entity?.name === 'item' || entity?.name === 'Item';
+    });
+    if (key != null) delete bot.entities[key];
+    return true;
+  };
+  installFakeGoto(fixture, (goal) => (pickupGotoHandler != null ? pickupGotoHandler(goal) : defaultPickupGoto()));
+  bot.setPickupGoto = (handler: (goal: any) => boolean | void): void => {
+    pickupGotoHandler = handler;
+  };
+  bot.navigatorFixture = fixture;
   bot.addDrop = (position = { x: 1, y: 64, z: 0 }) => {
     const id = nextDropId++;
     bot.entities[String(id)] = { id, name: 'item', position };
@@ -210,8 +255,10 @@ test('交易续做：maxGold 是累计上限，续做不重复给满额', async 
   assert.equal(bot.inventory.slots[36]?.count, 2, '上限 8 次，已交易 5 次，只应再交易 3 次');
 });
 
-test('交易停手：回执带交易次数与目标', async () => {
-  const text = await stopTradeWithPiglin(makeBot({}), {
+test('交易停手：回执带交易次数与目标，并停掉底层 baritone 寻路与输入', async () => {
+  const bot = makeBot({});
+  const fixture = bot.navigatorFixture;
+  const text = await stopTradeWithPiglin(bot, {
     barters: 3,
     got: 1,
     target: 'ender_pearl',
@@ -219,6 +266,17 @@ test('交易停手：回执带交易次数与目标', async () => {
   assert.match(text, /已停手/);
   assert.match(text, /3 次/);
   assert.match(text, /ender_pearl/);
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1, '停手经 navigator.stop 触发 baritone forceCancel');
+  assert.ok(fixture.inputOverrideHandler.clearAllKeysCalls >= 1, '停手清掉引擎输入');
+  assert.ok(fixture.clearControlStatesCalls >= 1, '停手清掉身体控制状态');
+  assert.ok(fixture.stopDiggingCalls >= 1, '停手停止挖掘');
+});
+
+test('交易停手：没有 baritone 的 bot 也 null 安全', async () => {
+  const bot: any = { entity: { position: { x: 0, y: 64, z: 0 } } };
+  const text = await stopTradeWithPiglin(bot, { barters: 1, got: 0, target: 'ender_pearl' });
+  assert.match(text, /已停手/);
+  assert.match(text, /1 次/);
 });
 
 test('交易：自身或猪灵坐标不可读时不把它当可交易目标', async () => {
@@ -625,6 +683,7 @@ test('交易：端详等待 120 tick，掉落确认最多再等 10×4 tick；没
 
 test('交易：交易掉落走统一拾取，单次最多捡 4 件', async () => {
   let gotoCalls = 0;
+  const goals: any[] = [];
   const bot = makeBot({
     goldArmor: true,
     gold: 1,
@@ -635,15 +694,18 @@ test('交易：交易掉落走统一拾取，单次最多捡 4 件', async () =>
       }
     },
   });
-  bot.pathfinder.goto = async () => {
+  bot.setPickupGoto((goal: any) => {
     gotoCalls += 1;
+    goals.push(goal);
     const key = Object.keys(bot.entities).find((id) => bot.entities[id]?.name === 'item');
     if (key != null) delete bot.entities[key];
-  };
+    return true;
+  });
   const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 });
   assert.match(text, /金锭用完/);
   assert.equal(gotoCalls, 4, '单次拾取最多 4 件');
   assert.equal(Object.values(bot.entities).filter((entity: any) => entity?.name === 'item').length, 1);
+  assert.deepEqual(goals[0].toJSON(), { type: 'GoalNear', x: 1, y: 64, z: 0, range: 0.8 });
 });
 
 test('交易：掉落确认与拾取沿用 trade 自己的 8 格半径，9 格外掉落不算确认交易', async () => {
@@ -682,10 +744,11 @@ test('交易：某个掉落物坐标不可读时跳过它，继续在可读目�
   });
   bot.entities['50'] = { id: 50, name: 'item', position: { x: Number.NaN, y: 64, z: 0 } };
   bot.entities['51'] = { id: 51, name: 'item', position: { x: 1, y: 64, z: 0 } };
-  bot.pathfinder.goto = async () => {
+  bot.setPickupGoto(() => {
     pickupGotos += 1;
     delete bot.entities['51'];
-  };
+    return true;
+  });
   const text = await tradeWithPiglin(
     bot,
     { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
@@ -742,9 +805,10 @@ test('交易拾取沿用注入的共享威胁跟踪器宽限，不另建默认�
       ? { name: 'stone', boundingBox: 'block' }
       : { name: 'air', boundingBox: 'empty' };
   let gotoCount = 0;
-  bot.pathfinder.goto = async () => {
+  bot.setPickupGoto(() => {
     gotoCount += 1;
-  };
+    return true;
+  });
   const tracker = new ThreatTracker(bot, { now: () => now });
   assert.equal(tracker.scanContext(0).threats.length, 1, '先看到威胁');
 

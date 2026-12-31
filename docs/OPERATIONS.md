@@ -134,33 +134,37 @@ bots/<name>/*.md          可选的系统提示词、初始消息、人设文件
 
 ### 2.4 观测、管理与预算
 
-| 变量           | 默认 | 说明                                                                                     |
-| -------------- | ---- | ---------------------------------------------------------------------------------------- |
-| `TRACE`        | 关   | 设 `1` 把控制面每次转移打到终端                                                          |
-| `ADMIN_PORT`   | 关   | 设成正整数端口开启本机 HTTP 管理口，只绑 `127.0.0.1`（见第 6 节）                        |
-| `ADMIN_TOKEN`  | 无   | 管理口令牌；设置后所有请求必须带 `x-admin-token` 头                                      |
-| `TOKEN_BUDGET` | `0`  | 单会话 token 上限；`0`、空、`unlimited`、`none` 表示不限（只统计不硬停）；正数才是硬预算 |
+| 变量           | 默认 | 说明                                                                                                                         |
+| -------------- | ---- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `TRACE`        | 关   | 设 `1` 把控制面每次转移打到终端                                                                                              |
+| `ADMIN_PORT`   | 关   | 设成正整数端口开启本机 HTTP 管理口，只绑 `127.0.0.1`（见第 6 节）                                                            |
+| `ADMIN_TOKEN`  | 无   | 管理口令牌；设置后所有请求必须带 `x-admin-token` 头                                                                          |
+| `TOKEN_BUDGET` | `0`  | 单会话 token 上限；`0`、空、`unlimited`、`none` 表示不限（只统计不硬停）；只接受纯十进制非负安全整数明文，非法值启动报错退出 |
 
 Token 预算细节：
 
+- `TOKEN_BUDGET` 只接受纯十进制非负安全整数（不接受小数、科学计数法含 `1e-400`、负数、超出安全整数）；`0`/空/`unlimited`/`none` 为不限，其他非法值由启动配置解析输出单行错误并以 exit 1 退出，绝不回退成“不限”。
 - 每次 provider 终态响应累计 `totalTokens`（没有则 `input + output`；本次为 0 时不打印也不调用更新），实时写 `state/token-budget.json`，并在控制台打印 `[budget] <used> / <limit 或「不限」> tokens`（有上限时追加 `（<百分比>%）`）。
+- `state/token-budget.json` 的解析规则（主进程与 self supervisor 共用 `parseBudgetState`）：`used` 必填且为非负安全整数（原始 JSON 必须是纯十进制）；`limit` 可缺省（视为 0 = 不限），存在时必须是合法非负安全整数；`updatedAt`/`exhausted` 存在时校验类型。文件损坏、不可读或字段非法时显式失败（启动输出错误并 exit 1；self supervisor 按 fail-closed 停止运行并写 `bugs.jsonl`），不把未知当 0 重新累计。
 - 达到上限时写 `state/token-budget-exhausted` 并退出；启动时发现已耗尽也会直接退出。累计用量跨重启保留。
 - 预算状态也出现在管理口 `/status` 的 `budget` 字段。
 
 ### 2.5 小模型与上下文控制
 
-| 变量                         | 默认                        | 说明                                                                                                                                                                                                          |
-| ---------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `TOOLS`                      | 全部工具                    | 逗号分隔的工具名子集；只把列出的工具交给模型（不存在的名字忽略；未配置建筑时建筑工具仍被过滤）                                                                                                                |
-| `SNAPSHOT`                   | 全量                        | 目前只识别 `small`：精简快照，只含 `body`、`position`、`backpack`、`blocks`、`entities`、`goal`、`meta`；其他值按全量处理                                                                                     |
-| `SNAPSHOT_SECTIONS`          | 全量                        | 逗号分隔的段落名，可精确指定快照段落；合法段落：`body`、`held`、`backpack`、`position`、`environment`、`entities`、`blocks`、`fluids`、`screenshot`、`goal`、`meta`。同时设置 `SNAPSHOT` 时以 `SNAPSHOT` 为准 |
-| `TOOL_CHOICE`                | `auto`                      | 设 `required` 时在请求体里强制 `tool_choice=required`（只在有工具时注入；压缩/摘要等无工具请求不带）；provider 不支持时可能返回 400                                                                           |
-| `COMPACT`                    | 开                          | 设 `off` 关闭上下文压缩                                                                                                                                                                                       |
-| `COMPACT_RESERVE_TOKENS`     | `max(4096, 8% 上下文窗口)`  | 覆盖压缩预留 token；非负整数，非法值回退默认                                                                                                                                                                  |
-| `COMPACT_KEEP_RECENT_TOKENS` | `max(8000, 10% 上下文窗口)` | 覆盖保留最近上下文的 token 预算；规则同上                                                                                                                                                                     |
-| `COMPACT_BACKGROUND_TOKENS`  | `0`                         | 覆盖后台压缩 token 预算；规则同上                                                                                                                                                                             |
+| 变量                         | 默认              | 说明                                                                                                                                                                                                          |
+| ---------------------------- | ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `TOOLS`                      | 全部工具          | 逗号分隔的工具名子集；只把列出的工具交给模型（不存在的名字忽略；未配置建筑时建筑工具仍被过滤）                                                                                                                |
+| `SNAPSHOT`                   | 全量              | 目前只识别 `small`：精简快照，只含 `body`、`position`、`backpack`、`blocks`、`entities`、`goal`、`meta`；其他值按全量处理                                                                                     |
+| `SNAPSHOT_SECTIONS`          | 全量              | 逗号分隔的段落名，可精确指定快照段落；合法段落：`body`、`held`、`backpack`、`position`、`environment`、`entities`、`blocks`、`fluids`、`screenshot`、`goal`、`meta`。同时设置 `SNAPSHOT` 时以 `SNAPSHOT` 为准 |
+| `TOOL_CHOICE`                | `auto`            | 设 `required` 时在请求体里强制 `tool_choice=required`（只在有工具时注入；压缩/摘要等无工具请求不带）；provider 不支持时可能返回 400                                                                           |
+| `COMPACT`                    | 开                | `on`/空开启，`off` 关闭上下文压缩；其他值启动报错退出                                                                                                                                                         |
+| `COMPACT_RESERVE_TOKENS`     | `floor(窗口/8)`   | 覆盖压缩预留 token；只接受纯十进制非负安全整数，非法值启动报错退出                                                                                                                                            |
+| `COMPACT_KEEP_RECENT_TOKENS` | `floor(3×窗口/4)` | 覆盖保留最近上下文的 token 预算；规则同上                                                                                                                                                                     |
+| `COMPACT_BACKGROUND_TOKENS`  | `floor(窗口/8)`   | 覆盖后台压缩 token 预算；规则同上                                                                                                                                                                             |
 
-压缩摘要由项目侧钩子生成：把历史消息（完整保留工具结果、不序列化思考与图片块）交给当前模型摘要；摘要失败（出错、返回工具调用、空文本、撞输出上限）会拒绝压缩并记录错误，保持上下文原样，不回落到带截断的内置摘要器。摘要产生的用量也计入用量账本。
+压缩阈值默认由当前模型 `contextWindow` 推导：reserve=`floor(W/8)`、keepRecent=`floor(3W/4)`、background=`floor(W/8)`；显式 `COMPACT_*_TOKENS` 逐项覆盖。窗口缺失/非法/过小（推导结果不为正或 keepRecent 不低于阻塞线）时显式报错；非法 `COMPACT`/`COMPACT_*_TOKENS` 经统一启动配置解析输出单行错误并以 exit 1 退出，不静默回退默认。
+
+压缩摘要由项目侧钩子生成：把历史消息（完整保留工具结果与思考文本，不做字符裁剪）交给当前模型摘要；模型支持图片输入时把历史图片块以完整 base64 原样附进摘要请求，模型不支持图片或图片块损坏（非空 mimeType/base64 缺失）时拒绝压缩并报错；摘要输出上限直接使用模型 `maxTokens`，`maxTokens<=0` 或非法时拒绝压缩并报错。摘要失败（出错、返回工具调用、空文本、撞输出上限等）只记录 `compact.error`，保持上下文原样，不翻请求日志页；只有摘要成功产出并真正发生压缩时才翻页并记 `compact.info`。摘要产生的用量也计入用量账本。图片进模型前的缩放配置在 `ali-token-plan-provider` 里显式声明为全尺寸（`inputLimits.images.resize` 的 `maxWidth`/`maxHeight`/`maxBytes` 均为 `Number.MAX_SAFE_INTEGER`），即客户端不缩小或重编码本仓库的图片；这是客户端配置，不代表上游端点没有尺寸/字节限制。
 
 ### 2.6 建筑与辅助脚本
 
@@ -182,7 +186,7 @@ Token 预算细节：
 6. 视觉依赖检查：缺少 `prismarine-viewer`、`three`、`node-canvas-webgl` 或实体贴图资产时启动直接失败退出。
 7. 构造身体（连接服务器、装反射/视觉/建筑原语）并启动装配线（Runner、工具注册、日志与请求 hooks）。
 8. 若 `ADMIN_PORT` 有效，启动本机 HTTP 管理口（在等出生之前启动，连不上 MC 时仍可查看）。
-9. 等待出生（最多 30 秒）；握手后若服务器报告了版本，更新建筑目标版本。
+9. 等待出生：没有固定超时兜底；当前连接出生或重连成功后才继续，连接明确出错（含 bot error）时输出原因并 exit 1，不带着未就绪身体启动模型。握手后若服务器报告了版本，更新建筑目标版本。
 10. 发送启动消息：新会话发送初始目标（`INIT_MESSAGE`/文件）；已有历史时只发 `继续当前目标。`
 11. 运行中把模型每轮文字直接发到游戏公聊（按行/256 字符分块）。
 
@@ -193,10 +197,11 @@ bots/<name>/
 ├── bot.json                  Bot 配置（可选）
 ├── session.db                会话历史（SQLite，跨重启保留）
 ├── logs/
-│   ├── agent-YYYYMMDD.log    结构化 JSONL 日志（按天）
+│   ├── agent-YYYYMMDD.log    结构化 JSONL 日志（按本地日期每天切文件）
 │   └── request-001.log …     每一代上下文的最后请求快照
 ├── screenshots/
 │   └── screenshot_<时间戳>.jpg
+├── baritone/                 vendored baritone-mf 的世界缓存/设置数据（插件 dataDir）
 └── build/                    仅在配置了 mc-build 时存在（见 BUILDING.md）
     ├── blueprints/
     └── sessions/
@@ -213,7 +218,7 @@ state/
 - 视觉没有关闭开关，依赖与资产是强制项：`prismarine-viewer`、`three`（固定在 `0.158.0`，因为 `node-canvas-webgl`/`gl` 只提供 WebGL1）、`node-canvas-webgl`、`canvas`、`gl`，以及仓库自带的 `assets/prismarine-viewer/textures/1.16.4` 实体贴图。启动时会检查前三个依赖和实体贴图哨兵文件，缺失则退出。
 - 相机在角色**出生后**异步初始化：状态从 `loading` 变为 `on`（日志 `[vision] 相机就绪：<目录>`）或 `failed`（发三级 `system.error` 事件说明原因）。`/status` 的 `vision` 字段显示同一状态。
 - 世界版本必须是 `prismarine-viewer` 原生支持的版本（当前渲染器最高支持到其版本表内的版本，通常是 1.21.4）；否则相机初始化失败、视觉降级为纯文本并发出事件说明，不会给模型画错的图。
-- 每轮请求前先拍一张 JPEG（800×512，第一人称视角）再采世界快照，快照里的文件名、朝向和颜色统计都来自**同一帧**；图片作为 `image` 块附在请求末尾的用户消息里。拍不到（相机未就绪超过 10 秒、渲染失败）就只发文本。
+- 每轮请求前先拍一张 JPEG（800×512，第一人称视角）再采世界快照，快照里的文件名、朝向和颜色统计都来自**同一帧**；图片作为 `image` 块附在请求末尾的用户消息里。拍不到（相机未就绪超过 10 秒、渲染失败）就只发文本。`ali-token-plan-provider` 显式把客户端图片 resize 上限设为安全整数全尺寸（不缩小/重编码，详见 2.5 节）。
 - 每帧在结构化记录（`LiveState.screenshot` 与帧记录）里固定包含朝向 `view: { yaw, pitch }` 和颜色统计 `color: { mean, p95, colouredFraction, grayscale }` 两个字段；读不到时值为 `null`（或内部坐标为 `null`），快照文本渲染不显示对应文字。`grayscale=true` 表示这一帧丢失颜色（认方块仍可用，但不要靠颜色判断材质）。
 - 截图文件位于 `bots/<name>/screenshots/`。
 
@@ -221,14 +226,14 @@ state/
 
 ### 5.1 结构化日志 `bots/<name>/logs/agent-YYYYMMDD.log`
 
-- 一行一个 JSON，公共字段 `ts`（ISO 时间）、`level`（`debug`/`info`/`warn`/`error`）、`mod`，其余字段原样保留（无法 JSON 序列化的值会替换为字符串 `'[unserializable]'`）；同步写盘，崩溃时最后几行也在；写失败不会拖垮 agent（首次失败在控制台提示）。`warn`/`error` 同时镜像到 stdout/stderr。
+- 按本地日期每天切到 `agent-YYYYMMDD.log`（管理器按当前时间求值文件路径，跨午夜后新日志写入新一天文件）。一行一个 JSON，公共字段 `ts`（ISO 时间）、`level`（`debug`/`info`/`warn`/`error`）、`mod`，其余字段原样保留（无法 JSON 序列化的值会替换为字符串 `'[unserializable]'`）；同步写盘，崩溃时最后几行也在；写失败不会拖垮 agent（首次失败在控制台提示，之后不刷屏）。`warn`/`error` 同时镜像到 stdout/stderr。
 - 主要模块与内容：
   - `boot`：启动配置（bot/host/port/username/provider/model/thinking/vision/combat；自我进化模式带 `selfMode`）、视觉状态（`loading` → `on`/`failed` 的变化各一行）、关闭（含停机信号 `reason`）；
-  - `provider`：每次模型请求终态（`provider`、`model`、`stopReason`、token 用量、`error`、`content` 类型列表，以及当轮世界快照文本字段 `snapshot`）；
+  - `provider`：每次模型请求终态（`provider`、`model`、`stopReason`、token 用量、`error`、`content` 类型列表，以及**请求前**采样的当轮世界快照字段 `snapshot`；采样失败时 `snapshot: null` 并带 `snapshotError`）；
   - `compact`：上下文压缩（原因、条数、保留位置、摘要失败错误）；
   - `event`：所有进入装配线的事件（`type`、`phase`、`key`、`kind`、`eventLevel`、`silent`、`text`、`payload`、`eventTs`）；事件等级 2–5 写在 `eventLevel`，不占用公共 `level`；
   - `trace`：控制面每次转移（`debug` 级；`TRACE=1` 同时打到终端）；
-  - `guard`：挖掘/寻路/进食等守卫的拒绝或跳过记录（`guard` 标识 + `detail`）；
+  - `guard`：守卫观测拒绝/跳过记录（`guard` 标识 + `detail`），当前来源包括 `dig-refusal`、`dig-liquid`、`footing`、`reach`、`goto-liquid`、`non-food`；baritone-mf 插件自身的日志目前走插件默认 console 输出，未接入本目录的结构化日志；
   - `reflex`：反射被准入拒绝/让位的观测（`event: 'blocked'`、反射名、原因）；
   - `retreat`：安全撤退每轮/候选/受控行走的结构化记录；
   - `budget`：Token 用量更新；`memory`：每 60 秒一行 `rss`/`heap`。
@@ -236,19 +241,19 @@ state/
 ### 5.2 请求快照 `bots/<name>/logs/request-<页>.log`
 
 - 记录模型**这次实际收到的消息列表**，每次请求覆盖写当前页；头部是 `# request at <时间>`、`# round <本轮计数>`、`# page <页号>`、`# tools <工具名列表>`。
-- 发生上下文压缩时翻到下一页（`request-002.log` 对应压缩后的新一代上下文）；系统提示词的 section 也会展开打印（缺失段标 `(removed)`）。
+- 只有摘要成功产出并真正发生上下文压缩时才翻到下一页（`request-002.log` 对应压缩后的新一代上下文）；摘要失败/拒绝保持当前页原样。系统提示词的 section 也会展开打印（缺失段标 `(removed)`）。
 - 进程重启后页号从 1 重新开始。
 
 ## 6. HTTP 管理口
 
-`ADMIN_PORT=<端口>` 开启；只监听 `127.0.0.1`，没有 TLS 和用户体系。设置 `ADMIN_TOKEN` 后所有请求都要带 `x-admin-token: <token>`，否则返回 `401 {"error":"unauthorized"}`。请求体上限 64 KiB，超过会断开连接。响应都是 JSON。
+`ADMIN_PORT=<端口>` 开启；只监听 `127.0.0.1`，没有 TLS 和用户体系。设置 `ADMIN_TOKEN` 后所有请求都要带 `x-admin-token: <token>`，否则返回 `401 {"error":"unauthorized"}`。请求体上限 64 KiB，超过返回 `413` 并带 `connection: close` 断开连接。响应都是 JSON。
 
-| 方法与路径         | 作用                | 返回                                                                                                                                                                                          |
-| ------------------ | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `GET /status`      | 查看状态            | `{ username, uptimeSec, describe, action, vision, screenshot, budget, trace }`。`action` 是结构化的 `{ name, by: "model"                                                                      | "reflex", startedAt }`或`null`（空闲）；`vision`为`loading`/`on`/`failed`；`screenshot`为最近截图`{ file, takenAt }`或`null`；`budget` 为预算快照；`trace` 是最近的轨迹行 |
-| `GET /logs?tail=N` | 读取 agent 日志末尾 | `{ file, lines, startLine }`；不传 `tail` 返回全部行；传了则取最后 `max(1, floor(N))` 行。`startLine` 是窗口首行的绝对行号，供外部控制器按行号增量读取；文件不存在返回空数组与 `startLine: 0` |
-| `POST /message`    | 注入一条用户消息    | 请求体 `{"text":"..."}`，文本去除首尾空白后不能为空；等价于有人在游戏里跟它说话（触发一次运行）；返回 `{ ok: true }`；坏 JSON/空文本返回 400                                                  |
-| `POST /stop`       | 有序停机            | 调用 Runner 的 `Stop`，等待动作收尾与清理钩子；返回 `{ ok: true, result: "<Stop 回执>" }`                                                                                                     |
+| 方法与路径         | 作用                | 返回                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ------------------ | ------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GET /status`      | 查看状态            | `{ username, uptimeSec, describe, action, vision, screenshot, budget, trace }`。`action` 是结构化的 `{ name, by: "model"                                                                                                                                                                                                                                                                                                                                                                              | "reflex", startedAt }`或`null`（空闲）；`vision`为`loading`/`on`/`failed`；`screenshot`为最近截图`{ file, takenAt }`或`null`；`budget` 为预算快照；`trace` 是最近的轨迹行 |
+| `GET /logs?tail=N` | 读取 agent 日志末尾 | `{ file, fileKey, lines, startLine }`：每请求按 `AdminOptions.logFile` 求值当前日志文件（跨天切换后立即指向新文件）；`lines` 是物理连续行（空行按物理行保留）；不传 `tail` 返回全部行，传了则取最后 `max(1, floor(N))` 行并拒绝非有限数字（400）；`startLine` 是窗口首行的 0 基物理绝对行号；`fileKey` 是路径 + inode + mtime + size（文件不存在时为路径与 `missing` 用竖线连接），供外部控制器增量续读与识别重写/换日；文件不存在返回空数组、`startLine: 0` 与 missing key，其他读/stat 失败返回 500 |
+| `POST /message`    | 注入一条用户消息    | 请求体 `{"text":"..."}`，文本去除首尾空白后不能为空；等价于有人在游戏里跟它说话（触发一次运行）；返回 `{ ok: true }`；坏 JSON/空文本返回 400                                                                                                                                                                                                                                                                                                                                                          |
+| `POST /stop`       | 有序停机            | 调用 Runner 的 `Stop`，等待动作收尾与清理钩子；返回 `{ ok: true, result: "<Stop 回执>" }`                                                                                                                                                                                                                                                                                                                                                                                                             |
 
 其他路径返回 404。管理口只适合本机开发/调试，不要暴露到公网；注入文本和游戏聊天一样属于不可信输入。
 
@@ -280,9 +285,10 @@ node scripts/manual.ts --port 51234 [--host 127.0.0.1] [--user ManualBot] [--ver
 ADMIN_PORT=39002 BOT=alice node scripts/monitor.ts --port 39002 [--interval 2000] [--stuck 600] [--logdir bots/alice/logs]
 ```
 
-- 轮询 `http://127.0.0.1:<port>/status` 与 `/logs?tail=200`，打印状态（控制面描述、当前动作/反射与持续秒数、预算、运行时间）、增量日志（按绝对行号，不按文本）；同时写入 `<logdir>/monitor.log`。
-- 默认 `--port=39002`、`--interval=2000`（最小 500ms）、`--stuck=600`（最小 60 秒）、`--logdir=bots/${BOT ?? 'agent'}/logs`。
-- 动作持续忙超过 `--stuck` 秒且距上次自动 Stop 超过 60 秒时 `POST /stop`；预算使用超过 90% 时打印一次警告。
+- 轮询 `http://127.0.0.1:<port>/status` 与 `/logs`（常规增量用 `tail=200`），打印状态（控制面描述、当前动作/反射与持续秒数、预算、运行时间）与完整日志行（不跳过 debug/request、不抽字段，空行也按物理行保留）；同时写入 `<logdir>/monitor.log`（写失败首次提示，轮询继续）。
+- 日志增量按物理行号 + `fileKey`：窗口越过未读行时重拉完整 `/logs` 后续读；`fileKey` 变化（换日/重写）、窗口为空或截断时全量重拉并从 0 重放。
+- 默认 `--port=39002`、`--interval=2000`（最小 500ms）、`--stuck=600`（最小 60 秒）、`--logdir=bots/${BOT ?? 'agent'}/logs`；参数严格解析：未知/重复/位置参数、未知短选项、缺值与非法数字（含 NaN/Infinity/非整数）都直接报错退出，不静默失效。
+- 动作持续忙超过 `--stuck` 秒且距上次自动 Stop 超过 60 秒时 `POST /stop`（只有 POST 成功才把本次计为一次自动 Stop）；预算使用超过 90% 时打印一次警告。
 - 需要 agent 自己以同一端口开启 `ADMIN_PORT`；若设置了 `ADMIN_TOKEN`，monitor 会自动在请求里带 `x-admin-token` 头（使用同一环境变量）。
 
 ### 7.3 `scripts/supervise.ts`：外部控制器
@@ -292,29 +298,38 @@ ADMIN_PORT=39002 BOT=alice node scripts/supervise.ts --port 39002 [--stuck 600] 
 ```
 
 - 以当前工作目录启动 `node src/main.ts` 子进程，环境变量原样传递；**需要自己在环境里同时设置 `ADMIN_PORT=<与 --port 相同>`**，否则子进程不开管理口。
-- 每 10 秒轮询一次：子进程已退出时，距上次启动超过 15 秒后重启（重启次数超过 `--restart-limit` 默认 8 则控制器记录原因、终止子进程并退出）；子进程还在但 `/status` 连续 90 秒无响应时，强杀当前子进程并重启（同样受重启上限约束，超过后控制器退出）。
+- 每 10 秒轮询一次：子进程已退出时，距上次启动超过 15 秒后重启（重启计数是**累计**的：超过 `--restart-limit` 默认 8 次后控制器记录原因、强杀并退出）；子进程还在但 `/status` 连续 90 秒无响应时强杀当前子进程并重启（同样受累计重启上限约束，超过后控制器退出）。`/status` 探测带与 90 秒上限联动的 Abort 预算，不会无限挂住。
 - 空闲检测：`/status.budget.used` 超过 90 秒没有变化且当前不忙时，向 `/message` 注入一条「继续」消息（两次注入至少间隔 120 秒）。
 - 卡死检测：动作持续忙超过 `--stuck` 秒且距上次 Stop 超过 60 秒时 `POST /stop`。
 - 预算兜底：当预算上限 >0 且用量超过 99% 时强杀子进程，控制器记录原因并退出，不再重启。
-- 子进程 stdout/stderr 分别追加到 `<logdir>/agent-console.log` 与 `agent-console.err.log`，控制器日志写 `<logdir>/supervisor.log`；默认 `--port=39002`、`--stuck=600`、`--restart-limit=8`、`--logdir=bots/${BOT ?? 'agent'}/logs`。
+- 子进程 stdout/stderr 分别追加到 `<logdir>/agent-console.log` 与 `agent-console.err.log`，控制器日志写 `<logdir>/supervisor.log`（写失败首次提示，不影响主流程）；默认 `--port=39002`、`--stuck=600`、`--restart-limit=8`、`--logdir=bots/${BOT ?? 'agent'}/logs`；参数同样严格解析，未知/重复/位置参数与非法数字直接报错退出。
 - 若设置了 `ADMIN_TOKEN`，supervisor 的 `/status` 与 `/message`、`/stop` 请求会自动带 `x-admin-token` 头（与子进程共用同一环境变量）。
+
+### 7.4 `scripts/self/supervisor.ts`：自我进化看门人与预算 fail-closed
+
+- 默认每 1 秒检查 `state/restart-request`、预算状态与预算停机标记；收到重启请求先确认 worktree 工作区干净（未提交改动拒绝并写 `bugs.jsonl`），再走状态机（每次 Restart 成功清零崩溃计数，连续崩溃达到 `--max-crashes` 默认 3 停机；旧子进程的 exit/定时器按代次与阶段忽略，任一时刻最多一个子进程）。
+- 预算判定与主进程共用 `parseBudgetState`：停机标记存在 → 按耗尽停机（退出码 0）；预算文件不存在 → 未耗尽；预算文件损坏/不可读/字段非法或 `exhausted:true` 与 used/limit 推导不一致 → 视为预算状态不可判定，fail-closed 停止运行（退出码 1），记录错误并写 `bugs.jsonl`，不启动子进程、不触发回滚。
+- 参数严格解析（未知/重复/位置参数、非法数字直接报错退出）；首次 SIGTERM/SIGINT 有序停机等子进程退出（无固定超时），再次收到信号才强杀并退出。完整环境与状态文件见 [`DEVELOPMENT.md`](DEVELOPMENT.md)。
 
 ## 8. 测试与冒烟
 
-| 命令                                      | 内容                                                                                | 环境/前置                                                                                                                                                                                                                                                                 |
-| ----------------------------------------- | ----------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm test`                                | `node --test` 跑全部单测                                                            | 无                                                                                                                                                                                                                                                                        |
-| `npm run typecheck`                       | `tsc --noEmit`                                                                      | 无                                                                                                                                                                                                                                                                        |
-| `npm run check`                           | 上面两项依次执行；提交前基线必须全绿                                                | 无                                                                                                                                                                                                                                                                        |
-| `npm run format` / `npm run format:check` | Prettier 格式化/检查                                                                | 无                                                                                                                                                                                                                                                                        |
-| `npm run smoke`                           | 假身体 + 假反射（直接驱动 Runner，不涉及模型）：accepted → 抢占 → 检查点续做 → 完成 | 无                                                                                                                                                                                                                                                                        |
-| `npm run smoke:design`                    | 真实模型 + 真实 `mc-build`：设计 → 编译 → 交卷 → 蓝图落盘                           | `SMOKE_PROVIDER` 或 `MODEL_PROVIDER`、`MC_BUILD_DIR`（默认 `../mc-build`）；不连服务器；常用 `SMOKE_MODEL`/`SMOKE_BRIEF`/`SMOKE_SESSION_ID`/`SMOKE_TIMEOUT_MS`                                                                                                            |
-| `npm run smoke:build`                     | 真实服务器 + `mc-build`：编译 → 命令施工 → 撤销（可选真实逐块放置）                 | 服务器开放端口、bot 为 op（默认用户名 `ProtoCraft`）、`MC_BUILD_DIR`；`MC_PORT` 默认 25600、`MC_USERNAME` 默认 `ProtoCraft`、`SMOKE_ORIGIN`、`SMOKE_MODE`、`SMOKE_PLACE=1`                                                                                                |
-| `npm run smoke:portal`                    | 真机建门并进入下界                                                                  | 服务器开 RCON 且开放端口；`MC_HOST`/`MC_PORT`/`MC_USERNAME`、`SMOKE_X/Y/Z`、`SMOKE_MODE=obsidian 或 cast`；输入区由脚本用 RCON 铺平并给材料                                                                                                                               |
-| `npm run smoke:mlg`                       | 真机逐项测试落地垫                                                                  | 服务器开 RCON；`MC_HOST`/`MC_PORT`/`MC_USERNAME`、`SMOKE_X/Y/Z`                                                                                                                                                                                                           |
-| `SMOKE_FRESH=1 npm run smoke:nether`      | 真机完整下界链路：建门 → 要塞 → 烈焰棒/粉 → 交易 → 末影之眼 → 回主世界              | 固定种子、关闭作弊、玩家非 op、`keepInventory=false`、`allow-nether=true`、难度 easy/normal；服务器开 RCON；`MC_HOST`/`MC_PORT`/`SMOKE_USERNAME`/`BOT`、`SMOKE_TIMEOUT_MS`（默认 2 小时）、`SMOKE_POLL_MS`（默认 10 秒）；`SMOKE_FRESH=1` 会先删除该 bot 的 `session.db*` |
+| 命令                                      | 内容                                                                                                            | 环境/前置                                                                                                                                                                                                                                                                 |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm test`                                | `node --test` 跑 `tests/` 全部单测（不跑 vendor）                                                               | 无                                                                                                                                                                                                                                                                        |
+| `npm run typecheck`                       | `tsc --noEmit`                                                                                                  | 无                                                                                                                                                                                                                                                                        |
+| `npm run check`                           | 上面两项依次执行；提交前基线必须全绿                                                                            | 无                                                                                                                                                                                                                                                                        |
+| `npm run test:baritone`                   | vendor/baritone-mf 的 vitest 测试                                                                               | 先在 vendor 目录 `npm ci`（需要 npm 缓存/网络）                                                                                                                                                                                                                           |
+| `npm run build:baritone`                  | 重新构建 vendor/baritone-mf 的 `dist/` 与 worker                                                                | 同上；修改 vendor 源码后运行                                                                                                                                                                                                                                              |
+| `npm run format` / `npm run format:check` | Prettier 格式化/检查                                                                                            | 无                                                                                                                                                                                                                                                                        |
+| `npm run smoke`                           | 假身体 + 假反射（直接驱动 Runner，不涉及模型）：accepted → 抢占 → 检查点续做 → 完成                             | 无                                                                                                                                                                                                                                                                        |
+| `npm run smoke:design`                    | 真实模型 + 真实 `mc-build`：设计 → 编译 → 交卷 → 蓝图落盘                                                       | `SMOKE_PROVIDER` 或 `MODEL_PROVIDER`、`MC_BUILD_DIR`（默认 `../mc-build`）；不连服务器；常用 `SMOKE_MODEL`/`SMOKE_BRIEF`/`SMOKE_SESSION_ID`/`SMOKE_TIMEOUT_MS`                                                                                                            |
+| `npm run smoke:build`                     | 真实服务器 + `mc-build`：编译 → 命令施工 → 撤销（可选真实逐块放置）                                             | 服务器开放端口、bot 为 op（默认用户名 `ProtoCraft`）、`MC_BUILD_DIR`；`MC_PORT` 默认 25600、`MC_USERNAME` 默认 `ProtoCraft`、`SMOKE_ORIGIN`、`SMOKE_MODE`、`SMOKE_PLACE=1`                                                                                                |
+| `npm run smoke:portal`                    | 真机建门并进入下界                                                                                              | 服务器开 RCON 且开放端口；`MC_HOST`/`MC_PORT`/`MC_USERNAME`、`SMOKE_X/Y/Z`、`SMOKE_MODE=obsidian 或 cast`；输入区由脚本用 RCON 铺平并给材料                                                                                                                               |
+| `npm run smoke:mlg`                       | 真机逐项测试落地垫                                                                                              | 服务器开 RCON；`MC_HOST`/`MC_PORT`/`MC_USERNAME`、`SMOKE_X/Y/Z`                                                                                                                                                                                                           |
+| `npm run smoke:goto`                      | 真机导航验收：竖井直达、未加载长距离、干路/过水、落水高度、液体守卫、掉血、取消、重连与 worker 失败 fail-closed | 1.21.4 服务器开 RCON 且开放端口；`MC_HOST`/`MC_PORT`/`MC_USERNAME`；不接模型；`--only=场景名,...` 可筛选、`--skip-bad-worker` 跳过失败场景；会在测试区 X≈4000–5600 / Z≈4000–5600 布置并覆盖结构，临时改 difficulty/自然回血/昼夜规则并在结束时恢复                        |
+| `SMOKE_FRESH=1 npm run smoke:nether`      | 真机完整下界链路：建门 → 要塞 → 烈焰棒/粉 → 交易 → 末影之眼 → 回主世界                                          | 固定种子、关闭作弊、玩家非 op、`keepInventory=false`、`allow-nether=true`、难度 easy/normal；服务器开 RCON；`MC_HOST`/`MC_PORT`/`SMOKE_USERNAME`/`BOT`、`SMOKE_TIMEOUT_MS`（默认 2 小时）、`SMOKE_POLL_MS`（默认 10 秒）；`SMOKE_FRESH=1` 会先删除该 bot 的 `session.db*` |
 
-`smoke:portal` / `smoke:mlg` / `smoke:nether` 通过 `scripts/rcon.ts` 发命令：`RCON_HOST` 默认跟 `MC_HOST` 或 `127.0.0.1`，`RCON_PORT` 默认 `25575`，`RCON_PASSWORD` 默认 `tinycraft`，单条命令默认超时 15 秒（`smoke:nether` 查询背包/维度时显式覆盖为 10 秒）；无需在游戏里给 bot op 权限（铺平台/给物品用 RCON，施工权限按 `BuildAt` 模式决定）。
+`smoke:portal` / `smoke:mlg` / `smoke:goto` / `smoke:nether` 通过 `scripts/rcon.ts` 发命令：`RCON_HOST` 默认跟 `MC_HOST` 或 `127.0.0.1`，`RCON_PORT` 默认 `25575`，`RCON_PASSWORD` 默认 `tinycraft`，单条命令默认超时 15 秒（`smoke:nether` 查询背包/维度时显式覆盖为 10 秒）；无需在游戏里给 bot op 权限（铺平台/给物品用 RCON，施工权限按 `BuildAt` 模式决定）。
 
 ## 9. 常见启动故障
 
@@ -330,5 +345,6 @@ ADMIN_PORT=39002 BOT=alice node scripts/supervise.ts --port 39002 [--stuck 600] 
 | 日志 `[vision] camera init failed` / `[vision] failed` / `system.error` | 检查世界版本是否为渲染器支持版本（例如 1.21.4），以及 GL/canvas 环境                                                                       |
 | 管理口请求 401                                                          | 请求带 `x-admin-token`；monitor/supervise 会读取同一 `ADMIN_TOKEN` 环境变量自动携带                                                        |
 | `[budget] Token 预算耗尽` 并退出                                        | 增大/清空 `TOKEN_BUDGET`，或删除 `state/token-budget-exhausted`、`state/token-budget.json` 重新开始统计                                    |
+| `无效的 TOKEN_BUDGET...` / Token 预算状态文件非法并 exit 1              | `TOKEN_BUDGET` 只接受非负安全整数明文或 `0`/空/`unlimited`/`none`；修复或删除损坏的 `state/token-budget.json` 后重启                       |
 | 建筑工具没出现                                                          | 检查 `MC_BUILD_DIR` 或 `bot.json` 的 `build.mcBuildDir` 是否配置并指向包含 `src/cli.mjs` 的 `mc-build` 仓库                                |
 | 设计会话无法继续                                                        | 查看事件 `design.failed` 文本与 `bots/<name>/build/sessions/<sessionId>/meta.json` 的 `lastError`；进程重启会把遗留 `running` 会话标为失败 |

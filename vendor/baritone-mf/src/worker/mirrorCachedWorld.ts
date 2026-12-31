@@ -105,9 +105,15 @@ export class MirrorCachedRegion implements ICachedRegion {
 export class MirrorCachedWorld implements ICachedWorld {
   private readonly regions = new Map<string, MirrorCachedRegion>()
   private readonly dimension: DimensionInfo
+  private revisionValue = 0
 
   constructor (dimension: DimensionInfo) {
     this.dimension = dimension
+  }
+
+  /** Monotonic revision of the cached-chunk mirror contents (included in BreakGuardWorld.revision). */
+  get revision (): number {
+    return this.revisionValue
   }
 
   getDimension (): DimensionInfo {
@@ -140,14 +146,17 @@ export class MirrorCachedWorld implements ICachedWorld {
 
   putChunk (message: CacheChunkMessage): void {
     this.regionFor(message.x, message.z).putChunk(message)
+    this.revisionValue++
   }
 
   /** Used by the scan worker when loading an uncached region from disk off the main thread. */
   putCachedChunk (chunk: CachedChunk): void {
     this.regionFor(chunk.x, chunk.z).putCachedChunk(chunk)
+    this.revisionValue++
   }
 
   evictChunk (chunkX: number, chunkZ: number): void {
+    this.revisionValue++
     const regionX = chunkX >> 5
     const regionZ = chunkZ >> 5
     const key = `${regionX},${regionZ}`
@@ -162,6 +171,7 @@ export class MirrorCachedWorld implements ICachedWorld {
   }
 
   evictRegion (regionX: number, regionZ: number): void {
+    this.revisionValue++
     const key = `${regionX},${regionZ}`
     this.regions.delete(key)
   }

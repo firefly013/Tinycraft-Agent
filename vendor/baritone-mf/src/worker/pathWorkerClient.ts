@@ -223,6 +223,18 @@ export class PathWorkerClient {
   private readonly createScanWorker: (data: PathWorkerInitData) => PathWorkerLike
   private readonly createPreflightWorker: (data: PathWorkerInitData) => PathWorkerLike
   private worker: PathWorkerLike | null = null
+  private workerReady = false
+  /**
+   * Fatal worker startup/initialization failure (create threw, worker errored/exited before its
+   * ready handshake, setup module import failed). Latched: no automatic respawn loop; only a new
+   * PathWorkerClient (e.g. dimension switch) resets it.
+   */
+  private fatalError: string | null = null
+  /**
+   * Last recoverable worker error (error/exit after the worker had reported ready). Cleared when
+   * the next worker reaches ready; a fresh worker is created on the next search.
+   */
+  private lastWorkerError: string | null = null
   private scanWorker: PathWorkerLike | null = null
   private scanReady = false
   private scanStarting: Promise<PathWorkerLike> | null = null
@@ -270,33 +282,83 @@ export class PathWorkerClient {
   }
 
   private ensureWorker (): PathWorkerLike {
+    if (this.fatalError !== null) {
+      throw new Error(this.fatalError)
+    }
     if (this.worker !== null) {
       return this.worker
     }
     const data = this.initData()
-    const worker = this.createWorker(data)
+    let worker: PathWorkerLike
+    try {
+      worker = this.createWorker(data)
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      this.fatalError = message
+      throw new Error(message)
+    }
+    this.workerReady = false
     worker.on('message', (raw: unknown) => {
+      if (this.worker !== worker) {
+        return
+      }
       this.handleMessage(raw as WorkerToMainMessage)
     })
     worker.on('error', (error: Error) => {
-      if (this.worker === worker) {
-        this.worker = null
-        this.failActive(error)
-      }
+      this.onWorkerFailure(worker, error)
     })
     worker.on('exit', (code: number) => {
-      if (this.worker === worker) {
-        this.worker = null
-        if (this.active !== null) {
-          this.failActive(new Error(`path worker exited with code ${code}`))
-        }
+      if (this.worker !== worker) {
+        return
       }
+      this.onWorkerFailure(worker, new Error(`path worker exited with code ${code}`))
     })
     this.worker = worker
     return worker
   }
 
+  /**
+   * Handle a worker thread error/exit. Before the worker's ready handshake this is a fatal
+   * initialization failure (latched so searches fail fast instead of respawning forever);
+   * after ready it is recoverable — the worker is discarded and the next search creates a fresh
+   * one, whose ready handshake clears lastWorkerError.
+   */
+  private onWorkerFailure (worker: PathWorkerLike, error: Error): void {
+    if (this.terminated || this.worker !== worker) {
+      return
+    }
+    const message = error.message !== '' ? error.message : 'path worker failed'
+    const wasReady = this.workerReady
+    this.worker = null
+    this.workerReady = false
+    if (wasReady) {
+      this.lastWorkerError = message
+    } else {
+      this.fatalError = message
+    }
+    this.failActive(error)
+  }
+
+  /** Fatal worker initialization error, or null when healthy (latches until client replaced). */
+  getFatalError (): string | null {
+    return this.fatalError
+  }
+
+  /** Last recoverable post-ready worker error, or null (cleared once a new worker reports ready). */
+  getLastWorkerError (): string | null {
+    return this.lastWorkerError
+  }
+
+  private markWorkerReady (): void {
+    this.workerReady = true
+    this.lastWorkerError = null
+  }
+
   private handleMessage (message: WorkerToMainMessage): void {
+    if (message.type === 'ready') {
+      this.markWorkerReady()
+      return
+    }
     if (message.type !== 'progress' && message.type !== 'result') {
       return
     }
@@ -304,6 +366,9 @@ export class PathWorkerClient {
     if (active === null || message.id !== active.id) {
       return
     }
+    // Any valid search message proves the worker completed initialization (covers custom
+    // createWorker factories that do not send the ready handshake).
+    this.markWorkerReady()
     if (message.type === 'progress') {
       active.onProgress?.({ positions: message.positions, steps: message.steps })
       return
@@ -776,6 +841,21 @@ export class PathWorkerClient {
     active.reject(error)
   }
 
+  private postToPathWorker (message: MainToWorkerMessage): boolean {
+    if (this.fatalError !== null) {
+      return false
+    }
+    try {
+      const worker = this.ensureWorker()
+      worker.postMessage(message)
+      return true
+    } catch {
+      // Fatal initialization error is latched in ensureWorker; world mirror updates are moot once
+      // the path worker is unavailable, and must not throw into the main event hook.
+      return false
+    }
+  }
+
   chunkLoad (snapshot: ChunkSnapshot): void {
     const message = {
       type: 'chunkLoad' as const,
@@ -785,7 +865,9 @@ export class PathWorkerClient {
       height: snapshot.height,
       states: snapshot.states
     }
-    this.ensureWorker().postMessage(message)
+    if (!this.postToPathWorker(message)) {
+      return
+    }
     const key = `${snapshot.chunkX},${snapshot.chunkZ}`
     this.replayChunks.set(key, {
       chunkX: snapshot.chunkX,
@@ -801,7 +883,9 @@ export class PathWorkerClient {
 
   chunkUnload (chunkX: number, chunkZ: number): void {
     const message = { type: 'chunkUnload' as const, chunkX, chunkZ }
-    this.ensureWorker().postMessage(message)
+    if (!this.postToPathWorker(message)) {
+      return
+    }
     this.replayChunks.delete(`${chunkX},${chunkZ}`)
     this.forwardToScanWorker(message)
     this.forwardToPreflightWorker(message)
@@ -809,7 +893,9 @@ export class PathWorkerClient {
 
   blockUpdate (x: number, y: number, z: number, stateId: number): void {
     const message = { type: 'blockUpdate' as const, x, y, z, stateId }
-    this.ensureWorker().postMessage(message)
+    if (!this.postToPathWorker(message)) {
+      return
+    }
     const chunk = this.replayChunks.get(`${x >> 4},${z >> 4}`)
     if (chunk !== undefined) {
       const ly = y - chunk.minY
@@ -826,7 +912,9 @@ export class PathWorkerClient {
   }
 
   cacheChunk (message: CacheChunkMessage): void {
-    this.ensureWorker().postMessage(message)
+    if (!this.postToPathWorker(message)) {
+      return
+    }
     this.replayCacheChunks.set(`${message.x},${message.z}`, message)
     this.forwardToScanWorker(message)
     this.forwardToPreflightWorker(message)
@@ -988,6 +1076,9 @@ export class PathWorkerClient {
   async search (request: PathSearchRequest, handlers: PathSearchHandlers = {}): Promise<SearchOutcome> {
     // Serialize before touching any pending search so a bad goal doesn't disturb it.
     const goalJSON = request.goal.toJSON()
+    if (this.fatalError !== null) {
+      throw new Error(this.fatalError)
+    }
     const worker = this.ensureWorker()
 
     const previous = this.active
@@ -1032,6 +1123,7 @@ export class PathWorkerClient {
     const scanWorker = this.scanWorker
     const preflightWorker = this.preflightWorker
     this.worker = null
+    this.workerReady = false
     this.scanWorker = null
     this.scanReady = false
     this.scanMessageQueue = []

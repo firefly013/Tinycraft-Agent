@@ -15,8 +15,10 @@
 import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { createBaritonePlugin } from 'baritone-mf';
 import { createBlueprint, updateBlueprint } from '../src/agent/blueprints.ts';
 import { createBuildPrimitives } from '../src/body/build.ts';
+import { createLiquidBreakGuard } from '../src/body/baritone_guard.ts';
 import { createMcBuild } from '../src/body/mcbuild.ts';
 import { attachNavigator } from '../src/body/navigator.ts';
 
@@ -65,6 +67,15 @@ console.log(`编译 OK：${blueprint.id} ${built.summary.size.x}x${built.summary
 
 // 3) 连服务器并等真正出生（login 就有 entity，不能用它判断）。
 const bot: any = mineflayer.createBot({ host, port, username, auth: 'offline', version });
+// 导航引擎插件与 WireBody 同口径加载：独立 dataDir、worker 注册完整液体破坏守卫、主线程同一守卫。
+bot.loadPlugin(
+  createBaritonePlugin({
+    dataDir: resolve('bots', botName, 'baritone'),
+    chatControl: false,
+    workerSetupModule: new URL('../src/body/baritone_guard_worker.ts', import.meta.url).href,
+    canBreak: createLiquidBreakGuard(),
+  }),
+);
 bot.on('error', (error: unknown) => console.error('[bot]', error));
 await new Promise<void>((ok, bad) => {
   bot.once('spawn', () => ok());
@@ -76,7 +87,7 @@ if (typeof bot.waitForChunksToLoad === 'function') await bot.waitForChunksToLoad
 await new Promise((resolve) => setTimeout(resolve, 500));
 // 真机里这些插件由身体装配；冒烟直接起一个最小可放置的身体（与真机同一套寻路收口）。
 const nav = attachNavigator(bot);
-nav.ensureMovements();
+if (!nav.ensureReady()) fail('baritone 导航尚未就绪（插件或 path worker 未完成初始化）');
 const position = bot.entity.position;
 const origin: number[] = configuredOrigin ?? [
   Math.floor(position.x) + 4,

@@ -7,8 +7,9 @@ import { Direction } from '../../src/api/utils/Direction'
 import { BlockHitResult } from '../../src/api/utils/HitResult'
 import { Input } from '../../src/api/utils/input/Input'
 import { BlockState } from '../../src/utils/BlockState'
-import { registerBreakGuard } from '../../src/pathing/BreakGuard'
+import { registerBreakGuard, type BreakGuardWorld } from '../../src/pathing/BreakGuard'
 import { handleSearchRequest } from '../../src/worker/pathWorker'
+import { CalculationContext } from '../../src/pathing/movement/CalculationContext'
 import { TestContext, TestPlayer, TestWorld, fakeWorldData, makeTestBaritone } from '../pathing/movement/helpers'
 import {
   FLOOR_Y,
@@ -81,10 +82,32 @@ describe('break guard search side', () => {
     expect(result.status).toBe('success')
     expect(sawWater).toBe(true)
   })
+
+  it('exposes a worker world revision that advances with chunk loads and block updates', () => {
+    const state = makeWorkerState(ROOM_CHUNKS, wallFill)
+    const revisions: number[] = []
+    registerBreakGuard((_pos, _info, world) => {
+      revisions.push(world.revision)
+      return true
+    })
+    const message = makeSearchMessage(1, [0, 64, 0], new GoalBlock(2, 64, 0), {
+      context: makeContextSnapshot(new Settings()),
+      primaryTimeoutMS: 5000,
+      failureTimeoutMS: 5000
+    })
+    expect(handleSearchRequest(message, state).status).toBe('success')
+    const firstRevision = revisions.at(-1)!
+    expect(typeof firstRevision).toBe('number')
+
+    state.mirror.applyBlockUpdate({ type: 'blockUpdate', x: 0, y: 63, z: 0, stateId: STONE_ID })
+    const second = handleSearchRequest({ ...message, id: 2 }, state)
+    expect(second.status).toBe('success')
+    expect(revisions.at(-1)!).toBeGreaterThan(firstRevision)
+  })
 })
 
 describe('break guard execution side', () => {
-  function setupExecution (guard: (pos: BlockPos) => boolean) {
+  function setupExecution (guard: (pos: BlockPos, world: BreakGuardWorld) => boolean) {
     const settings = new Settings()
     const player = new TestPlayer({ pos: { x: 0.5, y: 64, z: 0.5 } })
     const world = new TestWorld()
@@ -106,7 +129,8 @@ describe('break guard execution side', () => {
     const baritone = {
       settings: () => settings,
       getPlayerContext: () => ctx,
-      getBreakGuard: () => (pos: BlockPos, info: { name: string }) => guard(pos) && info.name === 'stone',
+      getBreakGuard: () => (pos: BlockPos, info: { name: string }, guardWorld: BreakGuardWorld) =>
+        guard(pos, guardWorld) && info.name === 'stone',
       getInputOverrideHandler: () => inputHandler,
       getPathingBehavior: () => ({ isPathing: () => true, cancelForBreakGuard }),
       getLookBehavior: () => ({ updateTarget: () => {}, getAimProcessor: () => ({ peekRotation: (r: unknown) => r }) }),
@@ -168,5 +192,35 @@ describe('break guard execution side', () => {
     expect(h.clickBlock).not.toHaveBeenCalled()
     expect(h.resetBlockRemoving).toHaveBeenCalledTimes(1)
     expect(h.cancelForBreakGuard).toHaveBeenCalledTimes(1)
+  })
+
+  it('passes a world revision that changes with block updates to the execution-side guard', async () => {
+    const { InputOverrideHandler } = await import('../../src/utils/InputOverrideHandler')
+    const seen: number[] = []
+    const h = setupExecution((_pos, world) => {
+      expect(typeof world.revision).toBe('number')
+      seen.push(world.revision)
+      return true
+    })
+    const handler = new InputOverrideHandler(h.baritone as never)
+    handler.setInputForceState(Input.CLICK_LEFT, true)
+    handler.tickBlockActions()
+    const first = seen.at(-1)!
+    h.world.set(0, 63, 0, 'dirt')
+    handler.tickBlockActions()
+    expect(seen.at(-1)!).toBeGreaterThan(first)
+  })
+
+  it('main-thread CalculationContext breakGuardWorld exposes the world revision', () => {
+    const world = new TestWorld()
+    world.set(0, 63, 0, 'stone')
+    const player = new TestPlayer({ pos: { x: 0.5, y: 64, z: 0.5 } })
+    const settings = new Settings()
+    const ctx = new TestContext({ world, player, settings, worldData: fakeWorldData() })
+    const context = new CalculationContext(makeTestBaritone(ctx))
+    const initial = context.breakGuardWorld.revision
+    expect(typeof initial).toBe('number')
+    world.set(1, 63, 0, 'stone')
+    expect(context.breakGuardWorld.revision).toBeGreaterThan(initial)
   })
 })

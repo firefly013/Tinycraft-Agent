@@ -6,19 +6,18 @@
  *   - 目标属于食物列表、不是威胁、不在水中才进入路线预检；
  *   - 每个路线节点的脚格与头格都必须明确不是水/流动水/含水方块，读不到方块按不合格处理；
  *   - 空成功路径不直接当作已到达也不直接等同于不可达：单独做近身可达性判断
- *     （按 GoalNear 取整方块坐标语义：目标 floor、起点 floor 且站在非空方块上半格时起点 y+1；
- *     距离在近战内、双方脚/头格干燥且脚格水平线与眼到眼视线无方块阻挡；被围栏隔开等才拒绝）；
+ *     （baritone 预检的路线节点是取整后的脚格方块坐标，GoalNear 在取整坐标上判三维距离；
+ *     空路径没有引擎起点节点可用，按双方脚格 floor 的三维距离 ≤ 近战距离、双方脚/头格
+ *     干燥且脚格水平线与眼到眼视线无方块阻挡；被围栏隔开等才拒绝，不猜半高方块偏移）；
  *   - 只有寻路预检明确成功且整条路线满足规则，目标才合格；预检作废（取消/世界变化）
  *     与真实不可达分开表达，调用方不得把作废当成目标不可达。
  */
 import { finitePosition } from '../shared/live_state.ts';
 import {
-  blockHasCollision,
   hasVanillaLineOfSight,
   isInWaterAt,
   mobEyeHeight,
   playerEyeHeight,
-  readBlockAt,
   type MobSighting,
   type ThreatBotLike,
 } from './threat.ts';
@@ -63,38 +62,22 @@ function hasBreakOrPlace(node: HuntPathNode): boolean {
 }
 
 /**
- * pathfinder getPathFromTo 的起点节点：floor 自身坐标；当自身站在半高/非空方块上、
- * 落点高度差 > 0.001 且 onGround=true 时起点 y+1（与 mineflayer-pathfinder 的
- * Move(p.x, p.y + offset, p.z) 判定同源，避免部分高度站立时空路径距离判错）。
- */
-function pathfinderStartNode(
-  bot: ThreatBotLike,
-  self: { x: number; y: number; z: number },
-): { x: number; y: number; z: number } {
-  const x = Math.floor(self.x);
-  const y = Math.floor(self.y);
-  const z = Math.floor(self.z);
-  let offset = 0;
-  if (self.y - y > 0.001 && bot.entity?.onGround === true && typeof bot.blockAt === 'function') {
-    const feetBlock = readBlockAt(bot, x, y, z);
-    if (feetBlock != null && blockHasCollision(feetBlock) === true) offset = 1;
-  }
-  return { x, y: y + offset, z };
-}
-
-/**
- * 空成功路径的近身可达性：pathfinder 的 GoalNear 在起点已处于近战半径内时返回空路径，
- * 空路径本身不是“已到达”的证明。距离判定与 GoalNear 同一取整方块坐标语义
- * （目标 floor、起点取 pathfinderStartNode 节点，三维距离 ≤ HUNT_MELEE_RANGE，
- * 不能拿原始浮点距离替代）；再要求双方脚/头格明确干燥、脚格水平线与眼到眼视线无方块
- * 碰撞阻挡（复用威胁判定的方块/视线适配）；方块/视线读不到一律不合格。
+ * 空成功路径的近身可达性：空路径本身不是“已到达”的证明，也不代表目标不可达。
+ * baritone 的 GoalNear 在取整脚格方块坐标上判三维欧氏距离 ≤ 半径；空路径没有引擎
+ * 起点节点可用，这里同样用双方脚格 floor 坐标计算距离（不保留 pathfinder 时代对半高
+ * 方块起点猜 y+1 的偏移：真实预检路线包含引擎自己的起点节点，由逐节点检查覆盖；
+ * 空路径兜底不猜未知偏移，拿不准就不放行）。再要求双方脚/头格明确干燥、脚格水平线
+ * 与眼到眼视线无方块碰撞阻挡（复用威胁判定的方块/视线适配）；方块/视线读不到一律不合格。
  */
 function meleeReachAllowed(bot: ThreatBotLike, target: MobSighting): boolean {
   const self = finitePosition(bot.entity?.position);
   const prey = finitePosition(target.position);
   if (self == null || prey == null) return false;
-  const start = pathfinderStartNode(bot, self);
-  const distance = Math.hypot(Math.floor(prey.x) - start.x, Math.floor(prey.y) - start.y, Math.floor(prey.z) - start.z);
+  const distance = Math.hypot(
+    Math.floor(prey.x) - Math.floor(self.x),
+    Math.floor(prey.y) - Math.floor(self.y),
+    Math.floor(prey.z) - Math.floor(self.z),
+  );
   if (distance > HUNT_MELEE_RANGE) return false;
   if (isInWaterAt(bot, self) !== false || isInWaterAt(bot, prey) !== false) return false;
   const footLine = hasVanillaLineOfSight(
@@ -111,17 +94,67 @@ function meleeReachAllowed(bot: ThreatBotLike, target: MobSighting): boolean {
   return hasVanillaLineOfSight(bot, selfEye, preyEye) === true;
 }
 
-/** 路线规则：空路径走近身可达；非空节点不挖不放、脚/头格明确干燥；读不到方块一律不合格。 */
+/**
+ * 从某个站位（路线终点）复核近身可达：把自身位置投影到终点块中心，沿用原 bot 的
+ * 方块读取与眼高，复用同一套视线/干燥/围栏判定，终点与目标之间被挡住（如围栏）会被拒。
+ */
+function meleeReachAllowedAt(
+  bot: ThreatBotLike,
+  point: { x: number; y: number; z: number },
+  target: MobSighting,
+): boolean {
+  const blockAt = typeof bot.blockAt === 'function' ? bot.blockAt.bind(bot) : undefined;
+  const projected: ThreatBotLike = {
+    ...(bot.game == null ? {} : { game: bot.game }),
+    ...(bot.registry == null ? {} : { registry: bot.registry }),
+    entity: {
+      ...(bot.entity ?? {}),
+      position: { x: point.x + 0.5, y: point.y, z: point.z + 0.5 },
+    },
+    ...(blockAt == null ? {} : { blockAt }),
+  };
+  return meleeReachAllowed(projected, target);
+}
+
+/**
+ * 路线规则：自身或目标位置读不到一律不合格；空路径或起点已在近战范围内（baritone 起点
+ * 已满足 GoalNear 时会返回只含起点或几个近身起点的成功路径）仍要走近身可达检查
+ * （视线/围栏/眼高）；其余路线节点（baritone 预检输出的脚格方块节点，含起点与终点）
+ * 不挖不放、脚/头格明确干燥，终点必须在近战距离内，并从终点站位复核近身可达；
+ * 读不到方块一律不合格。
+ */
 export function pathMeetsHuntRules(bot: ThreatBotLike, path: readonly HuntPathNode[], target: MobSighting): boolean {
   if (!Array.isArray(path)) return false;
   if (target == null || typeof target !== 'object') return false;
-  if (path.length === 0) return meleeReachAllowed(bot, target);
+  const self = finitePosition(bot.entity?.position);
+  const prey = finitePosition(target.position);
+  if (self == null || prey == null) return false;
   for (const node of path) {
     if (node == null || typeof node !== 'object') return false;
     if (hasBreakOrPlace(node)) return false;
     // isInWaterAt 返回 null 表示方块读不到；只有明确的 false 才代表干燥。
     if (isInWaterAt(bot, { x: node.x, y: node.y, z: node.z }) !== false) return false;
   }
+  if (path.length === 0) return meleeReachAllowed(bot, target);
+  const startDistance = Math.hypot(
+    Math.floor(prey.x) - Math.floor(self.x),
+    Math.floor(prey.y) - Math.floor(self.y),
+    Math.floor(prey.z) - Math.floor(self.z),
+  );
+  const last = path[path.length - 1]!;
+  // 非空路线无论起点是否已在近战范围，终点都必须在近战距离内。
+  const endDistance = Math.hypot(
+    Math.floor(prey.x) - Math.floor(last.x),
+    Math.floor(prey.y) - Math.floor(last.y),
+    Math.floor(prey.z) - Math.floor(last.z),
+  );
+  if (endDistance > HUNT_MELEE_RANGE) return false;
+  // 终点在近战距离内，仍要确认从终点站位到目标无围栏/实体阻挡且双方干燥。
+  const reachableAtEnd = meleeReachAllowedAt(bot, last, target);
+  if (!reachableAtEnd) return false;
+  // 起点已在 GoalNear 半径内：引擎可能只返回起点节点（零移动），不能因此跳过
+  // 当前站位的围栏/视线复核——真正要开打的是当前位置。
+  if (startDistance <= HUNT_MELEE_RANGE) return meleeReachAllowed(bot, target);
   return true;
 }
 

@@ -159,9 +159,19 @@ function captureChunkUncached (bot: Bot, chunkX: number, chunkZ: number): ChunkS
 export class MineflayerLoadedChunkSource implements LoadedChunkSource {
   private readonly bot: Bot
   private readonly scratch = new Vec3(0, 0, 0)
+  private revisionValue = 0
 
   constructor (bot: Bot) {
     this.bot = bot
+  }
+
+  /** Monotonic revision bumped by the main-thread world event hooks on chunk/block changes. */
+  get revision (): number {
+    return this.revisionValue
+  }
+
+  bumpRevision (): void {
+    this.revisionValue++
   }
 
   /** Dynamic so dimension changes (bot.game updated by mineflayer) apply without recreating the view. */

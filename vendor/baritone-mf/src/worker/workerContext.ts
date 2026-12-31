@@ -180,15 +180,30 @@ class WorkerWorld implements WorldLike {
   readonly minY: number
   readonly height: number
   private readonly mirror: WorldMirror
+  private readonly cachedWorld: MirrorCachedWorld | null
   private readonly border: WorldBorderLike
   private readonly dimension: DimensionInfo
 
-  constructor (mirror: WorldMirror, border: WorldBorderLike, dimension: DimensionInfo) {
+  constructor (
+    mirror: WorldMirror,
+    border: WorldBorderLike,
+    dimension: DimensionInfo,
+    cachedWorld: MirrorCachedWorld | null = null
+  ) {
     this.mirror = mirror
+    this.cachedWorld = cachedWorld
     this.minY = mirror.minY
     this.height = mirror.height
     this.border = border
     this.dimension = dimension
+  }
+
+  /**
+   * Combined monotonic revision of the loaded mirror and cached-chunk mirror; advances whenever
+   * either view may have changed so BreakGuardWorld caches invalidate on chunk/block/cache updates.
+   */
+  get revision (): number {
+    return this.mirror.revision + (this.cachedWorld?.revision ?? 0)
   }
 
   getState (x: number, y: number, z: number): BlockState | null {
@@ -391,7 +406,7 @@ export function createCalculationContext (
     getMinZ: () => border.minZ,
     getMaxZ: () => border.maxZ
   }
-  const world = new WorkerWorld(state.mirror, worldBorder, input.dimension)
+  const world = new WorkerWorld(state.mirror, worldBorder, input.dimension, state.cachedWorld)
   const entities: EntityLike[] = (input.avoidance?.entities ?? [])
     .map(entity => new WorkerAvoidanceEntity(entity) as unknown as EntityLike)
   const worldData = input.worldData ?? avoidanceWorldData(state, input.dimension, input.avoidance?.spawners ?? [])

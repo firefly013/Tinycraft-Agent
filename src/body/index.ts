@@ -9,14 +9,14 @@
  * 不做任何判断：不拦截、不筛选、不替模型决定。
  */
 import { createRequire } from 'node:module';
-import type { ActionContext, Body, GuardNote } from '../shared/body.ts';
+import { isHealthDrop, type ActionContext, type Body, type GuardNote } from '../shared/body.ts';
 import type { EventPhase, Kind, Level, LogEvent } from '../core/events.ts';
 import { classifyChat } from '../core/chat.ts';
 import { createBuildPrimitives } from './build.ts';
 import { TOOL_BY_NAME } from './catalog.ts';
 import type { McBuild } from './mcbuild.ts';
 import type { PlaceOps } from './place_bot.ts';
-import { assessCombat } from './combat.ts';
+import { assessCombat, type CombatPlan } from './combat.ts';
 import { combatPower, mobPower, readCombatSelf, type CombatSelf } from './combat_math.ts';
 import {
   inWaterState,
@@ -34,13 +34,15 @@ import {
   type HuntPathResult,
 } from './hunt.ts';
 import { runSafeRetreat, type RetreatDeps, type RetreatObservation, type RetreatOutcome } from './retreat.ts';
-import { createRetreatWalker } from './retreat_pathfinder.ts';
+import { createRetreatWalker } from './retreat_walker.ts';
 import { isAutoEatFood } from './food.ts';
 import { inventoryItems, stripNamespace } from './items.ts';
 import { ConditionTracker, type StateObservation } from './conditions.ts';
 import { createScriptPrimitive, type ScriptHost } from './script.ts';
 import { checkArgs } from '../shared/tools.ts';
 import { attachNavigator } from './navigator.ts';
+import { createBaritonePlugin } from 'baritone-mf';
+import { createLiquidBreakGuard } from './baritone_guard.ts';
 import { blockKnown, describeFindBlock, findNearestBlock } from './ores.ts';
 import { makePrimitives } from './primitives.ts';
 import { ObservationStore } from './slots.ts';
@@ -70,8 +72,6 @@ import { nearbyDrops, pickupDrops } from './pickup.ts';
 // 下运行时不可靠，统一走 createRequire。
 const require = createRequire(import.meta.url);
 const mineflayer = require('mineflayer') as { createBot(options: Record<string, unknown>): AnyBot };
-const collectBlock = (require('mineflayer-collectblock') as { plugin: (bot: AnyBot) => void }).plugin;
-const { plugin: pvpPlugin } = require('mineflayer-pvp') as { plugin: (bot: AnyBot) => void };
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -223,26 +223,17 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       // 吞掉：观测钩子失败不影响动作。
     }
   };
-  // 寻路收口：加载 pathfinder 插件 + 装液体守卫，返回唯一的 Navigator。
-  const nav = attachNavigator(bot, { onGuard: noteGuard });
+  // 寻路收口：先建唯一的 Navigator（读取 bot.baritone 动态判定就绪），再按需加载 baritone 插件。
+  // onUnavailable：粘滞配置失败或 worker 致命初始化失败时通知一次，走 fail-closed 的 system.error。
+  const nav = attachNavigator(bot, { onGuard: noteGuard, onUnavailable: failPathfinding });
   /** 身体关闭标记与控制扫描预检取消：close 后未完成的异步预检不再发事件/写状态。 */
   let bodyClosed = false;
   const scanAbort = new AbortController();
-  /** 自动寻路开关：出生时 Movements 初始化失败后停用，依赖寻路的反射不再武装。 */
-  let autoPathfindingEnabled = nav.available;
-  const canAutoPathfind = (): boolean => autoPathfindingEnabled && nav.available;
-  // mineflayer-pvp：战斗只走它，不另建路径。插件的 movements 置空：否则它在 attack()
-  // 时会用自己构造的默认 Movements 覆盖 ensureMovements() 装好的配置（会乱挖乱放）。
-  try {
-    bot.loadPlugin(pvpPlugin);
-    if (bot.pvp != null) bot.pvp.movements = null;
-  } catch (error: unknown) {
-    console.warn(
-      '[pvp] mineflayer-pvp 加载失败，攻击将直接报错：',
-      error instanceof Error ? error.message : String(error),
-    );
-  }
-  bot.loadPlugin(collectBlock);
+  /** 自动寻路开关：插件/world 未就绪前关闭，初始化失败后保持关闭（fail-closed），依赖寻路的反射不再武装。 */
+  let autoPathfindingEnabled = false;
+  let pathfindingFailed = false;
+  let spawned = false;
+  const spawnWaiters: Array<() => void> = [];
 
   /** 发射点统一入口：phase 缺省 point；enter/exit 由条件监测器带 phase/key 进来。 */
   const emit = (input: {
@@ -268,6 +259,81 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     });
   };
 
+  /** 插件加载/world 初始化失败：发 system.error 并停用自动寻路（不退回其它寻路）。 */
+  function failPathfinding(reason: string): void {
+    if (pathfindingFailed) return;
+    pathfindingFailed = true;
+    autoPathfindingEnabled = false;
+    nav.stop();
+    emit({
+      type: 'system.error',
+      kind: 'World',
+      level: 2,
+      text: `寻路不可用：${reason}；自动寻路已停用`,
+    });
+  }
+
+  const baritoneWorldReady = (): boolean => {
+    const baritone = bot.baritone;
+    if (baritone == null || typeof baritone !== 'object') return false;
+    if (baritone.pathWorker == null) return false;
+    const dimension = bot.game?.dimension;
+    return typeof dimension === 'string' && dimension !== '';
+  };
+
+  let baritoneLoadError: string | null = null;
+  /**
+   * 同步确认 baritone 插件与 world/pathWorker 就绪并切进 full 配置档。
+   * 未就绪（插件还在 mineflayer 注入队列、world 尚未初始化）保持等待；出生后仍缺插件或
+   * world 就绪但 ensureReady 失败（配置应用/事件注册失败，Navigator 进入粘滞不可用）才 fail-closed。
+   */
+  const syncPathfinding = (): void => {
+    if (bodyClosed || pathfindingFailed) return;
+    if (baritoneLoadError != null) {
+      failPathfinding(baritoneLoadError);
+      return;
+    }
+    if (bot.baritone == null) {
+      if (spawned) failPathfinding('baritone 插件加载后未注入 bot.baritone');
+      return;
+    }
+    if (!baritoneWorldReady()) return;
+    if (nav.ensureReady()) {
+      autoPathfindingEnabled = true;
+      return;
+    }
+    failPathfinding('baritone 初始化失败');
+  };
+
+  if (bot.baritone == null) {
+    if (typeof bot.loadPlugin !== 'function') {
+      baritoneLoadError = 'bot 不支持 loadPlugin，无法加载 baritone 插件';
+    } else {
+      const baritonePlugin = createBaritonePlugin({
+        dataDir: `./bots/${options.botName ?? options.username}/baritone`,
+        chatControl: false,
+        canBreak: createLiquidBreakGuard(),
+        workerSetupModule: new URL('./baritone_guard_worker.ts', import.meta.url).href,
+      });
+      try {
+        // 包一层接住插件在 mineflayer inject_allowed 内同步抛出的初始化异常，走 fail-closed 事件。
+        bot.loadPlugin((targetBot: AnyBot, botOptions?: unknown): void => {
+          try {
+            (baritonePlugin as (targetBot: AnyBot, botOptions?: unknown) => void)(targetBot, botOptions);
+          } catch (error: unknown) {
+            baritoneLoadError = `baritone 插件加载失败：${error instanceof Error ? error.message : String(error)}`;
+            failPathfinding(baritoneLoadError);
+          }
+        });
+      } catch (error: unknown) {
+        baritoneLoadError = `baritone 插件加载失败：${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+  }
+  if (baritoneLoadError != null) failPathfinding(baritoneLoadError);
+  else syncPathfinding();
+  const canAutoPathfind = (): boolean => autoPathfindingEnabled && nav.available;
+
   /* ── 统一条件监测器：持续状态成对（enter/exit），见 conditions.ts ── */
   const conditions = new ConditionTracker(
     (name, phase, key, draft) => {
@@ -285,33 +351,21 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     { ...(options.canStartReflex == null ? {} : { canBegin: options.canStartReflex }) },
   );
 
-  let spawned = false;
-  const spawnWaiters: Array<() => void> = [];
   const onSpawn = (): void => {
     spawned = true;
-    // Movements 依赖 registry 与插件注入，必须等 spawn 之后才构造；
-    // 注册表还没到位就不算失败，等下次 spawn 再试。
-    if (bot.registry != null) {
-      if (!nav.ensureMovements()) {
-        // ensureMovements 失败会把 Navigator 置为不可用（不复用默认自由度配置）；
-        // 这里发出错误并停掉依赖该配置的自动寻路（见下方 canAutoPathfind 闸门）。
-        autoPathfindingEnabled = false;
-        nav.stop();
-        emit({
-          type: 'system.error',
-          kind: 'World',
-          level: 2,
-          text: 'Movements 初始化失败：寻路不可用，自动寻路已停用（不会使用默认配置乱挖乱放）',
-        });
-      } else {
-        autoPathfindingEnabled = nav.available;
-      }
-    }
+    syncPathfinding();
     startVision();
     for (const resolve of spawnWaiters.splice(0)) resolve();
   };
   if (typeof bot.once === 'function') bot.once('spawn', onSpawn);
   else if (typeof bot.on === 'function') bot.on('spawn', onSpawn);
+  if (typeof bot.on === 'function') {
+    bot.on('game', () => {
+      syncPathfinding();
+      // baritone 插件自己的 game 监听可能排在本监听之后才初始化 world/pathWorker；补一次。
+      queueMicrotask(syncPathfinding);
+    });
+  }
 
   // 视觉：**等出生后**再动态加载。相机初始化第一行就读 `bot.entity.position`，
   // 在 wireBody 里提前构造会在 spawn 前失败（曾导致截图一直没生效）。
@@ -531,6 +585,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   /** 最近一次死亡的位置与维度：重生时一起告诉模型。死因不在这里，在上面的公屏文本里。 */
   let lastDeath: { x: number | null; y: number | null; z: number | null; dimension: string | null } | null = null;
   bot.on('death', () => {
+    // baritone 不会因死亡自动取消寻路：立即清路径/目标/输入（Runner 同步取消在飞动作）。
+    nav.stop();
     const pos = finitePosition(bot.entity?.position);
     lastDeath = {
       x: pos == null ? null : Math.floor(pos.x),
@@ -556,6 +612,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   let firstSpawnSeen = false;
   let lastSpawnDimension: string | null = null;
   bot.on('spawn', () => {
+    // 首次出生由 onSpawn 处理；重生/维度切换的 spawn 也同步一次寻路就绪（幂等）。
+    syncPathfinding();
     const current = typeof bot.game?.dimension === 'string' ? bot.game.dimension : null;
     // 首次出生不是"重生"；先记基线，不发事件。
     if (!firstSpawnSeen) {
@@ -598,6 +656,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   // 被踢/出错时身体已经不可用：打断在飞的动作和请求，但**不唤醒模型**——
   // 重连成功会发 L3，那才是能做事的时候。
   bot.on('kicked', (reason: unknown) => {
+    nav.stop();
     emit({
       type: 'system.kicked',
       kind: 'World',
@@ -644,20 +703,14 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     wet !== null && target.inWater !== null && target.inWater === wet;
 
   // 每秒扫一次；状态表达全部交给条件监测器（成对 enter/exit），身体侧不再有节流锁存。
-  /** 一次 KillAura 最多连续打多久：太长会把排队的模型动作也拖住。 */
-  const KILLAURA_MAX_MS = 30_000;
-  /** 硬上限：比循环上限多 5 秒，让还在跑的 attack/pathfinder 真的被 abort。 */
-  const KILLAURA_HARD_MS = KILLAURA_MAX_MS + 5_000;
   const DROP_PICKUP_MS = 5000;
   /**
-   * 自动拾取反射的调用方策略参数（拾取核心不藏默认值）：扫描半径、扫描间隔、
-   * 拾取预算、反射硬上限与无进展后的静默时间。
+   * 自动拾取反射的调用方显式策略参数（拾取核心不藏默认值）：扫描半径、扫描间隔与拾取预算。
+   * 不设反射级硬上限/无进展静默计时；停止只靠 context.signal（Stop/抢占/死亡/断线）与预算参数。
    */
   const PICKUP_RADIUS = 8;
   const PICKUP_INTERVAL_MS = 1_500;
   const PICKUP_TIMEOUT_MS = 12_000;
-  const PICKUP_HARD_MS = 25_000;
-  const PICKUP_GIVE_UP_MS = 60_000;
   /** 战斗/狩猎反射收尾的局部拾取显式参数（半径 12 格、预算 5 秒、最多 8 件）。 */
   const combatDropPickup = {
     radius: 12,
@@ -681,11 +734,34 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
    */
   const DANGER_CLEAR_SCANS = 30;
 
-  /** 按威胁从高到低列出目标，给模型看的“敌方战力”顺序。 */
+  /**
+   * 目标战力：整体或其任一攻击方式标 known=false 时数值含占位估算，不能当真实战力展示/排序；
+   * 返回 null 表示战力未知，调用方必须显示“战力未知”而不是占位数字。
+   */
+  const targetPower = (target: MobSighting): number | null => {
+    if (target.known === false) return null;
+    if (Array.isArray(target.attacks) && target.attacks.some((attack) => attack.known === false)) return null;
+    return mobPower(target);
+  };
+  /** 目标排序：未知战力置前（更保守），已知按战力从高到低，同分按距离。 */
+  const compareTargets = (a: MobSighting, b: MobSighting): number => {
+    const pa = targetPower(a);
+    const pb = targetPower(b);
+    if (pa == null && pb != null) return -1;
+    if (pa != null && pb == null) return 1;
+    if (pa != null && pb != null && pa !== pb) return pb - pa;
+    return a.distance - b.distance;
+  };
+  const targetPowerText = (target: MobSighting): string => {
+    const power = targetPower(target);
+    return power == null ? '战力未知' : String(power);
+  };
+
+  /** 按威胁从高到低列出目标，给模型看的“敌方战力”顺序；未知战力不显示占位数字。 */
   const orderText = (targets: readonly MobSighting[]): string =>
     [...targets]
-      .sort((a, b) => mobPower(b) - mobPower(a) || a.distance - b.distance)
-      .map((target) => `${target.name}(${mobPower(target)})`)
+      .sort(compareTargets)
+      .map((target) => `${target.name}(${targetPowerText(target)})`)
       .join('、');
 
   /** 危险 enter 的正文：裁决理由 + 双方战力。进行时文案已删——撤退由 flee 成对表达（B2）。 */
@@ -1077,7 +1153,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
    */
   const scanCombat = (scan: ThreatScan): void => {
     if (!combatEnabled || combatReflexRunning) return;
-    if (!canAutoPathfind()) return; // 寻路不可用：不武装依赖 pathfinder 配置的自动战斗/逃跑
+    if (!canAutoPathfind()) return; // 寻路不可用：不武装依赖寻路配置的自动战斗/逃跑
     if (bot.entity == null) return; // 还没出生：没有坐标就没法算战斗
     const self = combatSelf();
     if (self == null) return; // 血量未知：跳过战斗评估，不武装也不发结论。
@@ -1262,7 +1338,77 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
 
   /* ── 全局自动拾取：身体空闲 + 附近无威胁时，自己走过去捡掉落物 ── */
   let lastPickupAt = 0;
-  let pickupSuppressedUntil = 0;
+  /**
+   * 自动拾取的失败记忆（状态驱动，不设时间/次数上限）：
+   * 记录上一轮尝试失败后仍留在原处的掉落物身份（实体 id/对象身份 + 取整坐标）以及局部方块探针。
+   * 扫描只考虑不在失败集合里的掉落物：不可达/液体中的掉落物不会每个扫描节拍重复武装反射；
+   * 实体消失、换 id（对象更换）、位置变化或所在方块变化后记忆自然清理并允许重试。
+   */
+  interface PickupFailureRecord {
+    entity: object;
+    probe: string | null;
+  }
+  const pickupFailures = new Map<string, PickupFailureRecord>();
+  const pickupEntityTokens = new WeakMap<object, number>();
+  let nextPickupEntityToken = 1;
+  const pickupEntityToken = (entity: any): string => {
+    if (entity == null || typeof entity !== 'object') return 'unknown';
+    if (entity.id != null) return `id:${String(entity.id)}`;
+    let token = pickupEntityTokens.get(entity);
+    if (token == null) {
+      token = nextPickupEntityToken;
+      nextPickupEntityToken += 1;
+      pickupEntityTokens.set(entity, token);
+    }
+    return `obj:${token}`;
+  };
+  const pickupDropKey = (entity: any, position: { x: number; y: number; z: number }): string =>
+    `${pickupEntityToken(entity)}@${Math.round(position.x)},${Math.round(position.y)},${Math.round(position.z)}`;
+  const pickupBlockProbe = (position: { x: number; y: number; z: number }): string | null => {
+    try {
+      if (typeof bot.blockAt !== 'function') return null;
+      const x = Math.floor(position.x);
+      const y = Math.floor(position.y);
+      const z = Math.floor(position.z);
+      const blockName = (yy: number): string => {
+        const block = bot.blockAt(new Vec3(x, yy, z));
+        return block == null ? '?' : stripNamespace((block as { name?: unknown }).name) || '?';
+      };
+      return `${blockName(y)}|${blockName(y - 1)}`;
+    } catch {
+      // 方块读不到时不把探针当变化依据（仅保留实体身份/位置约束）。
+      return null;
+    }
+  };
+  const prunePickupFailures = (drops: ReturnType<typeof nearbyDrops>): void => {
+    if (pickupFailures.size === 0) return;
+    const current = new Map<string, { entity: any; position: { x: number; y: number; z: number } }>();
+    for (const drop of drops) current.set(pickupDropKey(drop.entity, drop.position), drop);
+    for (const [key, record] of pickupFailures) {
+      const present = current.get(key);
+      if (present == null || present.entity !== record.entity) {
+        pickupFailures.delete(key);
+        continue;
+      }
+      if (record.probe != null) {
+        const probe = pickupBlockProbe(present.position);
+        if (probe != null && probe !== record.probe) pickupFailures.delete(key);
+      }
+    }
+  };
+  const recordPickupFailures = (entities: readonly unknown[]): void => {
+    if (entities.length === 0) return;
+    const live = Object.values((bot.entities ?? {}) as Record<string, any>);
+    for (const value of entities) {
+      if (value == null || typeof value !== 'object') continue;
+      const entity = value as any;
+      if (entity.name !== 'item' || !live.includes(entity)) continue; // 已消失的不记失败
+      const position = finitePosition(entity.position);
+      if (position == null) continue;
+      const key = pickupDropKey(entity, position);
+      pickupFailures.set(key, { entity, probe: pickupBlockProbe(position) });
+    }
+  };
 
   const scanPickup = (scan: ThreatScan): void => {
     if (!canAutoPathfind()) return; // 寻路不可用：不武装依赖寻路的自动拾取
@@ -1270,13 +1416,14 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     // 模型/反射正在用身体时不抢；等它空下来再捡。
     if (current != null && current !== '空闲') return;
     const now = Date.now();
-    if (now < pickupSuppressedUntil) return;
     if (now - lastPickupAt < PICKUP_INTERVAL_MS) return;
     if (!scan.known) return; // 威胁未知：不按安全启动拾取
     if (scan.threats.length > 0) return;
-    const drops = nearbyDrops(bot, PICKUP_RADIUS);
+    const allDrops = nearbyDrops(bot, PICKUP_RADIUS);
+    prunePickupFailures(allDrops);
+    const drops = allDrops.filter((entry) => !pickupFailures.has(pickupDropKey(entry.entity, entry.position)));
     if (drops.length === 0) return;
-    // begin 幂等：拾取活跃期间不重复武装；执行体收尾后，掉落仍在就下一轮扫描重新武装——
+    // begin 幂等：拾取活跃期间不重复武装；执行体收尾后只有未失败的新掉落/移动后的掉落才重新武装——
     // "附近有掉落"与"身体正在捡"由 enter/exit 分开表达（B13）。
     lastPickupAt = now;
     conditions.begin(PICKUP_REFLEX, { count: drops.length });
@@ -1327,11 +1474,61 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   };
   bot.on('physicsTick', checkFalling);
 
-  /** 战斗反射的执行体：只打敌对威胁，同层按战力从高到低；攻击中持续点检自身血量与威胁变化。 */
+  /** 战斗/狩猎期间自身掉血中止阈值：与 Navigator/goTo 掉血停手同一阈值（基线起累计 ≥3 点）。 */
+  const COMBAT_HEALTH_DROP_THRESHOLD = 3;
+  const formatHealthValue = (value: number): string =>
+    Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+  interface HealthSample {
+    health: number;
+    baseline: number;
+    dropped: boolean;
+  }
+  /**
+   * 战斗/狩猎执行体的自身血量基线监测：起始血量读不到时等首次读数作基线，不按 20 猜测；
+   * 相对基线累计下降达到阈值即判掉血，供执行体中止当前攻击并转撤退/停止移动。
+   */
+  const createHealthWatch = (): { sample(): HealthSample | null } => {
+    let baseline: number | null = null;
+    return {
+      sample(): HealthSample | null {
+        const health = readHealth(bot);
+        if (health == null) return null;
+        if (baseline == null) baseline = health;
+        return { health, baseline, dropped: health <= baseline - COMBAT_HEALTH_DROP_THRESHOLD };
+      },
+    };
+  };
+  const healthDropReason = (sample: HealthSample): string =>
+    `战斗中掉血（${formatHealthValue(sample.baseline)} → ${formatHealthValue(sample.health)}）`;
+  const fightHealthDropPlan = (sample: HealthSample | null, fallbackReason?: string): CombatPlan => ({
+    action: 'flee',
+    ttk: 0,
+    ttd: 0,
+    reason: sample != null ? healthDropReason(sample) : (fallbackReason ?? '战斗中掉血中止'),
+  });
+  /** attack 原语在 HealthDrop 时可能以回执文本报告（不依赖其返回类型）；命中即按掉血中止处理。 */
+  const attackReportedHealthDrop = (text: string): boolean => text.includes('中止攻击') && text.includes('掉血');
+
+  /** 攻击后目标是否仍活着（实体仍在、未失效且血量未归零）；用于攻击原语正常返回后避免原地重打。 */
+  const targetStillAlive = (id: number): boolean => {
+    const raw = (bot.entities as Record<string, any> | undefined)?.[String(id)];
+    if (raw == null) return false;
+    if (raw.isValid === false || raw.dead === true || raw.isAlive === false) return false;
+    const health = Number(raw.health);
+    return !(Number.isFinite(health) && health <= 0);
+  };
+
+  /**
+   * 战斗反射的执行体：只打敌对威胁，同层按战力从高到低；攻击中持续点检自身血量与威胁变化。
+   * 不设固定最长战斗时长：仅由 context.signal（Stop/抢占/死亡/断线）、无法战斗时的撤退、
+   * 目标消失/死亡与攻击原语正常返回收口；攻击中仍按 250ms 节拍动态复核。
+   */
   const runKillAura = async (context: ActionContext): Promise<void> => {
-    const deadline = Date.now() + KILLAURA_MAX_MS;
-    while (!context.signal.aborted && Date.now() < deadline) {
+    const healthWatch = createHealthWatch();
+    while (!context.signal.aborted) {
       if (!canAutoPathfind()) return; // 寻路不可用：停止自动追击/战斗
+      // 掉血监测：相对基线累计下降达到阈值即中止战斗并转撤退，不再按新基线重新接战。
+      const healthSample = healthWatch.sample();
       // 血量未知：跳过战斗评估——不凭猜测攻击、不武装逃跑、不发安全结论。
       const self = combatSelf();
       if (self == null) return;
@@ -1339,6 +1536,10 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       const wet = selfInWater();
       const scan = refreshThreats();
       const threats = scan.threats;
+      if (healthSample?.dropped) {
+        signalFlee(self, threats, fightHealthDropPlan(healthSample));
+        return;
+      }
       if (threats.length > 0) {
         const plan = assessCombat(self, threats);
         // 打到一半发现打不过：停手，改走与 scanCombat 相同的撤退路径（A3），不做"逃 10 格"这种无效动作。
@@ -1355,7 +1556,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         await pickupDrops(bot, context, { ...combatDropPickup, threatTracker });
         return;
       }
-      const target = [...targets].sort((a, b) => mobPower(b) - mobPower(a) || a.distance - b.distance)[0];
+      const target = [...targets].sort(compareTargets)[0];
       if (target == null) return;
       // attack 可能追一个目标几十秒：子控制器让点检能中止当前攻击，而不是打完整个目标才发现打不过。
       const attackAbort = new AbortController();
@@ -1363,12 +1564,33 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       if (context.signal.aborted) attackAbort.abort();
       else context.signal.addEventListener('abort', forwardAbort, { once: true });
       let attackDone = false;
-      const attackPromise = runPrimitive('attack', { entityId: target.id }, reflexContext(attackAbort.signal)).finally(
-        () => {
+      let attackText = '';
+      let attackError: unknown = null;
+      const attackPromise = runPrimitive('attack', { entityId: target.id }, reflexContext(attackAbort.signal))
+        .then(
+          (text: string) => {
+            attackText = text;
+            return text;
+          },
+          (error: unknown) => {
+            attackError = error;
+            throw error;
+          },
+        )
+        .finally(() => {
           attackDone = true;
-        },
-      );
+        });
       let fleeNow = false;
+      const fleeByHealthDrop = (sample: HealthSample | null, hostiles: readonly MobSighting[]): void => {
+        const selfNow = combatSelf() ?? self;
+        const fallbackReason =
+          isHealthDrop(attackError) && attackError instanceof Error
+            ? attackError.message
+            : attackReportedHealthDrop(attackText)
+              ? '战斗攻击报告掉血中止'
+              : undefined;
+        signalFlee(selfNow, hostiles, fightHealthDropPlan(sample, fallbackReason));
+      };
       try {
         while (!attackDone && !context.signal.aborted) {
           await Promise.race([
@@ -1379,12 +1601,20 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
             new Promise<void>((resolve) => setTimeout(resolve, 250)),
           ]);
           if (attackDone || context.signal.aborted) break;
-          // 血量未知：跳过这次点检——不凭猜测判逃跑（外层循环顶部会按同一跳过收口）。
+          const currentHealth = healthWatch.sample();
           const currentSelf = combatSelf();
-          if (currentSelf == null) continue;
           const currentScan = refreshThreats();
           // 已知威胁照常点检；扫描未知且无已知威胁时不宣告安全、继续攻击当前目标。
           const currentThreats = currentScan.threats;
+          // 自身掉血达到阈值：不等目标死亡/攻击结束，立即中止攻击转撤退。
+          if (currentHealth?.dropped) {
+            fleeByHealthDrop(currentHealth, currentThreats.length > 0 ? currentThreats : targets);
+            attackAbort.abort();
+            fleeNow = true;
+            break;
+          }
+          // 血量未知：跳过这次点检——不凭猜测判逃跑（外层循环顶部会按同一跳过收口）。
+          if (currentSelf == null) continue;
           if (currentThreats.length > 0) {
             const plan = assessCombat(currentSelf, currentThreats);
             if (plan.action === 'flee') {
@@ -1399,8 +1629,19 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         context.signal.removeEventListener('abort', forwardAbort);
       }
       await attackPromise.catch(() => undefined);
-      if (fleeNow || context.signal.aborted) return;
+      if (context.signal.aborted) return;
+      if (fleeNow) return;
+      // 攻击原语返回/抛错后再次核对掉血（攻击可能在两次点检之间结束或原语直接报告 HealthDrop）。
+      const postHealth = healthWatch.sample();
+      const reportedHealthDrop = isHealthDrop(attackError) || attackReportedHealthDrop(attackText);
+      if (reportedHealthDrop || postHealth?.dropped) {
+        const hostiles = refreshThreats().threats;
+        fleeByHealthDrop(postHealth?.dropped ? postHealth : null, hostiles.length > 0 ? hostiles : targets);
+        return;
+      }
       await pickupDrops(bot, context, { ...combatDropPickup, threatTracker });
+      // 攻击原语正常返回但目标仍活着（未击杀/启动失败/目标仍存在）：本轮收口，不原地死循环。
+      if (targetStillAlive(target.id)) return;
     }
   };
 
@@ -1410,16 +1651,24 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
    * 攻击期间每 250ms 动态复核：完整威胁集合（有威胁立即让位给战斗/逃跑并退出狩猎）、
    * 目标存在性与干燥状态、统一狩猎准入（候选 + 受限路线）。目标进水/水状态未知/路线失效
    * 立即中止攻击并按 id+取整坐标放弃，不再打它；位置变化或下一轮扫描清理后重新评估。
-   * 攻击原语返回但目标仍活着（启动失败、90 秒未击杀、抛错）同样放弃，不让同一目标原地死循环；
+   * 攻击原语返回但目标仍活着（启动失败、提前返回或抛错）同样放弃，不让同一目标原地死循环；
    * 只有目标死亡/消失才继续下一个目标。攻击原语挂起或异常都不会卡死身体锁。
    * 更高优先级反射抢占时信号 abort，子控制器立即中止攻击原语。
    */
   const runHunt = async (context: ActionContext): Promise<void> => {
     // 受限寻路配置装不上（或 Navigator 已不可用）就不狩猎：不能拿 full/默认自由度去追猎。
-    if (!canAutoPathfind() || !nav.ensureMovements('hunt')) return;
+    if (!canAutoPathfind() || !nav.ensureReady('hunt')) return;
+    const healthWatch = createHealthWatch();
     let yieldToThreat = false;
+    let healthDropAborted = false;
     try {
       while (!context.signal.aborted) {
+        // 掉血中止：不再继续移动/追猎下一个目标。
+        const healthSample = healthWatch.sample();
+        if (healthSample?.dropped) {
+          healthDropAborted = true;
+          break;
+        }
         // 每轮重新算一次水层：追到水边就别继续追水里的目标。
         const wet = selfInWater();
         const scan = refreshThreats();
@@ -1435,7 +1684,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         const targets = await huntTargets(bot, huntCandidates(scan, wet), probeHuntPath, context.signal);
         if (context.signal.aborted) break;
         if (targets.length === 0) break;
-        const target = [...targets].sort((a, b) => mobPower(b) - mobPower(a) || a.distance - b.distance)[0];
+        const target = [...targets].sort(compareTargets)[0];
         if (target == null) break;
         // attack 可能追一个目标很久：子控制器让 250ms 动态复核能立即中止当前攻击；
         // reviewAbort 单独管本轮路线预检，攻击一旦完成就立即作废在飞预检，不等待搜索结束。
@@ -1448,19 +1697,26 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         if (context.signal.aborted) forwardAbort();
         else context.signal.addEventListener('abort', forwardAbort, { once: true });
         let attackDone = false;
+        let attackText = '';
         let attackError: unknown = null;
         const attackPromise = runPrimitive('attack', { entityId: target.id }, reflexContext(attackAbort.signal))
-          .catch((error: unknown) => {
-            // 攻击原语异常不能抛穿狩猎反射：记下来按“未击杀”收口（目标活着就放弃），
-            // 否则同一轮会立刻重打同一目标形成死循环；下面会如实打日志，不静默吞掉。
-            attackError = error;
-            return '';
-          })
+          .then(
+            (text: string) => {
+              attackText = text;
+              return text;
+            },
+            (error: unknown) => {
+              // 攻击原语异常不能抛穿狩猎反射：记下来按“未击杀”收口（目标活着就放弃），
+              // 否则同一轮会立刻重打同一目标形成死循环；下面会如实打日志，不静默吞掉。
+              attackError = error;
+              return '';
+            },
+          )
           .finally(() => {
             attackDone = true;
             reviewAbort.abort();
           });
-        let outcome: 'finished' | 'abandoned' | 'gone' | 'threat' = 'finished';
+        let outcome: 'finished' | 'abandoned' | 'gone' | 'threat' | 'health-drop' = 'finished';
         try {
           while (!attackDone && !context.signal.aborted) {
             await Promise.race([
@@ -1471,6 +1727,13 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
               new Promise<void>((resolve) => setTimeout(resolve, 250)),
             ]);
             if (attackDone || context.signal.aborted) break;
+            // 自身掉血达到阈值：立即中止攻击，不再追猎下一个目标。
+            const currentHealth = healthWatch.sample();
+            if (currentHealth?.dropped) {
+              attackAbort.abort();
+              outcome = 'health-drop';
+              break;
+            }
             // 统一刷新共享威胁扫描：威胁让位、目标状态与路线复核都基于同一次扫描。
             const currentScan = refreshThreats();
             // 1) 完整威胁集合：任何已知威胁都让位（即使扫描因其他目标未知）；统一扫描入口判逃跑
@@ -1538,6 +1801,18 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         }
         await attackPromise;
         if (context.signal.aborted) return;
+        const postHealth = healthWatch.sample();
+        const attackHealthDrop =
+          outcome === 'health-drop' ||
+          isHealthDrop(attackError) ||
+          attackReportedHealthDrop(attackText) ||
+          postHealth?.dropped === true;
+        if (attackHealthDrop) {
+          healthDropAborted = true;
+          const currentRaw = liveHuntEntity(target.id);
+          abandonHuntTarget(target.id, finitePosition(currentRaw?.position) ?? target.position);
+          break;
+        }
         if (attackError != null) {
           console.warn(
             '[hunt] 攻击原语异常：',
@@ -1549,7 +1824,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
           break;
         }
         if (outcome === 'abandoned' || outcome === 'gone') continue;
-        // 攻击原语正常返回但目标仍活着 = 没打死（启动失败/90 秒超时等）：同样放弃，
+        // 攻击原语正常返回但目标仍活着 = 没打死（启动失败/提前返回等）：同样放弃，
         // 避免下一个循环立刻重打；目标消失或血量归零才视为击杀，继续找下一个。
         const afterRaw = liveHuntEntity(target.id);
         if (afterRaw != null) {
@@ -1558,13 +1833,13 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         }
       }
     } finally {
-      nav.ensureMovements('full');
+      nav.ensureReady('full');
     }
-    if (context.signal.aborted || yieldToThreat) return;
+    if (context.signal.aborted || yieldToThreat || healthDropAborted) return;
     await pickupDrops(bot, context, { ...combatDropPickup, threatTracker });
   };
 
-  /** 反射分发：按名字选执行体；拾取与战斗执行体自带硬超时，避免 pathfinder 卡住锁死身体；其余靠 abort 信号收口。 */
+  /** 反射分发：按名字选执行体；停止/抢占统一由 abort 信号收口，不设反射级隐藏超时。 */
   const reflex = async (name: string, signal: AbortSignal): Promise<void> => {
     const context = reflexContext(signal);
     if (name === MLG_REFLEX) {
@@ -1607,17 +1882,9 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
         conditions.end(PICKUP_REFLEX);
         return;
       }
-      // 硬上限：pathfinder 卡住时 pickupDrops 里的单次超时可能被绕过，
-      // 反射本身再兜一层，别把身体锁死（真机出现过 pickup 403 秒不动）。
-      const pickupAbort = new AbortController();
-      const forwardAbort = (): void => pickupAbort.abort();
-      if (signal.aborted) pickupAbort.abort();
-      else signal.addEventListener('abort', forwardAbort, { once: true });
-      const hardTimer = setTimeout(() => pickupAbort.abort(), PICKUP_HARD_MS);
-      (hardTimer as { unref?: () => void }).unref?.();
-      let picked = 0;
+      const failedThisRound: unknown[] = [];
       try {
-        picked = await pickupDrops(bot, reflexContext(pickupAbort.signal), {
+        await pickupDrops(bot, context, {
           radius: PICKUP_RADIUS,
           budgetMs: PICKUP_TIMEOUT_MS,
           maxItems: 16,
@@ -1625,19 +1892,14 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
           waitMs: 800,
           gotoTimeoutMs: 8_000,
           threatTracker,
+          onItemFailed: (entity) => failedThisRound.push(entity),
         });
       } finally {
-        clearTimeout(hardTimer);
-        signal.removeEventListener('abort', forwardAbort);
+        recordPickupFailures(failedThisRound);
         // abort 路径也走这里：exit 必发，状态不永久 active。
         conditions.end(PICKUP_REFLEX);
       }
       lastPickupAt = Date.now();
-      // 没有进展或仍有掉落目标才静默一会儿，别每 1.5 秒试一次；
-      // 部分成功且已没有剩余目标不静默（不能把部分成功当完全失败）。
-      if (picked === 0 || nearbyDrops(bot, PICKUP_RADIUS).length > 0) {
-        pickupSuppressedUntil = Date.now() + PICKUP_GIVE_UP_MS;
-      }
       return;
     }
     if (name === HUNT_REFLEX) {
@@ -1655,19 +1917,9 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     if (name !== COMBAT_REFLEX || !combatEnabled) return;
     if (combatReflexRunning) return;
     combatReflexRunning = true;
-    // 硬超时：attack 里的 pathfinder.goto 可能卡住（真机对着水里的羊卡了 113 秒），
-    // 只靠循环条件兜不住，必须让底层 context.signal 真的 abort。
-    const combatAbort = new AbortController();
-    const forwardAbort = (): void => combatAbort.abort();
-    if (signal.aborted) combatAbort.abort();
-    else signal.addEventListener('abort', forwardAbort, { once: true });
-    const hardTimer = setTimeout(() => combatAbort.abort(), KILLAURA_HARD_MS);
-    (hardTimer as { unref?: () => void }).unref?.();
     try {
-      await runKillAura(reflexContext(combatAbort.signal));
+      await runKillAura(context);
     } finally {
-      clearTimeout(hardTimer);
-      signal.removeEventListener('abort', forwardAbort);
       combatReflexRunning = false;
       conditions.end(COMBAT_REFLEX);
     }
@@ -1711,9 +1963,11 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     raw: () => bot,
     close: () => {
       bodyClosed = true;
+      nav.stop();
       scanAbort.abort();
       shutdownScript();
       clearInterval(scanTimer);
+      pickupFailures.clear();
       conditions.close();
       bot.quit();
     },

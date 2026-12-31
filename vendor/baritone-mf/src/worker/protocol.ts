@@ -322,7 +322,13 @@ export type MainToWorkerMessage =
   | CacheRegionEvictMessage
   | ScanRequestMessage
 
+/** Sent once after worker setup (including workerSetupModule import) completed successfully. */
+export interface WorkerReadyMessage {
+  type: 'ready'
+}
+
 export type WorkerToMainMessage =
+  | WorkerReadyMessage
   | SearchProgressMessage
   | SearchResultMessage
   | ScanResultMessage

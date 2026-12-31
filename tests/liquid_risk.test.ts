@@ -128,3 +128,74 @@ test('液体判定：搜索预算耗尽返回 unknown 风险，不能按无风�
   assert.equal(risk?.kind, 'unknown');
   assert.equal(risk?.where, '脚下');
 });
+
+test('默认不设访问格数上限：开阔平地完整判定返回安全而不是 unknown，同一格只读一次', () => {
+  const AIR = { name: 'air', boundingBox: 'empty' };
+  const STONE = { name: 'stone', boundingBox: 'block' };
+  const reads = new Map<string, number>();
+  const blockAt = (x: number, y: number, z: number) => {
+    const key = `${x},${y},${z}`;
+    reads.set(key, (reads.get(key) ?? 0) + 1);
+    return y === 63 ? STONE : AIR;
+  };
+  const risk = liquidReachRisk({
+    blockAt,
+    bodyCells: [{ x: 0, y: 64, z: 0, where: '脚下' }],
+  });
+  assert.equal(risk, null, '开阔平地没有液源，不能因隐含预算把安全格误判 unknown');
+  let total = 0;
+  for (const count of reads.values()) {
+    assert.equal(count, 1, '单次调用内同一格最多向 blockAt 读一次');
+    total += count;
+  }
+  assert.ok(total > 1000, '仍做完整洪水判定（展开水平 7 格与向上 24 格），不是邻格近似');
+  assert.ok(total < 6000, `完整判定配合单格缓存后读取次数应显著下降，实际 ${total}`);
+});
+
+test('完整判定性能基准：开阔平地单次调用耗时合理且不随访问格数误拒', () => {
+  const AIR = { name: 'air', boundingBox: 'empty' };
+  const STONE = { name: 'stone', boundingBox: 'block' };
+  const blockAt = (_x: number, y: number) => (y === 63 ? STONE : AIR);
+  const input = {
+    blockAt,
+    bodyCells: [{ x: 0, y: 64, z: 0, where: '脚下' as const }],
+  };
+  liquidReachRisk(input); // 预热
+  const rounds = 10;
+  const started = Date.now();
+  for (let i = 0; i < rounds; i += 1) {
+    assert.equal(liquidReachRisk(input), null);
+  }
+  const averageMs = (Date.now() - started) / rounds;
+  // 阈值只防退化回毛刺/超时级实现，真实平均值远低于此（实测见报告）。
+  assert.ok(averageMs < 50, `开阔平地完整判定平均耗时过高：${averageMs.toFixed(2)}ms`);
+});
+
+test('显式 maxHorizontal 仍按调用方参数截断；默认水与岩浆共用 7 格水平预算（岩浆偏保守）', () => {
+  const AIR = { name: 'air', boundingBox: 'empty' };
+  const STONE = { name: 'stone', boundingBox: 'block' };
+  const WATER = { name: 'water', boundingBox: 'empty' };
+  const LAVA = { name: 'lava', boundingBox: 'empty' };
+  // 水平 4 格水源：maxHorizontal 默认 7 检出；显式 3 不检出。
+  const blockAt = (x: number, y: number, z: number) => {
+    if (y === 63) return STONE;
+    if (x === 4 && y === 64 && z === 0) return WATER;
+    return AIR;
+  };
+  assert.deepEqual(liquidReachRisk({ blockAt, bodyCells: [{ x: 0, y: 64, z: 0, where: '脚下' }] }), {
+    kind: 'water',
+    where: '脚下',
+  });
+  assert.equal(liquidReachRisk({ blockAt, bodyCells: [{ x: 0, y: 64, z: 0, where: '脚下' }], maxHorizontal: 3 }), null);
+
+  // 岩浆在 4 格水平处当前也按 maxHorizontal=7 检出（实现与水共用预算，比岩浆实际 3 格保守）。
+  const lavaBlockAt = (x: number, y: number, z: number) => {
+    if (y === 63) return STONE;
+    if (x === 4 && y === 64 && z === 0) return LAVA;
+    return AIR;
+  };
+  assert.deepEqual(liquidReachRisk({ blockAt: lavaBlockAt, bodyCells: [{ x: 0, y: 64, z: 0, where: '脚下' }] }), {
+    kind: 'lava',
+    where: '脚下',
+  });
+});

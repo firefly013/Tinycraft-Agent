@@ -18,7 +18,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
 import { num } from '../shared/live_state.ts';
-import { clearStuckPathfinderMining } from './dig_guard.ts';
 import { findInventoryItemByName, inventoryItems, stripNamespace } from './items.ts';
 import {
   CUSHION_ITEMS,
@@ -1120,7 +1119,6 @@ async function executeBlock(bot: any, plan: MlgPlan, signal?: AbortSignal): Prom
     if (plan.spec.id === 'cobweb') {
       const web = blockAt(bot, placedCell);
       if (stripNamespace(web?.name) === 'cobweb') {
-        clearStuckPathfinderMining(bot);
         await digWithAbort(bot, web, signal);
       }
     }

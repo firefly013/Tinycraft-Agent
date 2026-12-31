@@ -11,11 +11,15 @@ export enum PathCalculationResultType {
 }
 
 /**
- * Why a FAILURE result happened:
+ * Why a search did not produce a path:
  * - exhausted: the search space was exhausted (proven no path under the current world view)
- * - timeout: the search stopped on its primary/failure timeout without exhausting the graph
+ * - timeout: the search stopped on its primary/failure timeout without exhausting the graph;
+ *   non-terminal and retryable
+ * - exception: the search/worker failed with an error (engine exception, malformed result,
+ *   worker promise rejection / worker error / exit). The error text is exposed through
+ *   PathingBehavior#getLastCalcError().
  */
-export type PathFailureReason = 'exhausted' | 'timeout'
+export type PathFailureReason = 'exhausted' | 'timeout' | 'exception'
 
 export class PathCalculationResult {
   static readonly Type = PathCalculationResultType

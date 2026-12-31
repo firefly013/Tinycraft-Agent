@@ -290,6 +290,22 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
   }
 
   /**
+   * Fatal path-worker initialization error (worker failed before ready / setup module failed),
+   * or null when healthy. Delegates to the current per-dimension worker client; a dimension
+   * switch replaces the client and thereby resets the state.
+   */
+  getFatalError (): string | null {
+    const worker = this.pathWorker as (PathWorkerClient & { getFatalError?: () => string | null }) | null
+    return worker?.getFatalError?.() ?? null
+  }
+
+  /** Bump the main-thread world view revision (chunk/block/cache changes invalidate guard caches). */
+  private bumpWorldRevision (): void {
+    const world = this.playerContext.world() as { bumpRevision?: () => void }
+    world.bumpRevision?.()
+  }
+
+  /**
    * Read-only route preflight using the path worker/A* without touching the live goal, path,
    * process or inputs. Defaults to the current settings snapshot; see PreflightPathOptions.
    */
@@ -339,6 +355,7 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
    * closed the old world cache and initialized the new one.
    */
   handleWorldChanged (descriptor: InitWorldOptions): void {
+    this.bumpWorldRevision()
     const { name } = parseDimensionName(descriptor.dimensionName)
     const dimension: DimensionInfo = {
       name,
@@ -373,6 +390,7 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
       currentWorld.cache.setPacker(this.packerClient)
       currentWorld.cache.setChunkListener(chunk => {
         if (this.worldProvider.getCurrentWorld() === currentWorld) {
+          this.bumpWorldRevision()
           this.pathWorker?.cacheChunk(chunkToCacheMessage(chunk))
         }
       })
@@ -380,6 +398,7 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
         if (this.worldProvider.getCurrentWorld() !== currentWorld) {
           return
         }
+        this.bumpWorldRevision()
         if (event.type === 'chunk') {
           this.pathWorker?.cacheChunkEvict(event.chunkX, event.chunkZ)
         } else {
@@ -390,6 +409,7 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
       for (const chunk of currentWorld.cache.getAllCachedChunks()) {
         this.pathWorker.cacheChunk(chunkToCacheMessage(chunk))
       }
+      this.bumpWorldRevision()
     }
     if (oldPathWorker !== null) {
       void oldPathWorker.terminate().catch(error => {
@@ -428,16 +448,19 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
    * worker when the packer finishes (asynchronously in production).
    */
   handleChunkColumnLoad (snapshot: ChunkSnapshot | null, _chunkX: number, _chunkZ: number): void {
+    this.bumpWorldRevision()
     if (snapshot !== null) {
       this.pathWorker?.chunkLoad(snapshot)
     }
   }
 
   handleChunkColumnUnload (chunkX: number, chunkZ: number): void {
+    this.bumpWorldRevision()
     this.pathWorker?.chunkUnload(chunkX, chunkZ)
   }
 
   handleBlockUpdate (x: number, y: number, z: number, stateId: number): void {
+    this.bumpWorldRevision()
     this.pathWorker?.blockUpdate(x, y, z, stateId)
   }
 

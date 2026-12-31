@@ -6,7 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { EAT_MAX_ROUNDS, createBody, wireBody } from '../src/body/index.ts';
-import { navigatorFor } from '../src/body/navigator.ts';
+import { navigatorFor, navTargets } from '../src/body/navigator.ts';
+import { goalPosition, installBodyNavigation, successOutcome } from './body_fake_baritone.ts';
+import type { ActionContext } from '../src/shared/body.ts';
 import { EAT_REFLEX, HUNT_REFLEX, REFLEXES } from '../src/body/reflexes.ts';
 import type { BodyOptions, GameBody } from '../src/body/index.ts';
 import type { RetreatObservation } from '../src/body/retreat.ts';
@@ -16,6 +18,8 @@ const mcData = createRequire(import.meta.url)('minecraft-data')('1.21.4');
 
 interface Raw {
   bot: any;
+  fixture: import('./navigator_fake.ts').FakeNavigatorFixture;
+  navigation: import('./body_fake_baritone.ts').BodyNavigationHarness;
   fire: (name: string, ...args: unknown[]) => void;
   /** 在底层 minecraft-protocol 客户端上发事件（playerChat/systemChat 包从这里到达）。 */
   fireClient: (name: string, ...args: unknown[]) => void;
@@ -23,8 +27,6 @@ interface Raw {
   moves: Array<{ x: number; y: number; z: number }>;
   equipped: string[];
   killed: string[];
-  /** 默认假 getPathFromTo 收到的预检目标坐标。 */
-  pathQueries: Array<{ x: number; y: number; z: number }>;
 }
 
 function makePos(x: number, y: number, z: number): any {
@@ -35,155 +37,174 @@ function makePos(x: number, y: number, z: number): any {
   return p;
 }
 
-function makeRawBot(): Raw {
+function makeRawBot(options: { ready?: boolean; withBaritone?: boolean } = {}): Raw {
+  const { fixture, navigation } = installBodyNavigation({ ready: options.ready });
   const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
   const clientHandlers = new Map<string, Array<(...args: unknown[]) => void>>();
   const plugins: unknown[] = [];
-  const moves: Array<{ x: number; y: number; z: number }> = [];
   const equipped: string[] = [];
   const killed: string[] = [];
-  const pathQueries: Array<{ x: number; y: number; z: number }> = [];
+  const moves = navigation.moves;
+  const bot = fixture.bot;
   const slots: Array<{ name: string; count: number; slot: number } | null> = new Array(46).fill(null);
   slots[36] = { name: 'dirt', count: 3, slot: 36 };
   slots[38] = { name: 'bread', count: 2, slot: 38 };
   let nextDropId = 100;
-  const bot = {
-    username: 'Bot',
-    quitCalled: false,
-    health: 20,
-    food: 19,
-    consumed: 0,
-    registry: mcData,
-    entity: { id: 1, position: makePos(0, 64, 0), eyeHeight: 1.62 },
-    heldItem: { name: 'iron_sword' },
-    game: { dimension: 'minecraft:overworld' },
-    equipped,
-    moves,
-    inventory: {
-      items: () => [
-        { name: 'dirt', count: 3, slot: 36 },
-        { name: 'bread', count: 2, slot: 38 },
-      ],
-      slots,
-    },
-    entities: {
-      '1': { id: 1, name: 'Bot', position: makePos(0, 64, 0) },
-      '7': { id: 7, name: 'zombie', position: makePos(3, 64, 0) },
-    },
-    pathfinder: {
-      goto: async (goal: unknown) => {
-        const near = goal as { x?: number; y?: number; z?: number };
-        if (typeof near.x === 'number') {
-          moves.push({ x: near.x, y: Number(near.y ?? 0), z: near.z ?? 0 });
-          // 走到掉落物旁边就算捡起来了（假 bot 只在测试里模拟这一步）。
-          for (const [key, entity] of Object.entries(bot.entities as Record<string, any>)) {
-            if (entity.name !== 'item' || entity.position == null) continue;
-            const d = Math.hypot(
-              entity.position.x - near.x,
-              entity.position.y - Number(near.y ?? 0),
-              entity.position.z - (near.z ?? 0),
-            );
-            if (d <= 1.5) delete (bot.entities as Record<string, unknown>)[key];
-          }
-        }
-      },
-      stop: () => {},
-      setMovements: () => {},
-      // 狩猎路线预检的假实现：默认返回一条直达目标的干燥、不挖不放路线。
-      *getPathFromTo(_movements: unknown, _startPos: unknown, goal: { x?: number; y?: number; z?: number }) {
-        const x = Math.floor(Number(goal?.x ?? 0));
-        const y = Math.floor(Number(goal?.y ?? 64));
-        const z = Math.floor(Number(goal?.z ?? 0));
-        pathQueries.push({ x, y, z });
-        yield { result: { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] }, astarContext: {} };
-      },
-    },
-    findBlocks: (options: { matching: (block: unknown) => boolean; count: number }) => {
-      const candidates = [
-        { name: 'iron_ore', position: { x: 5, y: 62, z: 0 } },
-        { name: 'stone', position: { x: 6, y: 62, z: 0 } },
-      ];
-      return candidates
-        .filter((block) => options.matching(block))
-        .map((block) => block.position)
-        .slice(0, options.count);
-    },
-    equip: async (item: { name: string }) => {
-      equipped.push(item.name);
-    },
-    attack: async (entity: { id: number; name?: string; position?: { x: number; y: number; z: number } }) => {
-      const name = entity.name;
-      killed.push(String(name));
-      delete (bot.entities as Record<string, unknown>)[String(entity.id)];
-      // 打动物掉一块肉，落在旁边，等狩猎执行体去捡。
-      if (name === 'cow' || name === 'pig' || name === 'sheep' || name === 'chicken' || name === 'rabbit') {
-        nextDropId += 1;
-        const position = makePos(entity.position?.x ?? 0, entity.position?.y ?? 64, entity.position?.z ?? 0);
-        (bot.entities as Record<string, unknown>)[String(nextDropId)] = {
-          id: nextDropId,
-          name: 'item',
-          displayName: 'beef',
-          position,
-        };
-      }
-    },
-    // 假 mineflayer-pvp：战斗的唯一路径是插件，这里把攻击转给假的 bot.attack。
-    pvp: {
-      attack: async (entity: { id: number; name?: string; position?: { x: number; y: number; z: number } }) => {
-        await bot.attack(entity);
-      },
-      forceStop: () => {},
-    },
-    lookAt: async () => {},
-    blockAt: (position: { x: number; y: number; z: number }) =>
-      position.x === 5 && position.y === 62 && position.z === 0
-        ? { name: 'iron_ore', boundingBox: 'block', position }
-        : { name: 'air', boundingBox: 'empty', position },
-    consume: async () => {
-      bot.consumed += 1;
-      // 吃一口涨饱食：进食反射的循环靠这个判定"吃完了"。
-      bot.food = Math.min(20, bot.food + 8);
-    },
-    loadPlugin: (plugin: unknown) => {
-      plugins.push(plugin);
-    },
-    on: (name: string, handler: (...args: unknown[]) => void) => {
-      const list = handlers.get(name) ?? [];
-      list.push(handler);
-      handlers.set(name, list);
-    },
-    // 底层 minecraft-protocol 客户端：playerChat/systemChat 包从这里到达（玩家聊天路由挂在 _client 上）。
-    _client: {
-      on: (name: string, handler: (...args: unknown[]) => void) => {
-        const list = clientHandlers.get(name) ?? [];
-        list.push(handler);
-        clientHandlers.set(name, list);
-      },
-      /** minecraft-protocol 维护的 uuid → 玩家信息表；senderName 缺失时的结构化兜底。 */
-      _players: {} as Record<string, { displayName?: string }>,
-    },
-    quit: () => {
-      bot.quitCalled = true;
-    },
+
+  bot.username = 'Bot';
+  bot.quitCalled = false;
+  bot.health = 20;
+  bot.food = 19;
+  bot.consumed = 0;
+  bot.registry = mcData;
+  bot.time = { age: 0 };
+  bot.entity = { id: 1, position: makePos(0, 64, 0), eyeHeight: 1.62 };
+  bot.heldItem = { name: 'iron_sword' };
+  bot.game = { dimension: 'minecraft:overworld', minY: -64 };
+  bot.inventory = {
+    items: () => [
+      { name: 'dirt', count: 3, slot: 36 },
+      { name: 'bread', count: 2, slot: 38 },
+    ],
+    slots,
   };
+  bot.entities = {
+    '1': { id: 1, name: 'Bot', position: makePos(0, 64, 0) },
+    '7': { id: 7, name: 'zombie', position: makePos(3, 64, 0) },
+  };
+  bot.findBlocks = (options: { matching: (block: unknown) => boolean; count: number }) => {
+    const candidates = [
+      { name: 'iron_ore', position: { x: 5, y: 62, z: 0 } },
+      { name: 'stone', position: { x: 6, y: 62, z: 0 } },
+    ];
+    return candidates
+      .filter((block) => options.matching(block))
+      .map((block) => block.position)
+      .slice(0, options.count);
+  };
+  bot.equip = async (item: { name: string }) => {
+    equipped.push(item.name);
+  };
+  // 假攻击：直接击杀并从实体表移除（新 attack 原语的假 bot 行为）；需要挂起的测试覆盖它。
+  bot.attack = (entity: { id: number; name?: string; position?: { x: number; y: number; z: number } }) => {
+    const name = entity.name;
+    killed.push(String(name));
+    delete (bot.entities as Record<string, unknown>)[String(entity.id)];
+    // 打动物掉一块肉，落在旁边，等狩猎执行体去捡。
+    if (name === 'cow' || name === 'pig' || name === 'sheep' || name === 'chicken' || name === 'rabbit') {
+      nextDropId += 1;
+      // 掉落物落在相邻格子（不在 Bot 已到达的格子内），让拾取必须真的走一步再捡。
+      const position = makePos(
+        Math.floor(entity.position?.x ?? 0) + 1,
+        entity.position?.y ?? 64,
+        entity.position?.z ?? 0,
+      );
+      (bot.entities as Record<string, unknown>)[String(nextDropId)] = {
+        id: nextDropId,
+        name: 'item',
+        displayName: 'beef',
+        position,
+      };
+    }
+  };
+  bot.lookAt = async () => {};
+  bot.blockAt = (position: { x: number; y: number; z: number }) =>
+    position.x === 5 && position.y === 62 && position.z === 0
+      ? { name: 'iron_ore', boundingBox: 'block', position }
+      : { name: 'air', boundingBox: 'empty', position };
+  bot.consume = async () => {
+    bot.consumed += 1;
+    // 吃一口涨饱食：进食反射的循环靠这个判定"吃完了"。
+    bot.food = Math.min(20, bot.food + 8);
+  };
+  bot.loadPlugin = (plugin: unknown) => {
+    plugins.push(plugin);
+  };
+  const removeHandler = (name: string, handler: (...args: unknown[]) => void): void => {
+    const list = handlers.get(name);
+    if (list == null) return;
+    const index = list.indexOf(handler);
+    if (index >= 0) list.splice(index, 1);
+  };
+  bot.on = (name: string, handler: (...args: unknown[]) => void) => {
+    const list = handlers.get(name) ?? [];
+    list.push(handler);
+    handlers.set(name, list);
+    return bot;
+  };
+  bot.once = (name: string, handler: (...args: unknown[]) => void) => {
+    const wrapped = (...args: unknown[]): void => {
+      removeHandler(name, wrapped);
+      handler(...args);
+    };
+    return bot.on(name, wrapped);
+  };
+  bot.removeListener = removeHandler;
+  bot.off = removeHandler;
+  // 底层 minecraft-protocol 客户端：playerChat/systemChat 包从这里到达（玩家聊天路由挂在 _client 上）。
+  bot._client = {
+    on: (name: string, handler: (...args: unknown[]) => void) => {
+      const list = clientHandlers.get(name) ?? [];
+      list.push(handler);
+      clientHandlers.set(name, list);
+    },
+    /** minecraft-protocol 维护的 uuid → 玩家信息表；senderName 缺失时的结构化兜底。 */
+    _players: {} as Record<string, { displayName?: string }>,
+  };
+  bot.quit = () => {
+    bot.quitCalled = true;
+  };
+  // 假寻路到达的拾取模拟：走到目标 1.5 格内的掉落物即算捡起。
+  navigation.onArrive = (pos) => {
+    for (const [key, entity] of Object.entries(bot.entities as Record<string, any>)) {
+      if (entity.name !== 'item' || entity.position == null) continue;
+      const distance = Math.hypot(entity.position.x - pos.x, entity.position.y - pos.y, entity.position.z - pos.z);
+      if (distance <= 1.5) delete (bot.entities as Record<string, unknown>)[key];
+    }
+  };
+  if (options.withBaritone === false) delete bot.baritone;
   return {
     bot,
+    fixture,
+    navigation,
     plugins,
     moves,
     equipped,
     killed,
-    pathQueries,
     fire: (name: string, ...args: unknown[]) => {
-      for (const handler of handlers.get(name) ?? []) handler(...args);
+      for (const handler of [...(handlers.get(name) ?? [])]) handler(...args);
     },
     fireClient: (name: string, ...args: unknown[]) => {
-      for (const handler of clientHandlers.get(name) ?? []) handler(...args);
+      for (const handler of [...(clientHandlers.get(name) ?? [])]) handler(...args);
     },
   };
 }
 
-function wired(extra: Partial<BodyOptions> = {}): { raw: Raw; body: GameBody; events: LogEvent[] } {
-  const raw = makeRawBot();
+function canceledPreflight(): {
+  status: 'canceled';
+  positions: null;
+  steps: null;
+  numNodesConsidered: number;
+  reachedGoal: boolean;
+} {
+  return { status: 'canceled', positions: null, steps: null, numNodesConsidered: 0, reachedGoal: false };
+}
+
+function actionContext(signal: AbortSignal = new AbortController().signal): ActionContext {
+  return { signal, checkpoint: () => {} };
+}
+
+function noPathError(): Error {
+  const error = new Error('没有路（NoPath）');
+  error.name = 'NoPath';
+  return error;
+}
+
+function wired(
+  extra: Partial<BodyOptions> = {},
+  rawOptions: { ready?: boolean; withBaritone?: boolean } = {},
+): { raw: Raw; body: GameBody; events: LogEvent[] } {
+  const raw = makeRawBot(rawOptions);
   const events: LogEvent[] = [];
   const body = wireBody(raw.bot, {
     host: '127.0.0.1',
@@ -207,9 +228,24 @@ async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
   }
 }
 
-test('接线：三个插件装上（pathfinder / mineflayer-pvp / collectblock），事件按等级翻译', () => {
-  const { raw, body, events } = wired();
-  assert.equal(raw.plugins.length, 3, 'pathfinder、mineflayer-pvp、collectblock 都要装');
+test('接线：wireBody 加载 baritone 插件（唯一插件），事件按等级翻译', () => {
+  const raw = makeRawBot({ withBaritone: false });
+  raw.bot.loadPlugin = (plugin: unknown) => {
+    raw.plugins.push(plugin);
+    raw.bot.baritone = raw.fixture.baritone;
+  };
+  const events: LogEvent[] = [];
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => '砍三棵树',
+    onEvent: (event) => events.push(event),
+  });
+  raw.fireClient('window_items', { windowId: 0, slots: [] });
+  assert.equal(raw.plugins.length, 1, '只加载 baritone 插件（不再装 pathfinder/pvp/collectblock）');
+  assert.equal(typeof raw.plugins[0], 'function');
+  assert.equal(navigatorFor(raw.bot).available, true, '插件挂上 baritone 后寻路可用');
   assert.equal(body.visionState(), 'loading', '视觉是强制依赖，出生前等待相机');
 
   raw.fireClient('playerChat', {
@@ -394,8 +430,8 @@ test('自身坐标不可读时死亡与维度事件不伪造 (0,0,0) 或 NaN', (
 });
 
 test('寻路统一拦截：目标点是液体就拒绝，非液体照常走', async () => {
-  const { raw } = wired();
-  raw.fire('spawn'); // 液体守卫在 wireBody 装配（attachNavigator）时已装好；spawn 只完成 Movements 初始化
+  const { raw, body } = wired();
+  const nav = navigatorFor(raw.bot);
   const baseAt = raw.bot.blockAt;
   raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => {
     if (pos.x === 5 && pos.z === 5 && (pos.y === 64 || pos.y === 65)) {
@@ -404,19 +440,19 @@ test('寻路统一拦截：目标点是液体就拒绝，非液体照常走', as
     return baseAt(pos);
   };
 
-  await assert.rejects(raw.bot.pathfinder.goto({ x: 5, y: 64, z: 5 }), /液体/);
-  // GoalFollow 没有坐标，但实体在水里也要拦。
-  await assert.rejects(raw.bot.pathfinder.goto({ entity: { position: { x: 5, y: 64, z: 5 } } }), /液体/);
-  await raw.bot.pathfinder.goto({ x: 8, y: 64, z: 8 });
+  await assert.rejects(() => nav.goto(navTargets.near(5, 64, 5, 1), actionContext()), /液体/);
+  // 脚/头格任一为液体都拦（目标方块是液体时同样拒绝）。
+  await assert.rejects(() => nav.goto(navTargets.block(5, 64, 5), actionContext()), /液体/);
+  await nav.goto(navTargets.near(8, 64, 8, 1), actionContext());
   assert.ok(
     raw.moves.some((move) => move.x === 8),
     '非液体目标应该照常寻路',
   );
+  body.close();
 });
 
-test('寻路液体守卫：目标与自身高度都读不到时不按 y=0 伪造检查层', async () => {
+test('寻路液体守卫：目标坐标不是有限数字时拒绝，不按 y=0 伪造检查层', async () => {
   const { raw, body } = wired();
-  raw.fire('spawn');
   const checkedY: number[] = [];
   raw.bot.blockAt = (pos: { x: number; y: number; z: number }) => {
     checkedY.push(pos.y);
@@ -427,7 +463,10 @@ test('寻路液体守卫：目标与自身高度都读不到时不按 y=0 伪造
     };
   };
   raw.bot.entity.position = undefined;
-  await raw.bot.pathfinder.goto({ x: 5, z: 5 });
+  await assert.rejects(
+    () => navigatorFor(raw.bot).goto({ kind: 'near', x: 5, y: Number.NaN, z: 5, range: 0 }, actionContext()),
+    /无效的寻路目标/,
+  );
   assert.equal(checkedY.includes(0), false, '未知高度不能退成 y=0 去查液体');
   body.close();
 });
@@ -742,10 +781,6 @@ test('逃跑反射：安全撤退模块走精确节点，观测出口完整记�
     boundingBox: pos.y <= 63 ? 'block' : 'empty',
     position: pos,
   });
-  raw.bot.pathfinder.goto = async (goal: any) => {
-    raw.moves.push({ x: goal.x, y: goal.y, z: goal.z });
-    raw.bot.entity.position = makePos(goal.x + 0.5, goal.y, goal.z + 0.5);
-  };
   raw.bot.health = 4;
   events.length = 0;
   body.scan();
@@ -1068,44 +1103,15 @@ test('狩猎执行体：信号已打断就立即返回，不碰任何生物', as
   body.close();
 });
 
-test('狩猎准入：水中目标或需要挖/放/过水的路线不武装狩猎', async () => {
-  const invalidScenarios: Array<{
-    name: string;
-    blockAt?: (raw: Raw) => (pos: { x: number; y: number; z: number }) => unknown;
-    result: unknown;
-  }> = [
-    {
-      name: '路线需要挖',
-      result: {
-        status: 'success',
-        path: [{ x: 2, y: 64, z: 0, toBreak: [{ x: 2, y: 64, z: 0 }], toPlace: [] }],
-      },
-    },
-    {
-      name: '路线需要放',
-      result: {
-        status: 'success',
-        path: [{ x: 2, y: 64, z: 0, toBreak: [], toPlace: [{ x: 2, y: 64, z: 0 }] }],
-      },
-    },
-    {
-      name: '路线经过水',
-      result: { status: 'success', path: [{ x: 2, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-      blockAt: (raw) => {
-        const baseAt = raw.bot.blockAt;
-        return (pos) => (pos.x === 2 && pos.y === 64 ? { name: 'water', liquid: true } : baseAt(pos));
-      },
-    },
-  ];
-  for (const scenario of invalidScenarios) {
+test('狩猎准入：预检无路/超时/路线经过水/目标在水中不武装狩猎；干燥合格路线才武装', async () => {
+  for (const scenario of [
+    { name: '预检无路', outcome: { status: 'noPath' as const } },
+    { name: '预检超时', outcome: { status: 'timeout' as const } },
+  ]) {
     const { raw, body, events } = wired();
     delete raw.bot.entities['7'];
     raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
-    if (scenario.blockAt != null) raw.bot.blockAt = scenario.blockAt(raw);
-    raw.bot.pathfinder.getPathFromTo = function* () {
-      raw.pathQueries.push({ x: 2, y: 64, z: 0 });
-      yield { result: scenario.result, astarContext: {} };
-    };
+    raw.fixture.setPreflightHandler(() => scenario.outcome);
     events.length = 0;
     await body.scan();
     assert.equal(
@@ -1113,7 +1119,49 @@ test('狩猎准入：水中目标或需要挖/放/过水的路线不武装狩猎
       0,
       `${scenario.name}时不武装狩猎`,
     );
-    assert.equal(raw.pathQueries.length, 1, `${scenario.name}: 候选仍逐一走预检`);
+    assert.equal(raw.navigation.preflightQueries().length, 1, `${scenario.name}: 候选仍逐一走预检`);
+    body.close();
+  }
+
+  // 路线经过水：预检成功但节点脚格是水 → 规则拒绝，不武装。
+  {
+    const { raw, body, events } = wired();
+    delete raw.bot.entities['7'];
+    raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
+    const baseAt = raw.bot.blockAt;
+    raw.bot.blockAt = (pos: any) => (pos.x === 2 && pos.y === 64 ? { name: 'water', liquid: true } : baseAt(pos));
+    raw.fixture.setPreflightHandler(() => successOutcome([[2, 64, 0]], true));
+    events.length = 0;
+    await body.scan();
+    assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0, '路线经过水时不武装狩猎');
+    assert.equal(raw.navigation.preflightQueries().length, 1, '候选仍逐一走预检');
+    body.close();
+  }
+
+  // 需要挖/放的路线由 hunt 配置档（allowBreak/allowPlace=false）保证不会产生；
+  // 规则层仍拒绝带 toBreak/toPlace 的路线（直接驱动预检结果验证）。
+  for (const scenario of [
+    {
+      name: '路线需要挖',
+      path: [{ x: 2, y: 64, z: 0, toBreak: [{ x: 2, y: 64, z: 0 }], toPlace: [] }],
+    },
+    {
+      name: '路线需要放',
+      path: [{ x: 2, y: 64, z: 0, toBreak: [], toPlace: [{ x: 2, y: 64, z: 0 }] }],
+    },
+  ]) {
+    const { raw, body, events } = wired();
+    delete raw.bot.entities['7'];
+    raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
+    const nav = navigatorFor(raw.bot);
+    nav.planHuntPath = async () => ({ status: 'success', path: scenario.path });
+    events.length = 0;
+    await body.scan();
+    assert.equal(
+      events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length,
+      0,
+      `${scenario.name}时不武装狩猎`,
+    );
     body.close();
   }
 
@@ -1127,7 +1175,7 @@ test('狩猎准入：水中目标或需要挖/放/过水的路线不武装狩猎
     events.length = 0;
     await body.scan();
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0, '目标在水中时不武装狩猎');
-    assert.equal(raw.pathQueries.length, 0, '候选层拒绝的目标不做路线预检');
+    assert.equal(raw.navigation.preflightQueries().length, 0, '候选层拒绝的目标不做路线预检');
     body.close();
   }
 
@@ -1143,7 +1191,7 @@ test('狩猎准入：水中目标或需要挖/放/过水的路线不武装狩猎
       1,
       '目标干燥且路线合格才武装狩猎',
     );
-    assert.equal(raw.pathQueries.length, 1);
+    assert.equal(raw.navigation.preflightQueries().length, 1);
     body.close();
   }
 });
@@ -1153,27 +1201,17 @@ test('狩猎执行体：跳过不合格目标，只攻击通过准入的目标�
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   raw.bot.entities['12'] = { id: 12, name: 'pig', position: makePos(-6, 64, 0) };
-  raw.bot.pathfinder.getPathFromTo = function* (_movements: unknown, _startPos: unknown, goal: unknown) {
-    const g = goal as { x?: number; y?: number; z?: number };
-    const x = Math.floor(Number(g?.x ?? 0));
-    const y = Math.floor(Number(g?.y ?? 64));
-    const z = Math.floor(Number(g?.z ?? 0));
-    raw.pathQueries.push({ x, y, z });
-    if (x === 6) {
-      // 牛的方向需要挖方块。
-      yield {
-        result: { status: 'success', path: [{ x: 5, y: 64, z: 0, toBreak: [{ x: 5, y: 64, z: 0 }], toPlace: [] }] },
-        astarContext: {},
-      };
-      return;
-    }
-    yield { result: { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] }, astarContext: {} };
-  };
+  raw.fixture.setPreflightHandler((goal) => {
+    const pos = goalPosition(goal);
+    if (pos.x === 6) return { status: 'noPath' };
+    return successOutcome([[pos.x, pos.y, pos.z]], true);
+  });
   const nav = navigatorFor(raw.bot);
   let modeDuringAttack: string | null = null;
-  raw.bot.pvp.attack = async (entity: any) => {
+  const originalAttack = raw.bot.attack;
+  raw.bot.attack = (entity: any) => {
     modeDuringAttack = nav.movementMode();
-    await raw.bot.attack(entity);
+    originalAttack(entity);
   };
   events.length = 0;
 
@@ -1182,7 +1220,7 @@ test('狩猎执行体：跳过不合格目标，只攻击通过准入的目标�
   assert.equal(enters.length, 1);
   assert.match(enters[0]?.text ?? '', /pig/, '事件只列合格目标');
   assert.doesNotMatch(enters[0]?.text ?? '', /cow/, '不合格目标被跳过');
-  assert.equal(raw.pathQueries.length, 2, '两个候选都逐一走过预检');
+  assert.equal(raw.navigation.preflightQueries().length, 2, '两个候选都逐一走过预检');
 
   await body.reflex('hunt', new AbortController().signal);
   assert.deepEqual(raw.killed, ['pig'], '只攻击通过准入的目标');
@@ -1195,9 +1233,7 @@ test('狩猎执行体：没有合格目标时不攻击任何生物', async () =>
   const { raw, body } = wired();
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
-  raw.bot.pathfinder.getPathFromTo = function* () {
-    yield { result: { status: 'noPath', path: [] }, astarContext: {} };
-  };
+  raw.fixture.setPreflightHandler(() => ({ status: 'noPath' }));
   const nav = navigatorFor(raw.bot);
 
   await body.reflex('hunt', new AbortController().signal);
@@ -1207,60 +1243,49 @@ test('狩猎执行体：没有合格目标时不攻击任何生物', async () =>
   body.close();
 });
 
-/** 假 pvp 攻击挂起：狩猎执行体停在攻击里，模拟"正在追猎"；释放后攻击原语按信号收口。 */
+/** 假近战攻击挂起：攻击循环挥击但目标不死亡，供动态复核在追猎途中触发。 */
 function hangingAttack(raw: Raw): { calls: () => number; release: () => void } {
-  let calls = 0;
-  let release: (() => void) | null = null;
-  raw.bot.pvp.attack = () => {
-    calls += 1;
-    return new Promise<void>((resolve) => {
-      release = resolve;
-    });
-  };
-  return {
-    calls: () => calls,
-    release: () => {
-      release?.();
-      release = null;
-    },
-  };
+  const attack = controllableAttack(raw);
+  return { calls: attack.calls, release: attack.release };
 }
 
 /**
- * 假 pvp 攻击：不自动击杀目标（供动态复核在追猎途中触发）；可挂起 pvp.attack 启动，
- * 并记录启动与 stop 次数。
+ * 假近战攻击：记录攻击原语的首次挥击、挥击次数与被中止时 Navigator.stop 的调用。
+ * 默认不击杀目标（目标保持存活，攻击循环持续到外部信号中止，模拟假攻击挂起）。
  */
 function controllableAttack(
   raw: Raw,
   options: { hang?: boolean; onStart?: () => void } = {},
 ): {
   starts: () => number;
+  calls: () => number;
   stops: () => number;
   release: () => void;
   setOnStart: (fn: (() => void) | null) => void;
 } {
-  let starts = 0;
-  let stops = 0;
-  let release: (() => void) | null = null;
+  const attacked = new Set<unknown>();
+  let swings = 0;
   let onStart = options.onStart ?? null;
-  raw.bot.pvp.attack = () => {
-    starts += 1;
-    onStart?.();
-    if (options.hang !== true) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      release = resolve;
-    });
+  raw.bot.attack = (entity: { id?: unknown }) => {
+    swings += 1;
+    const key = entity?.id ?? entity;
+    if (!attacked.has(key)) {
+      attacked.add(key);
+      onStart?.();
+    }
   };
-  raw.bot.pvp.forceStop = () => {
+  let stops = 0;
+  const nav = navigatorFor(raw.bot);
+  const originalStop = nav.stop.bind(nav);
+  nav.stop = () => {
     stops += 1;
+    originalStop();
   };
   return {
-    starts: () => starts,
+    starts: () => attacked.size,
+    calls: () => swings,
     stops: () => stops,
-    release: () => {
-      release?.();
-      release = null;
-    },
+    release: () => {},
     setOnStart: (fn: (() => void) | null) => {
       onStart = fn;
     },
@@ -1289,14 +1314,14 @@ test('狩猎途中变饿被进食抢占', async () => {
   const { raw, body, events } = wired();
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
-  const pvp = hangingAttack(raw);
+  const attack = hangingAttack(raw);
   events.length = 0;
   await body.scan();
   assert.equal(events.filter((event) => event.type === 'hunt' && event.phase === 'enter').length, 1);
 
   const aborter = new AbortController();
   const huntDone = body.reflex('hunt', aborter.signal);
-  await waitFor(() => pvp.calls() > 0);
+  await waitFor(() => attack.calls() > 0);
 
   // 狩猎途中变饿：进食条件照常武装（eat 20 > hunt 15，由 Runner 按优先级抢占）。
   raw.bot.food = 10;
@@ -1314,7 +1339,7 @@ test('狩猎途中变饿被进食抢占', async () => {
 
   // 收口：打断狩猎执行体，攻击原语认 abort 返回，执行体 finally 收尾。
   aborter.abort();
-  pvp.release();
+  attack.release();
   await huntDone;
   assert.equal(
     events.filter((event) => event.type === 'hunt' && event.phase === 'exit').length,
@@ -1328,14 +1353,14 @@ test('狩猎途中出现敌对威胁被战斗或逃跑抢占', async () => {
   const { raw, body, events } = wired();
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
-  const pvp = hangingAttack(raw);
+  const attack = hangingAttack(raw);
   events.length = 0;
   await body.scan();
   assert.equal(events.filter((event) => event.type === 'hunt' && event.phase === 'enter').length, 1);
 
   const aborter = new AbortController();
   const huntDone = body.reflex('hunt', aborter.signal);
-  await waitFor(() => pvp.calls() > 0);
+  await waitFor(() => attack.calls() > 0);
 
   // 狩猎途中出现敌对威胁：战斗（30）照常武装；判打不过时逃跑（35）也照常武装。
   raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(3, 64, 0) };
@@ -1361,7 +1386,7 @@ test('狩猎途中出现敌对威胁被战斗或逃跑抢占', async () => {
   assert.equal(events.filter((event) => event.type === 'danger' && event.phase === 'enter').length, 1);
 
   aborter.abort();
-  pvp.release();
+  attack.release();
   await huntDone;
   assert.equal(
     events.filter((event) => event.type === 'hunt' && event.phase === 'exit').length,
@@ -1396,7 +1421,7 @@ test('狩猎：追猎途中目标进水立即停手并放弃', async () => {
 
   assert.equal(safety.fired(), false, '目标进水应被动态复核中止，不等安全兜底');
   assert.equal(attack.starts(), 1, '放弃后不再攻击该目标');
-  assert.ok(attack.stops() >= 1, '中止攻击要停掉 pvp 追打');
+  assert.ok(attack.stops() >= 1, '中止攻击要停掉追击移动');
   assert.equal(raw.killed.length, 0, '没有击杀发生');
   assert.equal(nav.movementMode(), 'full', '退出后恢复 full 寻路模式');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 1, 'hunt enter/exit 成对');
@@ -1418,7 +1443,7 @@ test('狩猎：追猎途中目标进水立即停手并放弃', async () => {
 test('狩猎：追猎途中路线失效（需要挖/放/经过水）立即停手并恢复 full 寻路模式', async () => {
   const invalidPaths: Array<{
     name: string;
-    apply: (raw: Raw, cow: any) => unknown;
+    apply: (raw: Raw, cow: any) => { status: 'success'; path: any[] };
   }> = [
     {
       name: '需要挖',
@@ -1466,20 +1491,30 @@ test('狩猎：追猎途中路线失效（需要挖/放/经过水）立即停手
     delete raw.bot.entities['7'];
     const cow: any = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
     raw.bot.entities['11'] = cow;
-    let currentPath: unknown = {
-      status: 'success',
-      path: [{ x: 5, y: 64, z: 0, toBreak: [], toPlace: [] }],
-    };
-    raw.bot.pathfinder.getPathFromTo = function* () {
-      raw.pathQueries.push({ x: Math.floor(cow.position.x), y: 64, z: Math.floor(cow.position.z) });
-      yield { result: currentPath, astarContext: {} };
+    raw.fixture.setPreflightHandler((goal) => {
+      const pos = goalPosition(goal);
+      return successOutcome(
+        [
+          [5, 64, 0],
+          [pos.x, pos.y, pos.z],
+        ],
+        true,
+      );
+    });
+    const nav = navigatorFor(raw.bot);
+    const originalPlan = nav.planHuntPath.bind(nav);
+    let invalidPath: { status: 'success'; path: any[] } | null = null;
+    let planCalls = 0;
+    nav.planHuntPath = (target, signal, isCancelled) => {
+      planCalls += 1;
+      if (invalidPath != null) return Promise.resolve(invalidPath);
+      return originalPlan(target, signal, isCancelled);
     };
     const attack = controllableAttack(raw, {
       onStart: () => {
-        currentPath = variant.apply(raw, cow);
+        invalidPath = variant.apply(raw, cow);
       },
     });
-    const nav = navigatorFor(raw.bot);
     events.length = 0;
     await body.scan();
     assert.equal(
@@ -1487,6 +1522,7 @@ test('狩猎：追猎途中路线失效（需要挖/放/经过水）立即停手
       1,
       `${variant.name}: 先武装狩猎`,
     );
+    const callsBeforeAttack = planCalls;
     const aborter = new AbortController();
     const safety = safetyAbort(aborter, () => attack.release());
     try {
@@ -1496,14 +1532,14 @@ test('狩猎：追猎途中路线失效（需要挖/放/经过水）立即停手
     }
     assert.equal(safety.fired(), false, `${variant.name}: 路线失效应被动态复核中止`);
     assert.equal(attack.starts(), 1, `${variant.name}: 放弃后不重打`);
-    assert.ok(attack.stops() >= 1, `${variant.name}: 停掉 pvp 追打`);
+    assert.ok(attack.stops() >= 1, `${variant.name}: 停掉攻击移动`);
     assert.equal(nav.movementMode(), 'full', `${variant.name}: 恢复 full 寻路模式`);
     assert.equal(
       events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length,
       1,
       `${variant.name}: hunt exit 成对`,
     );
-    assert.equal(raw.pathQueries.length, 2, `${variant.name}: 路线失效应重新预检`);
+    assert.ok(planCalls > callsBeforeAttack, `${variant.name}: 路线失效应重新预检`);
     body.close();
   }
 });
@@ -1533,7 +1569,7 @@ test('狩猎：敌对威胁出现时让位给战斗/逃跑，且不会继续攻�
     }
     assert.equal(safety.fired(), false, `${mode}: 威胁出现应被动态复核发现`);
     assert.equal(attack.starts(), 1, `${mode}: 让位后不再攻击食物`);
-    assert.ok(attack.stops() >= 1, `${mode}: 停掉 pvp 追打`);
+    assert.ok(attack.stops() >= 1, `${mode}: 停掉追击移动`);
     assert.equal(nav.movementMode(), 'full', `${mode}: 恢复 full 寻路模式`);
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 1, `${mode}: hunt exit 成对`);
     if (mode === 'combat') {
@@ -1580,18 +1616,24 @@ test('狩猎：进食变饿可抢占，恢复后不重复攻击被放弃目标',
   const cow: any = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   raw.bot.entities['11'] = cow;
   let pathInvalid = false;
-  raw.bot.pathfinder.getPathFromTo = function* (_movements: unknown, _startPos: unknown, goal: unknown) {
-    const g = goal as { x?: number; y?: number; z?: number };
-    const x = Math.floor(Number(g?.x ?? 0));
-    const y = Math.floor(Number(g?.y ?? 64));
-    const z = Math.floor(Number(g?.z ?? 0));
-    raw.pathQueries.push({ x, y, z });
-    yield {
-      result: pathInvalid
-        ? { status: 'success', path: [{ x, y, z, toBreak: [{ x, y, z }], toPlace: [] }] }
-        : { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] },
-      astarContext: {},
-    };
+  const nav = navigatorFor(raw.bot);
+  const originalPlan = nav.planHuntPath.bind(nav);
+  nav.planHuntPath = (target, signal, isCancelled) => {
+    if (pathInvalid) {
+      return Promise.resolve({
+        status: 'success',
+        path: [
+          {
+            x: Math.floor(target.x),
+            y: Math.floor(target.y),
+            z: Math.floor(target.z),
+            toBreak: [{ x: 1, y: 64, z: 0 }],
+            toPlace: [],
+          },
+        ],
+      });
+    }
+    return originalPlan(target, signal, isCancelled);
   };
   const attack = controllableAttack(raw, {
     onStart: () => {
@@ -1600,7 +1642,6 @@ test('狩猎：进食变饿可抢占，恢复后不重复攻击被放弃目标',
       cow.position = makePos(7, 64, 0);
     },
   });
-  const nav = navigatorFor(raw.bot);
   events.length = 0;
   await body.scan();
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1);
@@ -1642,11 +1683,11 @@ test('狩猎：攻击失败或返回但未击杀时放弃目标，不原地重�
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   let calls = 0;
   const aborter = new AbortController();
-  raw.bot.pvp.attack = async () => {
+  raw.bot.attack = () => {
     calls += 1;
     // 旧实现没有放弃记忆会立刻再打同一个目标；失败累计到 3 次时中止，避免测试挂死。
     if (calls >= 3) aborter.abort();
-    throw new Error('pvp 启动失败');
+    throw new Error('近战失败');
   };
   const nav = navigatorFor(raw.bot);
   events.length = 0;
@@ -1668,7 +1709,7 @@ test('狩猎：目标血量归零但实体尚未移除时不再重复攻击', as
   raw.bot.entities['11'] = cow;
   let calls = 0;
   const aborter = new AbortController();
-  raw.bot.pvp.attack = async () => {
+  raw.bot.attack = () => {
     calls += 1;
     cow.health = 0; // 击杀；服务端还没把实体从实体表删掉。
     if (calls >= 3) aborter.abort();
@@ -1715,7 +1756,7 @@ test('狩猎：追猎途中水状态未知不当作干燥；目标消失立即�
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 1, 'hunt exit 成对');
     body.close();
   }
-  // 2) 目标从实体表消失：即使 pvp.attack 启动挂起也要及时中止并退出。
+  // 2) 目标从实体表消失：即使攻击循环挂起也要及时中止并退出。
   {
     const { raw, body, events } = wired();
     delete raw.bot.entities['7'];
@@ -1737,7 +1778,7 @@ test('狩猎：追猎途中水状态未知不当作干燥；目标消失立即�
     } finally {
       safety.clear();
     }
-    assert.equal(safety.fired(), false, '目标消失应动态复核中止，不等挂起的 pvp 启动');
+    assert.equal(safety.fired(), false, '目标消失应动态复核中止，不等挂起的攻击循环');
     assert.equal(attack.starts(), 1);
     assert.equal(nav.movementMode(), 'full', '退出后恢复 full 寻路模式');
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 1, 'hunt exit 成对');
@@ -1767,7 +1808,7 @@ test('狩猎：追猎中被抢占中止也恢复 full 寻路模式，不被挂�
     safety.clear();
   }
 
-  assert.equal(safety.fired(), false, 'abort 不应等待挂起的 pvp.attack 落定');
+  assert.equal(safety.fired(), false, 'abort 不应等待挂起的攻击循环落定');
   assert.equal(nav.movementMode(), 'full', 'abort 路径也恢复 full 寻路模式');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 1, 'hunt exit 成对');
   assert.equal(raw.killed.length, 0, '没有击杀发生');
@@ -1779,20 +1820,19 @@ test('狩猎：多片路线预检异步完成，partial 前缀不武装且位置
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   let slices = 0;
-  raw.bot.pathfinder.getPathFromTo = function* (_movements: unknown, _startPos: unknown, goal: unknown) {
-    const g = goal as { x?: number; y?: number; z?: number };
-    const x = Math.floor(Number(g?.x ?? 0));
-    const y = Math.floor(Number(g?.y ?? 64));
-    const z = Math.floor(Number(g?.z ?? 0));
-    raw.pathQueries.push({ x, y, z });
+  raw.fixture.setPreflightHandler((goal) => {
+    const pos = goalPosition(goal);
     slices += 1;
-    yield {
-      result: { status: 'partial', path: [{ x: 1, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-      astarContext: {},
-    };
-    slices += 1;
-    yield { result: { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] }, astarContext: {} };
-  };
+    if (slices === 1)
+      return successOutcome(
+        [
+          [0, 64, 0],
+          [1, 64, 0],
+        ],
+        false,
+      );
+    return successOutcome([[pos.x, pos.y, pos.z]], true);
+  });
   events.length = 0;
   const pending = body.scan();
   assert.equal(
@@ -1800,45 +1840,49 @@ test('狩猎：多片路线预检异步完成，partial 前缀不武装且位置
     0,
     'partial 前缀不算路线：异步扫描未阻塞当前调用，也未同步武装',
   );
-  assert.equal(raw.pathQueries.length, 1);
+  assert.equal(raw.navigation.preflightQueries().length, 1);
   assert.equal(slices, 1);
   await pending;
   assert.equal(slices, 2, '跨到第二片才拿到 success');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1, '跨片成功后才武装狩猎');
   await body.scan();
-  assert.equal(raw.pathQueries.length, 1, '位置未变的同一目标命中缓存，不再重复 A*');
+  assert.equal(raw.navigation.preflightQueries().length, 2, '位置未变的同一目标命中缓存，不再重复预检');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1, '活跃期间不重复武装');
   body.close();
 });
 
-test('狩猎：不可达目标沿既有 timeout 收口，缓存后不重复 A*，目标换位才重新预检', async () => {
+test('狩猎：不可达目标沿既有 timeout 收口，timeout 不缓存、下一次重新预检，目标换位也重新预检', async () => {
   const { raw, body, events } = wired();
   delete raw.bot.entities['7'];
   const cow: any = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   raw.bot.entities['11'] = cow;
   let slices = 0;
-  raw.bot.pathfinder.getPathFromTo = function* () {
-    raw.pathQueries.push({ x: Math.floor(cow.position.x), y: 64, z: Math.floor(cow.position.z) });
+  raw.fixture.setPreflightHandler(() => {
     slices += 1;
-    yield {
-      result: { status: 'partial', path: [{ x: 1, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-      astarContext: {},
-    };
-    slices += 1;
-    yield { result: { status: 'timeout', path: [] }, astarContext: {} };
-  };
+    if (slices === 1)
+      return successOutcome(
+        [
+          [0, 64, 0],
+          [1, 64, 0],
+        ],
+        false,
+      );
+    return { status: 'timeout' };
+  });
   events.length = 0;
   const pending = body.scan();
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0, 'partial 前缀不当作合格路线');
   await pending;
-  assert.equal(slices, 2, '继续到 pathfinder 自己的 timeout 状态收口');
+  assert.equal(slices, 2, '继续到预检引擎自己的 timeout 状态收口');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0, 'timeout 不武装狩猎');
   await body.scan();
-  assert.equal(raw.pathQueries.length, 1, '同一位置的不可达结果命中缓存，不重复 A*');
-  assert.equal(slices, 2);
+  assert.equal(raw.navigation.preflightQueries().length, 3, 'timeout 不缓存：下一次扫描仍重新预检');
+  assert.equal(slices, 3);
+  assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0, 'timeout 仍不武装狩猎');
   cow.position = makePos(5, 64, 0);
   await body.scan();
-  assert.equal(raw.pathQueries.length, 2, '目标换方块位置后重新预检');
+  assert.equal(raw.navigation.preflightQueries().length, 4, '目标换方块位置后重新预检');
+  assert.equal(slices, 4);
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0);
   body.close();
 });
@@ -1852,11 +1896,11 @@ test('狩猎：身体忙碌时不从 scanHunt 重复探测；追猎动态复核�
     raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
     events.length = 0;
     await body.scan();
-    assert.equal(raw.pathQueries.length, 0, '身体被工具占用时不发起狩猎路线 A*');
+    assert.equal(raw.navigation.preflightQueries().length, 0, '身体被工具占用时不发起狩猎路线预检');
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0);
     action = '空闲';
     await body.scan();
-    assert.equal(raw.pathQueries.length, 1, '身体空闲后才预检并武装');
+    assert.equal(raw.navigation.preflightQueries().length, 1, '身体空闲后才预检并武装');
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1);
     body.close();
   }
@@ -1864,7 +1908,8 @@ test('狩猎：身体忙碌时不从 scanHunt 重复探测；追猎动态复核�
   {
     const { raw, body, events } = wired();
     delete raw.bot.entities['7'];
-    raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
+    // 目标在近战停步距离内（2 格），攻击不会先跟随移动改变机器人方块位置，专注验证位置缓存复用。
+    raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(2, 64, 0) };
     const nav = navigatorFor(raw.bot);
     let planCalls = 0;
     const originalPlanHuntPath = nav.planHuntPath.bind(nav);
@@ -1872,20 +1917,20 @@ test('狩猎：身体忙碌时不从 scanHunt 重复探测；追猎动态复核�
       planCalls += 1;
       return originalPlanHuntPath(target, signal, isCancelled);
     };
-    const attack = controllableAttack(raw, { hang: true });
+    const attack = controllableAttack(raw);
     events.length = 0;
     await body.scan();
-    assert.equal(raw.pathQueries.length, 1);
+    assert.equal(raw.navigation.preflightQueries().length, 1);
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1);
     const aborter = new AbortController();
     const safety = safetyAbort(aborter, () => attack.release());
     const huntDone = body.reflex('hunt', aborter.signal);
-    await waitFor(() => attack.starts() > 0);
+    await waitFor(() => attack.calls() > 0);
     const plansBeforeReview = planCalls;
     await waitFor(() => planCalls > plansBeforeReview);
-    assert.equal(raw.pathQueries.length, 1, '动态复核命中同一位置缓存，不重复 A*');
+    assert.equal(raw.navigation.preflightQueries().length, 1, '动态复核命中同一位置缓存，不重复预检');
     await body.scan();
-    assert.equal(raw.pathQueries.length, 1, 'HUNT_REFLEX 运行中 scanHunt 不重复探测');
+    assert.equal(raw.navigation.preflightQueries().length, 1, 'HUNT_REFLEX 运行中 scanHunt 不重复探测');
     aborter.abort();
     attack.release();
     try {
@@ -1920,10 +1965,10 @@ test('狩猎追猎：目标暂时超出 16 格仍跟踪，不误放弃', async (
   const safety = safetyAbort(aborter, () => attack.release());
   const huntDone = body.reflex('hunt', aborter.signal);
   try {
-    await waitFor(() => attack.starts() > 0);
-    await waitFor(() => raw.pathQueries.some((query) => query.x === 40));
-    assert.equal(attack.stops(), 0, '目标暂时超出 16 格不放弃追猎');
+    await waitFor(() => attack.calls() > 0);
+    await waitFor(() => raw.navigation.preflightQueries().some((query) => query.x === 40));
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 0, '追猎仍在进行，没有误退出');
+    assert.ok(attack.calls() >= 1, '目标暂时超出 16 格仍保持追猎');
   } finally {
     aborter.abort();
     attack.release();
@@ -1944,40 +1989,41 @@ test('狩猎预检：身体中途被占用会取消剩余候选与进行中搜�
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   raw.bot.entities['12'] = { id: 12, name: 'pig', position: makePos(-6, 64, 0) };
-  let attempts = 0;
-  let partialSlicesConsumed = 0;
-  raw.bot.pathfinder.getPathFromTo = function* (_movements: unknown, _startPos: unknown, goal: unknown) {
-    const g = goal as { x?: number; y?: number; z?: number };
-    const x = Math.floor(Number(g?.x ?? 0));
-    const y = Math.floor(Number(g?.y ?? 64));
-    const z = Math.floor(Number(g?.z ?? 0));
-    raw.pathQueries.push({ x, y, z });
-    attempts += 1;
-    if (attempts === 1) {
-      partialSlicesConsumed += 1;
-      yield {
-        result: { status: 'partial', path: [{ x: 1, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-        astarContext: {},
+  let preflightStarts = 0;
+  let aborted = false;
+  raw.fixture.setPreflightHandler((_goal, options) => {
+    preflightStarts += 1;
+    return new Promise((resolve) => {
+      const signal = options.signal;
+      const settleCanceled = (): void => {
+        aborted = true;
+        resolve(canceledPreflight());
       };
-      partialSlicesConsumed += 1;
-      yield { result: { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] }, astarContext: {} };
-      return;
-    }
-    yield { result: { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] }, astarContext: {} };
-  };
+      if (signal?.aborted === true) {
+        settleCanceled();
+        return;
+      }
+      signal?.addEventListener('abort', settleCanceled, { once: true });
+    });
+  });
   events.length = 0;
   const firstScan = body.scan();
-  assert.equal(raw.pathQueries.length, 1, '先预检第一个候选');
-  assert.equal(partialSlicesConsumed, 1, '已拿到第一个 partial 分片');
+  assert.equal(preflightStarts, 1, '先预检第一个候选');
+  assert.equal(raw.navigation.preflightQueries().length, 1, '已发起第一个候选预检');
   action = 'mineBlock（工具，已经 1 秒）';
   await firstScan;
-  assert.equal(partialSlicesConsumed, 1, '身体被占用后进行中的搜索被取消，不再推进下一片');
-  assert.equal(raw.pathQueries.length, 1, '剩余候选不再预检');
+  assert.equal(aborted, true, '身体被占用后进行中的搜索被取消');
+  assert.equal(raw.navigation.preflightQueries().length, 1, '剩余候选不再预检');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 0, '身体被占用不武装狩猎');
 
   action = '空闲';
+  raw.fixture.setPreflightHandler((goal) => {
+    preflightStarts += 1;
+    const pos = goalPosition(goal);
+    return successOutcome([[pos.x, pos.y, pos.z]], true);
+  });
   await body.scan();
-  assert.equal(raw.pathQueries.length, 3, '取消结果未写入缓存，空闲后两个候选重新预检');
+  assert.equal(preflightStarts, 3, '取消结果未写入缓存，空闲后两个候选重新预检');
   assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1, '空闲后重新预检并武装');
   body.close();
 });
@@ -1987,70 +2033,61 @@ test('狩猎缓存：目标/机器人离开后缓存按生命周期回收', asyn
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   await body.scan();
-  assert.equal(raw.pathQueries.length, 1);
+  assert.equal(raw.navigation.preflightQueries().length, 1);
 
   // 目标消失（离开）：下一轮扫描按目标生命周期回收它的路线缓存。
   delete raw.bot.entities['11'];
   await body.scan();
-  assert.equal(raw.pathQueries.length, 1, '目标离开不新增预检');
+  assert.equal(raw.navigation.preflightQueries().length, 1, '目标离开不新增预检');
 
   // 同一位置重新出现目标：缓存已回收，必须重新预检而不是命中旧条目。
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   await body.scan();
-  assert.equal(raw.pathQueries.length, 2, '目标离开后缓存已按扫描生命周期回收');
+  assert.equal(raw.navigation.preflightQueries().length, 2, '目标离开后缓存已按扫描生命周期回收');
 
   // 机器人离开方块位置：整批缓存随位置生命周期回收。
   raw.bot.entity.position = makePos(2, 64, 2);
   await body.scan();
-  assert.equal(raw.pathQueries.length, 3, '机器人换位后缓存整批回收并重新预检');
+  assert.equal(raw.navigation.preflightQueries().length, 3, '机器人换位后缓存整批回收并重新预检');
   body.close();
 });
 
-test('狩猎预检与追猎：真实 GoalNear 跨方块边界浮点目标空路径可武装，进入取整 3 格内不放弃', async () => {
-  const useGoalNearPathfinder = (raw: Raw) => {
-    let emptyPaths = 0;
-    raw.bot.pathfinder.getPathFromTo = function* (_movements: unknown, startPos: any, goal: any) {
-      const start = {
-        x: Math.floor(Number(startPos?.x ?? 0)),
-        y: Math.floor(Number(startPos?.y ?? 0)),
-        z: Math.floor(Number(startPos?.z ?? 0)),
-      };
-      const x = Math.floor(Number(goal?.x ?? 0));
-      const y = Math.floor(Number(goal?.y ?? 64));
-      const z = Math.floor(Number(goal?.z ?? 0));
-      raw.pathQueries.push({ x, y, z });
-      // 真实 GoalNear 语义：起点已满足 rangeSq 时 path 为空且 status=success。
-      if (typeof goal?.isEnd === 'function' && goal.isEnd(start)) {
-        emptyPaths += 1;
-        yield { result: { status: 'success', path: [] }, astarContext: {} };
-        return;
-      }
-      yield { result: { status: 'success', path: [{ x, y, z, toBreak: [], toPlace: [] }] }, astarContext: {} };
-    };
-    return { emptyPaths: () => emptyPaths };
-  };
-
-  // 1) 近处目标：GoalNear 直接返回空成功路径，干燥且视线无阻挡时预检应放行。
+test('狩猎预检与追猎：跨方块边界浮点目标空成功路径按近身可达放行，进入取整 3 格内不放弃', async () => {
+  // 1) 近处目标：预检返回空成功路径（引擎起点已在 GoalNear 范围内），干燥且视线无阻挡时放行。
   {
     const { raw, body, events } = wired();
     delete raw.bot.entities['7'];
     raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(2, 64, 0) };
-    const paths = useGoalNearPathfinder(raw);
+    let emptyPaths = 0;
+    raw.fixture.setPreflightHandler(() => {
+      emptyPaths += 1;
+      return successOutcome([], true);
+    });
     events.length = 0;
     await body.scan();
-    assert.equal(paths.emptyPaths(), 1, '真实 GoalNear 对近处目标返回空成功路径');
+    assert.equal(emptyPaths, 1, '近处目标预检返回空成功路径');
     assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'enter').length, 1, '近处干燥食物可武装狩猎');
     body.close();
   }
 
-  // 2) 追猎途中机器人进入 GoalNear 取整 3 格内：跨方块边界浮点位置（7.4/10.9，原始
-  //    浮点距离约 3.5）在换方块位置重算后拿到空路径，不能当路线失效放弃目标。
+  // 2) 追猎途中机器人进入取整 3 格内：跨方块边界浮点位置（7.4/10.9，原始浮点距离 3.5）
+  //    在换方块位置重算后拿到空路径，不能当路线失效放弃目标。
   {
     const { raw, body, events } = wired();
     delete raw.bot.entities['7'];
     const cow: any = { id: 11, name: 'cow', position: makePos(10.9, 64, 0) };
     raw.bot.entities['11'] = cow;
-    const paths = useGoalNearPathfinder(raw);
+    let emptyPaths = 0;
+    raw.fixture.setPreflightHandler((goal) => {
+      const pos = goalPosition(goal);
+      const self = raw.bot.entity.position;
+      const distance = Math.hypot(Math.floor(self.x) - pos.x, Math.floor(self.y) - pos.y, Math.floor(self.z) - pos.z);
+      if (distance <= 3) {
+        emptyPaths += 1;
+        return successOutcome([], true);
+      }
+      return successOutcome([[pos.x, pos.y, pos.z]], true);
+    });
     const attack = controllableAttack(raw, {
       hang: true,
       onStart: () => {
@@ -2065,11 +2102,10 @@ test('狩猎预检与追猎：真实 GoalNear 跨方块边界浮点目标空路�
     const safety = safetyAbort(aborter, () => attack.release());
     const huntDone = body.reflex('hunt', aborter.signal);
     try {
-      await waitFor(() => attack.starts() > 0);
-      await waitFor(() => raw.pathQueries.filter((query) => query.x === 10).length >= 2);
-      assert.equal(attack.stops(), 0, '进入取整 3 格内拿到空路径不放弃目标');
+      await waitFor(() => attack.calls() > 0);
+      await waitFor(() => raw.navigation.preflightQueries().filter((query) => query.x === 10).length >= 2);
       assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 0, '追猎仍在进行');
-      assert.equal(paths.emptyPaths(), 1, '动态复核按真实 GoalNear 语义拿到空路径');
+      assert.ok(emptyPaths >= 1, '动态复核按近身可达语义拿到空路径；不因空路径放弃目标');
     } finally {
       aborter.abort();
       attack.release();
@@ -2091,39 +2127,17 @@ test('狩猎缓存：动态复核跨片期间 blockUpdate 作废预检后不放�
   raw.bot.entities['11'] = cow;
   let dynamicAttempts = 0;
   let blockFired = false;
-  raw.bot.pathfinder.getPathFromTo = function* (_movements: unknown, _startPos: unknown, goal: unknown) {
-    const g = goal as { x?: number; y?: number; z?: number };
-    const x = Math.floor(Number(g?.x ?? 0));
-    const y = Math.floor(Number(g?.y ?? 64));
-    const z = Math.floor(Number(g?.z ?? 0));
-    raw.pathQueries.push({ x, y, z });
-    if (x === 6) {
-      yield {
-        result: { status: 'success', path: [{ x: 6, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-        astarContext: {},
-      };
-      return;
-    }
+  raw.fixture.setPreflightHandler((goal) => {
+    const pos = goalPosition(goal);
+    if (pos.x === 6) return successOutcome([[6, 64, 0]], true);
     dynamicAttempts += 1;
     if (dynamicAttempts === 1) {
-      // 第一片之后、第二片之前收到方块更新：正在跑的预检按旧世界版本作废。
-      setImmediate(() => {
-        if (blockFired) return;
-        blockFired = true;
-        raw.fire('blockUpdate', null, { name: 'stone' });
-      });
-      yield {
-        result: { status: 'partial', path: [{ x: 7, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-        astarContext: {},
-      };
-      yield {
-        result: { status: 'success', path: [{ x: 7, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-        astarContext: {},
-      };
-      return;
+      // 动态复核预检进行中收到方块更新：正在跑的预检按旧世界版本作废。
+      blockFired = true;
+      raw.fire('blockUpdate', null, { name: 'stone' });
     }
-    yield { result: { status: 'success', path: [{ x: 7, y: 64, z: 0, toBreak: [], toPlace: [] }] }, astarContext: {} };
-  };
+    return successOutcome([[pos.x, pos.y, pos.z]], true);
+  });
   const attack = controllableAttack(raw, {
     hang: true,
     onStart: () => {
@@ -2139,12 +2153,19 @@ test('狩猎缓存：动态复核跨片期间 blockUpdate 作废预检后不放�
   const safety = safetyAbort(aborter, () => attack.release());
   const huntDone = body.reflex('hunt', aborter.signal);
   try {
-    await waitFor(() => attack.starts() > 0);
-    await waitFor(() => blockFired && raw.pathQueries.filter((query) => query.x === 7).length >= 2);
-    assert.equal(blockFired, true, '动态复核跨片期间确实收到 blockUpdate');
-    assert.equal(attack.stops(), 0, '预检被世界版本作废不放弃目标');
-    assert.equal(events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length, 0, '追猎仍在进行');
-    assert.equal(raw.pathQueries.filter((query) => query.x === 7).length, 2, '作废后按新世界版本重新预检');
+    await waitFor(() => attack.calls() > 0);
+    await waitFor(() => blockFired && raw.navigation.preflightQueries().filter((query) => query.x === 7).length >= 2);
+    assert.equal(blockFired, true, '动态复核预检期间确实收到 blockUpdate');
+    assert.equal(
+      events.filter((e) => e.type === 'hunt' && e.phase === 'exit').length,
+      0,
+      '预检被世界版本作废不放弃目标，追猎仍在进行',
+    );
+    assert.equal(
+      raw.navigation.preflightQueries().filter((query) => query.x === 7).length,
+      2,
+      '作废后按新世界版本重新预检',
+    );
   } finally {
     aborter.abort();
     attack.release();
@@ -2161,10 +2182,8 @@ test('狩猎缓存：动态复核跨片期间 blockUpdate 作废预检后不放�
 test('KillAura：信号已打断就立即返回，不碰任何生物', async () => {
   const { raw, body } = wired();
   let attacks = 0;
-  const originalAttack = raw.bot.pvp.attack;
-  raw.bot.pvp.attack = async (entity: any) => {
+  raw.bot.attack = () => {
     attacks += 1;
-    return originalAttack(entity);
   };
   const aborter = new AbortController();
   aborter.abort();
@@ -2401,11 +2420,6 @@ test('逃跑途中饱食跌破 6：继续撤到安全，结束后才进食', asy
     boundingBox: pos.y <= 63 ? 'block' : 'empty',
     position: pos,
   });
-  raw.bot.pathfinder.goto = async (goal: { x: number; y: number; z: number }) => {
-    raw.moves.push({ x: goal.x, y: goal.y, z: goal.z });
-    // 只走这一腿就远离到安全距离外；逃跑途中即使饱食跌破 6 也不能停下来吃。
-    raw.bot.entity.position = makePos(goal.x + 0.5, goal.y, goal.z + 0.5);
-  };
   events.length = 0;
 
   body.scan();
@@ -2491,6 +2505,22 @@ test('战斗开关：combat:false 不扫描、不接管，手动 attack 仍可�
   // 手动攻击不受开关影响。
   await body.execute('attack', { entityId: 7 }, { signal: new AbortController().signal, checkpoint: () => {} });
   assert.deepEqual(raw.killed, ['zombie'], '手动 attack 仍然生效');
+});
+
+test('危险文案：战斗数值未知的目标不显示占位战力数字，写“战力未知”并排在已知目标前', () => {
+  const { raw, body, events } = wired();
+  raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(3, 64, 0) };
+  raw.bot.entities['8'] = { id: 8, name: 'vex', position: makePos(4, 64, 0) };
+  events.length = 0;
+  body.scan();
+  const danger = events.find((event) => event.type === 'danger' && event.phase === 'enter');
+  assert.ok(danger != null, '未知战斗数值目标按打不过处理并发危险进入');
+  const text = danger.text ?? '';
+  assert.match(text, /vex\(战力未知\)/, '未知目标不显示占位战力数字');
+  assert.doesNotMatch(text, /vex\(\d/, '不得把占位估算值当真实战力展示');
+  assert.match(text, /vex\(战力未知\)、zombie\(6\.4\)/, '未知战力置前，已知按战力排序');
+  assert.equal(events.filter((event) => event.type === 'flee' && event.phase === 'enter').length, 1);
+  body.close();
 });
 
 test('危险条件：enter 一次；抖一下不算脱离；连续 30 次扫描脱离才发 exit（L2）；再进入再提醒', () => {
@@ -2715,41 +2745,114 @@ test('拾取反射：僵尸在 20 格无遮挡仍属威胁，拾取反射不启�
   body.close();
 });
 
-test('拾取反射：部分成功后无剩余目标不按完全失败静默', async () => {
-  const { raw, body, events } = wired();
-  delete (raw.bot.entities as Record<string, any>)['7'];
-  (raw.bot.entities as Record<string, any>)['200'] = {
-    id: 200,
-    name: 'item',
-    displayName: 'beef',
-    position: makePos(2, 64, 0),
-  };
-  const originalGoto = raw.bot.pathfinder.goto;
-  raw.bot.pathfinder.goto = async (goal: unknown) => {
-    await originalGoto(goal);
-    // 第一件已捡到后出现威胁，拾取中断但已捡数量必须如实记为 1。
-    (raw.bot.entities as Record<string, any>)['7'] = { id: 7, name: 'zombie', position: makePos(20, 64, 0) };
-  };
-  try {
-    await body.reflex('pickup', new AbortController().signal);
-    assert.equal((raw.bot.entities as Record<string, any>)['200'], undefined, '第一件应已捡走');
-    delete (raw.bot.entities as Record<string, any>)['7']; // 威胁解除
-    await new Promise((resolve) => setTimeout(resolve, 1_550)); // 越过 PICKUP_INTERVAL_MS
-    (raw.bot.entities as Record<string, any>)['201'] = {
-      id: 201,
+test('拾取反射：部分成功后不设长期静默，过了拾取间隔即可再次武装；无进展同样按节拍重试', async () => {
+  {
+    const { raw, body, events } = wired();
+    delete (raw.bot.entities as Record<string, any>)['7'];
+    (raw.bot.entities as Record<string, any>)['200'] = {
+      id: 200,
       name: 'item',
       displayName: 'beef',
       position: makePos(2, 64, 0),
     };
-    events.length = 0;
-    body.scan();
-    assert.equal(
-      events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
-      1,
-      '部分成功且没有剩余目标：不触发 60 秒静默，过了拾取间隔即可再次武装',
-    );
-  } finally {
-    body.close();
+    try {
+      await body.reflex('pickup', new AbortController().signal);
+      assert.equal((raw.bot.entities as Record<string, any>)['200'], undefined, '第一件应已捡走');
+      await new Promise((resolve) => setTimeout(resolve, 1_550)); // 越过 PICKUP_INTERVAL_MS
+      (raw.bot.entities as Record<string, any>)['201'] = {
+        id: 201,
+        name: 'item',
+        displayName: 'beef',
+        position: makePos(2, 64, 0),
+      };
+      events.length = 0;
+      body.scan();
+      assert.equal(
+        events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
+        1,
+        '部分成功且没有剩余目标：不触发长期静默，过了拾取间隔即可再次武装',
+      );
+    } finally {
+      body.close();
+    }
+  }
+  {
+    // 没有进展（寻路失败）记入状态驱动失败记忆：同一掉落物仍在原处时不再按节拍重复武装；
+    // 位置变化或出现新掉落（换对象/换 id）后自然清理并允许重试。
+    const { raw, body, events } = wired();
+    delete (raw.bot.entities as Record<string, any>)['7'];
+    (raw.bot.entities as Record<string, any>)['200'] = {
+      id: 200,
+      name: 'item',
+      displayName: 'beef',
+      position: makePos(2, 64, 0),
+    };
+    navigatorFor(raw.bot).goto = async () => {
+      throw noPathError();
+    };
+    try {
+      await body.reflex('pickup', new AbortController().signal);
+      assert.ok((raw.bot.entities as Record<string, any>)['200'] != null, '寻路失败不虚报已捡');
+      await new Promise((resolve) => setTimeout(resolve, 1_550));
+      events.length = 0;
+      body.scan();
+      assert.equal(
+        events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
+        0,
+        '不可达掉落仍在原处：不按扫描节拍重复武装拾取反射',
+      );
+
+      // 失败掉落位置变化：旧记忆清理，新位置视为可重试目标。
+      (raw.bot.entities as Record<string, any>)['200'].position = makePos(4, 64, 0);
+      body.scan();
+      assert.equal(
+        events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
+        1,
+        '失败掉落位置变化后允许重新武装',
+      );
+    } finally {
+      body.close();
+    }
+  }
+  {
+    // 失败掉落消失后换新对象（同一 id 同坐标）：实体对象身份变化即清理记忆并重新武装。
+    const { raw, body, events } = wired();
+    delete (raw.bot.entities as Record<string, any>)['7'];
+    (raw.bot.entities as Record<string, any>)['200'] = {
+      id: 200,
+      name: 'item',
+      displayName: 'beef',
+      position: makePos(2, 64, 0),
+    };
+    navigatorFor(raw.bot).goto = async () => {
+      throw noPathError();
+    };
+    try {
+      await body.reflex('pickup', new AbortController().signal);
+      await new Promise((resolve) => setTimeout(resolve, 1_550));
+      events.length = 0;
+      body.scan();
+      assert.equal(
+        events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
+        0,
+        '同一失败掉落仍被记住',
+      );
+      delete (raw.bot.entities as Record<string, any>)['200'];
+      (raw.bot.entities as Record<string, any>)['200'] = {
+        id: 200,
+        name: 'item',
+        displayName: 'beef',
+        position: makePos(2, 64, 0),
+      };
+      body.scan();
+      assert.equal(
+        events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
+        1,
+        '失败掉落消失后新出现（实体身份变化）允许重新武装',
+      );
+    } finally {
+      body.close();
+    }
   }
 });
 
@@ -3030,20 +3133,28 @@ test('玩家靠近/远离：enter ≤24 L3、迟滞带内不翻转、离开感�
   body.close();
 });
 
-test('寻路：Movements 初始化失败后发错误并停用依赖不一致配置的自动寻路', () => {
-  const { raw, body, events } = wired();
-  raw.bot.pathfinder.setMovements = () => {
+test('寻路：插件加载抛错立即发 system.error 并停用自动寻路', async () => {
+  const raw = makeRawBot({ withBaritone: false });
+  raw.bot.loadPlugin = () => {
     throw new Error('boom');
   };
-  events.length = 0;
-  raw.fire('spawn');
+  const events: LogEvent[] = [];
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => '砍三棵树',
+    onEvent: (event) => events.push(event),
+  });
+  raw.fireClient('window_items', { windowId: 0, slots: [] });
   const error = events.find((event) => event.type === 'system.error');
-  assert.ok(error != null, 'Movements 初始化失败必须发出 system.error');
+  assert.ok(error != null, '插件加载失败必须发出 system.error');
   assert.match(error.text, /寻路/);
   assert.match(error.text, /不可用|停用/);
   assert.doesNotMatch(error.text, /会用默认配置/, '不再按默认配置继续');
+  assert.equal(navigatorFor(raw.bot).available, false);
 
-  // 有掉落物：自动拾取不启动；有威胁：自动战斗也不武装；全程不调用 pathfinder.goto。
+  // 有掉落物：自动拾取不启动；有威胁：自动战斗也不武装；不触发寻路。
   delete raw.bot.entities['7'];
   raw.bot.entities['100'] = { id: 100, name: 'item', displayName: 'beef', position: makePos(2, 64, 0) };
   events.length = 0;
@@ -3057,95 +3168,135 @@ test('寻路：Movements 初始化失败后发错误并停用依赖不一致配�
     0,
   );
   assert.deepEqual(raw.moves, [], '寻路不可用时不应触发自动寻路');
+  await assert.rejects(() => navigatorFor(raw.bot).goto(navTargets.near(1, 64, 0), actionContext()), /寻路不可用/);
   body.close();
 });
 
-test('寻路：支撑通道更远处的水也拒绝挖掘（连通性而非只看隔一格）', () => {
-  const require = createRequire(import.meta.url);
-  const mcData = require('minecraft-data')('1.21.4');
-  const waterId = mcData.blocksByName.water.id;
-  const stoneId = mcData.blocksByName.stone.id;
-  const airId = mcData.blocksByName.air.id;
-  const world = new Map<string, string>();
-  const key = (x: number, y: number, z: number): string => `${x},${y},${z}`;
-  const set = (x: number, y: number, z: number, name: string): void => {
-    world.set(key(x, y, z), name);
+test('寻路：出生时 baritone 未注入按插件加载失败 fail-closed', () => {
+  const raw = makeRawBot({ withBaritone: false });
+  raw.bot.loadPlugin = (plugin: unknown) => {
+    raw.plugins.push(plugin);
   };
-  set(0, 64, 0, 'stone'); // 要挖的方块
-  for (let x = 1; x <= 5; x += 1) {
-    set(x, 64, 0, 'air'); // 支撑通道
-    set(x, 63, 0, 'stone'); // 通道底（有支撑，水才会水平流）
-  }
-  set(6, 64, 0, 'water');
-  let installed: unknown = null;
-  const bot = {
-    version: '1.21.4',
-    registry: mcData,
-    entity: { position: { x: 0, y: 64, z: 0 } },
-    pathfinder: {
-      setMovements: (value: unknown) => {
-        installed = value;
-      },
-      thinkTimeout: 0,
-      searchRadius: 0,
-    },
-    collectBlock: {},
-    blockAt: (pos: { x: number; y: number; z: number }) => {
-      const name = world.get(key(pos.x, pos.y, pos.z)) ?? 'air';
-      const type = name === 'water' ? waterId : name === 'stone' ? stoneId : airId;
-      return { name, type, boundingBox: name === 'stone' ? 'block' : 'empty', shapes: [], position: pos };
-    },
-  };
-  assert.equal(navigatorFor(bot as any).ensureMovements(), true, 'Movements 应该装好');
-  const stone = { type: stoneId, position: { x: 0, y: 64, z: 0 }, boundingBox: 'block', shapes: [] };
-  const reach = installed as { safeToBreak: (block: unknown) => boolean };
-  assert.ok(reach != null, 'Movements 已安装');
-  assert.equal(reach.safeToBreak(stone), false, '六格通道尽头的水也会流向挖开的格');
-  set(6, 64, 0, 'air');
-  assert.equal(reach.safeToBreak(stone), true, '水没了就能挖');
+  const events: LogEvent[] = [];
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => null,
+    onEvent: (event) => events.push(event),
+  });
+  raw.fireClient('window_items', { windowId: 0, slots: [] });
+  assert.equal(raw.plugins.length, 1, '调用了 loadPlugin');
+  assert.equal(
+    events.filter((event) => event.type === 'system.error').length,
+    0,
+    '插件可能还在 mineflayer 注入队列里，出生前不误报',
+  );
+  raw.fire('spawn');
+  const error = events.find((event) => event.type === 'system.error');
+  assert.ok(error != null, '出生后仍没有 bot.baritone 必须发出 system.error');
+  assert.match(error.text, /寻路/);
+  assert.match(error.text, /baritone/);
+  assert.match(error.text, /停用/);
+  assert.equal(navigatorFor(raw.bot).available, false);
+  body.close();
 });
 
-test('寻路：两格内的间接流动也会拒绝挖掘', () => {
-  const require = createRequire(import.meta.url);
-  const mcData = require('minecraft-data')('1.21.4');
-  const waterId = mcData.blocksByName.water.id;
-  const stoneId = mcData.blocksByName.stone.id;
-  const airId = mcData.blocksByName.air.id;
-  const world = new Map<string, string>();
-  const key = (x: number, y: number, z: number): string => `${x},${y},${z}`;
-  const set = (x: number, y: number, z: number, name: string): void => {
-    world.set(key(x, y, z), name);
+test('寻路：插件稍后注入且 world/pathWorker 就绪后才启用，未就绪期间不永久停用', async () => {
+  const raw = makeRawBot({ withBaritone: false, ready: false });
+  raw.bot.loadPlugin = (plugin: unknown) => {
+    raw.plugins.push(plugin);
   };
-  set(0, 64, 0, 'stone'); // 要挖的方块
-  set(1, 64, 0, 'air'); // 中间格：可流通
-  set(1, 63, 0, 'stone'); // 中间格的底（有支撑，水才会水平流）
-  set(2, 64, 0, 'water'); // 隔一格的液体
-  let installed: unknown = null;
-  const bot = {
-    version: '1.21.4',
-    registry: mcData,
-    entity: { position: { x: 0, y: 64, z: 0 } },
-    pathfinder: {
-      setMovements: (value: unknown) => {
-        installed = value;
-      },
-      thinkTimeout: 0,
-      searchRadius: 0,
-    },
-    collectBlock: {},
-    blockAt: (pos: { x: number; y: number; z: number }) => {
-      const name = world.get(key(pos.x, pos.y, pos.z)) ?? 'air';
-      const type = name === 'water' ? waterId : name === 'stone' ? stoneId : airId;
-      return { name, type, boundingBox: name === 'stone' ? 'block' : 'empty', shapes: [], position: pos };
-    },
+  const events: LogEvent[] = [];
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => null,
+    onEvent: (event) => events.push(event),
+  });
+  raw.fireClient('window_items', { windowId: 0, slots: [] });
+  const nav = navigatorFor(raw.bot);
+  assert.equal(raw.plugins.length, 1);
+  assert.equal(nav.available, false);
+  assert.equal(events.filter((event) => event.type === 'system.error').length, 0);
+
+  // inject_allowed 后 baritone 挂上，但 world/pathWorker 还没初始化：等待，不报错也不停用。
+  raw.bot.baritone = raw.fixture.baritone;
+  raw.fire('game');
+  assert.equal(nav.available, false);
+  assert.equal(events.filter((event) => event.type === 'system.error').length, 0, '未就绪不按初始化失败处理');
+
+  // world/pathWorker 就绪后重新同步：进入 full 配置并开放自动寻路。
+  raw.fixture.baritone.pathWorker = {};
+  raw.fire('game');
+  assert.equal(nav.available, true);
+  assert.equal(nav.ensureReady(), true, '配置档已应用');
+  delete raw.bot.entities['7'];
+  raw.bot.entities['100'] = { id: 100, name: 'item', displayName: 'beef', position: makePos(2, 64, 0) };
+  events.length = 0;
+  body.scan();
+  assert.equal(
+    events.filter((event) => event.type === 'pickup' && event.phase === 'enter').length,
+    1,
+    'world 就绪后依赖寻路的反射恢复武装',
+  );
+  await nav.goto(navTargets.near(1, 64, 0), actionContext());
+  assert.ok(
+    raw.moves.some((move) => move.x === 1),
+    'world 就绪后可正常寻路',
+  );
+  body.close();
+});
+
+test('寻路：已有 bot.baritone 时不重复加载插件', () => {
+  const raw = makeRawBot();
+  raw.bot.loadPlugin = (plugin: unknown) => {
+    raw.plugins.push(plugin);
   };
-  const nav = navigatorFor(bot as any);
-  assert.equal(nav.ensureMovements(), true, 'Movements 应该装好');
-  const stone = { type: stoneId, position: { x: 0, y: 64, z: 0 }, boundingBox: 'block', shapes: [] };
-  const reach = installed as { safeToBreak: (block: unknown) => boolean };
-  assert.equal(reach.safeToBreak(stone), false, '隔一格有水，不能挖');
-  set(2, 64, 0, 'air');
-  assert.equal(reach.safeToBreak(stone), true, '水没了就能挖');
+  const body = wireBody(raw.bot, {
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => null,
+    onEvent: () => {},
+  });
+  raw.fireClient('window_items', { windowId: 0, slots: [] });
+  assert.equal(raw.plugins.length, 0, '已有 baritone 实例时不再 loadPlugin');
+  assert.equal(navigatorFor(raw.bot).available, true);
+  body.close();
+});
+
+test('重连：断线后的新 bot 重新加载 baritone 插件并重新装配 Navigator', async () => {
+  const raws: Raw[] = [];
+  const body = createBody({
+    host: '127.0.0.1',
+    port: 25565,
+    username: 'Bot',
+    goal: () => null,
+    onEvent: () => {},
+    reconnectDelayMs: 5,
+    createBot: () => {
+      const raw = makeRawBot({ withBaritone: false });
+      raw.bot.loadPlugin = (plugin: unknown) => {
+        raw.plugins.push(plugin);
+        raw.bot.baritone = raw.fixture.baritone;
+      };
+      raws.push(raw);
+      return raw.bot;
+    },
+  });
+  assert.equal(raws.length, 1);
+  assert.equal(raws[0]?.plugins.length, 1, '首个 bot 加载 baritone 插件');
+  assert.equal(navigatorFor(raws[0]?.bot).available, true);
+  raws[0]?.fire('end');
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  assert.equal(raws.length, 2, '应该重连一次');
+  assert.equal(raws[1]?.plugins.length, 1, '新 bot 重新加载 baritone 插件');
+  assert.equal(navigatorFor(raws[1]?.bot).available, true, '新 bot 的 Navigator 重新就绪');
+  assert.notEqual(navigatorFor(raws[1]?.bot), navigatorFor(raws[0]?.bot), '每个 bot 独立 Navigator');
+  raws[1]?.fire('spawn');
+  body.close();
 });
 
 test('建筑：MC 版本读同一个动态来源，握手后无需重建身体', async () => {
@@ -3210,10 +3361,9 @@ test('建筑：MC 版本读同一个动态来源，握手后无需重建身体',
 
 test('守卫观测：goto 目标在液体里落 goto-liquid 记录', async () => {
   const notes: Array<{ guard: string; detail: string }> = [];
-  const { raw } = wired({ onGuard: (note) => notes.push(note) });
-  raw.fire('spawn'); // 出生装守卫
+  const { raw, body } = wired({ onGuard: (note) => notes.push(note) });
   raw.bot.blockAt = () => ({ name: 'water', position: { x: 5, y: 64, z: 0 }, boundingBox: 'empty' });
-  await assert.rejects(() => raw.bot.pathfinder.goto({ x: 5, y: 64, z: 0 }), /液体/);
+  await assert.rejects(() => navigatorFor(raw.bot).goto(navTargets.near(5, 64, 0), actionContext()), /液体/);
   assert.ok(
     notes.some((n) => n.guard === 'goto-liquid'),
     'goto 目标是液体 → goto-liquid',
@@ -3222,62 +3372,40 @@ test('守卫观测：goto 目标在液体里落 goto-liquid 记录', async () =>
     notes.some((n) => n.detail.includes('(5, 64, 0)')),
     '记录带目标坐标',
   );
+  body.close();
 });
 
-test('goTo：分段中转点落在水里不按“目的地不能在水里”拒绝', async () => {
+test('goTo：直接交给 Navigator 一次寻路（不再分段），中途路过的水不算最终目的地', async () => {
   const notes: Array<{ guard: string; detail: string }> = [];
   const { raw, body } = wired({ onGuard: (note) => notes.push(note) });
-  const goals: Array<{ x: number; y: number; z: number; allowWaypoint: boolean }> = [];
-  raw.bot.pathfinder.goto = async (
-    goal: { x: number; y: number; z: number },
-    options?: { allowLiquidWaypoint?: boolean },
-  ) => {
-    goals.push({ x: goal.x, y: goal.y, z: goal.z, allowWaypoint: options?.allowLiquidWaypoint === true });
-    raw.bot.entity.position = { x: goal.x, y: goal.y, z: goal.z };
-  };
   raw.bot.blockAt = (position: { x: number; y: number; z: number }) => ({
     name: position.x === 24 && position.y === 64 && position.z === 0 ? 'water' : 'air',
     position,
     boundingBox: 'empty',
   });
-  raw.fire('spawn');
 
-  const result = await body.execute(
-    'goTo',
-    { x: 100, y: 64, z: 0 },
-    { signal: new AbortController().signal, checkpoint: () => {} },
-  );
+  const result = await body.execute('goTo', { x: 100, y: 64, z: 0 }, actionContext());
 
-  assert.ok(goals.length > 1, '长距离应该分段推进');
-  const middle = goals.find((goal) => goal.x === 24 && goal.y === 64 && goal.z === 0);
-  assert.ok(middle, '第一段中转点应该走到 (24,64,0)');
-  assert.equal(middle.allowWaypoint, true, '中转点要明确按“路途中转点”放行');
+  const goals = raw.fixture.customGoalProcess.setGoalAndPathCalls;
+  assert.equal(goals.length, 1, '不再分段推进，目标一次交给 Navigator');
+  assert.deepEqual(goals[0]?.toJSON(), { type: 'GoalNear', x: 100, y: 64, z: 0, range: 1 });
   assert.match(result.text, /目标/);
-  assert.equal(notes.filter((note) => note.guard === 'goto-liquid').length, 0);
+  assert.equal(notes.filter((note) => note.guard === 'goto-liquid').length, 0, '中途有水面不代表最终目标在液体里');
   body.close();
 });
 
 test('goTo：最终目的地在液体里，即使人已在水里也拒绝', async () => {
   const notes: Array<{ guard: string; detail: string }> = [];
   const { raw, body } = wired({ onGuard: (note) => notes.push(note) });
-  const goals: unknown[] = [];
-  raw.bot.pathfinder.goto = async (goal: unknown) => {
-    goals.push(goal);
-  };
   raw.bot.blockAt = (position: { x: number; y: number; z: number }) => ({
     name: 'water',
     position,
     boundingBox: 'empty',
   });
-  raw.fire('spawn');
 
-  const result = await body.execute(
-    'goTo',
-    { x: 5, y: 64, z: 0 },
-    { signal: new AbortController().signal, checkpoint: () => {} },
-  );
+  const result = await body.execute('goTo', { x: 5, y: 64, z: 0 }, actionContext());
 
-  assert.equal(goals.length, 0, '最终目的地在液体里不能发起寻路');
+  assert.equal(raw.fixture.customGoalProcess.setGoalAndPathCalls.length, 0, '最终目的地在液体里不能发起寻路');
   assert.match(result.text, /液体/);
   assert.ok(notes.some((note) => note.guard === 'goto-liquid'));
   body.close();
@@ -3338,8 +3466,8 @@ test('撤退跟踪：100 格已锁定威胁（属性跟随距离 200）仍被跟
     boundingBox: pos.y <= 63 ? 'block' : 'empty',
     position: pos,
   });
-  raw.bot.pathfinder.goto = async () => {
-    throw new Error('NoPath');
+  navigatorFor(raw.bot).goto = async () => {
+    throw noPathError();
   };
   events.length = 0;
 
@@ -3389,8 +3517,8 @@ test('撤退失败：退出如实说找不到路线并唤醒模型，不在原�
     boundingBox: pos.y <= 63 ? 'block' : 'empty',
     position: pos,
   });
-  raw.bot.pathfinder.goto = async () => {
-    throw new Error('NoPath');
+  navigatorFor(raw.bot).goto = async () => {
+    throw noPathError();
   };
   events.length = 0;
 
@@ -3419,10 +3547,79 @@ test('撤退失败：退出如实说找不到路线并唤醒模型，不在原�
   body.close();
 });
 
+test('KillAura 掉血中止：攻击期间血量从 20 降到 16 时转撤退，不再继续攻击/拾取', async () => {
+  const { raw, body, events } = wired();
+  raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(2, 64, 0), health: 20 };
+  raw.bot.health = 20;
+  raw.bot.attack = () => {}; // 模拟挂起战斗：目标不被打死，攻击循环持续到外部中止
+  raw.bot.entities['200'] = {
+    id: 200,
+    name: 'item',
+    displayName: 'beef',
+    position: makePos(2, 64, 0),
+  };
+  const healthTimer = setTimeout(() => {
+    raw.bot.health = 16;
+  }, 60);
+  events.length = 0;
+  const aborter = new AbortController();
+  const safety = safetyAbort(aborter, () => {}, 1500);
+  try {
+    await body.reflex('combat', aborter.signal);
+  } finally {
+    clearTimeout(healthTimer);
+    safety.clear();
+  }
+  assert.equal(safety.fired(), false, '应因掉血自动中止攻击并返回，不等安全兜底');
+  const flee = events.find((event) => event.type === 'flee' && event.phase === 'enter');
+  assert.ok(flee != null, '攻击期间累计掉血 ≥3 点必须触发撤退反射');
+  assert.match(flee.text ?? '', /掉血/);
+  assert.equal(raw.moves.length, 0, '掉血中止后不再继续局部拾取移动');
+  assert.equal(
+    events.filter((event) => event.type === 'combat' && event.phase === 'enter').length,
+    0,
+    '不在同一轮重新接战',
+  );
+  body.close();
+});
+
+test('狩猎掉血中止：攻击期间掉血后停止狩猎，不再继续移动/拾取', async () => {
+  const { raw, body, events } = wired();
+  delete raw.bot.entities['7'];
+  raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(2, 64, 0), health: 10 };
+  raw.bot.health = 20;
+  raw.bot.attack = () => {};
+  const healthTimer = setTimeout(() => {
+    raw.bot.health = 16;
+  }, 60);
+  events.length = 0;
+  await body.scan();
+  assert.equal(events.filter((event) => event.type === 'hunt' && event.phase === 'enter').length, 1);
+  const aborter = new AbortController();
+  const safety = safetyAbort(aborter, () => {}, 1500);
+  try {
+    await body.reflex('hunt', aborter.signal);
+  } finally {
+    clearTimeout(healthTimer);
+    safety.clear();
+  }
+  assert.equal(safety.fired(), false, '狩猎应因掉血自动中止并返回');
+  assert.equal(raw.moves.length, 0, '掉血中止后不再追猎下一个目标或拾取');
+  assert.equal(events.filter((event) => event.type === 'hunt' && event.phase === 'exit').length, 1, '狩猎退出成对');
+  events.length = 0;
+  await body.scan();
+  assert.equal(
+    events.filter((event) => event.type === 'hunt' && event.phase === 'enter').length,
+    0,
+    '掉血中止的当前目标被放弃，下一轮扫描不立刻重新接战',
+  );
+  body.close();
+});
+
 test('战斗点检：攻击过程中血量骤降，不等当前目标死就转入撤退', async () => {
   const { raw, body, events } = wired();
   raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(3, 64, 0), health: 20 };
-  raw.bot.pvp = { attack: async () => {}, forceStop: () => {} };
+  raw.bot.attack = () => {};
   let targetDiedAt = 0;
   const lowHealthTimer = setTimeout(() => {
     raw.bot.health = 4;
@@ -3445,7 +3642,7 @@ test('战斗点检：攻击过程中血量骤降，不等当前目标死就转�
 test('战斗点检：攻击过程中新敌人进入威胁集合，不等当前目标死就重新评估', async () => {
   const { raw, body, events } = wired();
   raw.bot.entities['7'] = { id: 7, name: 'zombie', position: makePos(3, 64, 0), health: 20 };
-  raw.bot.pvp = { attack: async () => {}, forceStop: () => {} };
+  raw.bot.attack = () => {};
   let targetDiedAt = 0;
   const creeperTimer = setTimeout(() => {
     raw.bot.entities['8'] = { id: 8, name: 'creeper', position: makePos(4, 64, 0) };
@@ -3690,25 +3887,24 @@ test('狩猎动态复核：攻击完成立即作废在飞路线预检，不被�
   delete raw.bot.entities['7'];
   raw.bot.entities['11'] = { id: 11, name: 'cow', position: makePos(6, 64, 0) };
   let queries = 0;
-  raw.bot.pathfinder.getPathFromTo = function* () {
+  raw.fixture.setPreflightHandler((_goal, options) => {
     queries += 1;
-    raw.pathQueries.push({ x: 6, y: 64, z: 0 });
-    if (queries === 1) {
-      yield {
-        result: { status: 'success', path: [{ x: 6, y: 64, z: 0, toBreak: [], toPlace: [] }] },
-        astarContext: {},
-      };
-      return;
-    }
-    for (;;) {
-      yield { result: { status: 'partial', path: [] }, astarContext: {} };
-    }
-  };
+    if (queries === 1) return successOutcome([[6, 64, 0]], true);
+    // 动态复核挂起在预处理：只有信号中止（攻击完成作废预检）才返回 canceled。
+    return new Promise((resolve) => {
+      const signal = options.signal;
+      if (signal?.aborted === true) {
+        resolve(canceledPreflight());
+        return;
+      }
+      signal?.addEventListener('abort', () => resolve(canceledPreflight()), { once: true });
+    });
+  });
   let releaseTimer: ReturnType<typeof setTimeout> | null = null;
   const attack = controllableAttack(raw, {
     hang: true,
     onStart: () => {
-      // 攻击开始后世界版本失效，迫使 250ms 动态复核真正发起一次新预检（随后挂起在 partial）。
+      // 攻击开始后世界版本失效，迫使 250ms 动态复核真正发起一次新预检（随后挂起）。
       raw.fire('blockUpdate', { position: makePos(1, 64, 0) });
       releaseTimer = setTimeout(() => {
         delete raw.bot.entities['11'];

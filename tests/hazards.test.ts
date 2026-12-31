@@ -1,14 +1,7 @@
 /** 有害方块表：唯一判定源。 */
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import {
-  HAZARDS,
-  hazardOf,
-  isLiquidBlock,
-  liquidKind,
-  pathfinderAvoidNames,
-  waterEvaporatesIn,
-} from '../src/body/hazards.ts';
+import { HAZARDS, hazardOf, isLiquidBlock, liquidKind, waterEvaporatesIn } from '../src/body/hazards.ts';
 
 test('有害方块表覆盖火/灵魂火/岩浆块/细雪/仙人掌等下界危险', () => {
   for (const name of ['fire', 'soul_fire', 'magma_block', 'powder_snow', 'cactus', 'sweet_berry_bush']) {
@@ -40,9 +33,14 @@ test('水在下界蒸发：两种维度写法都认', () => {
   assert.equal(waterEvaporatesIn(null), false);
 });
 
-test('寻路回避名单包含水/岩浆/火/岩浆块', () => {
-  const names = pathfinderAvoidNames();
+test('寻路回避标记包含水/岩浆/火/岩浆块（寻路配置档据此生成回避名单）', () => {
+  const names = Object.entries(HAZARDS)
+    .filter(([, spec]) => spec.avoidPath)
+    .map(([name]) => name);
   for (const name of ['water', 'flowing_water', 'lava', 'flowing_lava', 'fire', 'soul_fire', 'magma_block']) {
     assert.ok(names.includes(name), name);
+  }
+  for (const name of ['stone', 'oak_planks', 'air']) {
+    assert.equal(hazardOf(name)?.avoidPath === true, false, `${name} 不应进入寻路回避名单`);
   }
 });

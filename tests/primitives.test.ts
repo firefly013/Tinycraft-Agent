@@ -2,15 +2,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
+import { GoalNear, PathEvent } from 'baritone-mf';
 import { TOOL_BY_NAME } from '../src/body/catalog.ts';
 import { blockDropNames, makePrimitives, pickWeapon, type Primitive } from '../src/body/primitives.ts';
 import { INV_SCOPE_KEY, ObservationStore } from '../src/body/slots.ts';
 import { isDiscarded, nearbyDrops } from '../src/body/pickup.ts';
 import { checkArgs } from '../src/shared/tools.ts';
 import { recordPlayerObservations } from '../src/body/window_ops.ts';
-import type { ActionContext } from '../src/shared/body.ts';
+import { attachNavigator, navigatorFor } from '../src/body/navigator.ts';
+import type { ActionContext, GuardNote } from '../src/shared/body.ts';
 import type { FakeFurnaceWindow, FakeSlotBot, FakeSlotItem, FakeSlotBotOptions } from './fake_slot_bot.ts';
 import { makeSlotBot, makeSlotItem } from './fake_slot_bot.ts';
+import { createFakeNavigatorFixture, type FakeNavigatorFixture } from './navigator_fake.ts';
 
 function context(): { ctx: ActionContext; aborter: AbortController; checkpoints: unknown[] } {
   const aborter = new AbortController();
@@ -71,6 +74,76 @@ function eventBot(overrides: Record<string, unknown> = {}): Record<string, any> 
 
 /** (1,64,0) 处单箱（27 槽）的观察作用域键（windowScopeKey 的 single 形态）。 */
 const CHEST_SCOPE = 'container|minecraft:overworld|single|1,64,0';
+
+/**
+ * 给测试 bot 接上 baritone-mf 假 Navigator（不修改 navigator_fake.ts）。
+ * - 玩家位置/世界读取指向传入的测试 bot（fixture 原本闭包在自己的假 bot 上）；
+ * - 默认 setGoalAndPath 立刻把 bot 移到目标格并触发 AT_GOAL（GoalNear 快速成功）；
+ * - onGoal 可定制移动/失败（NoPath 用 emit CALC_FAILED + exhausted，引擎异常直接抛错）；
+ * - ready:false 构造 pathWorker 未初始化（available=false）。
+ */
+function attachFakeBaritone(
+  bot: Record<string, any>,
+  options: {
+    onGoal?: (goal: any, fixture: FakeNavigatorFixture, bot: Record<string, any>) => void | Promise<void>;
+    ready?: boolean;
+  } = {},
+): FakeNavigatorFixture {
+  const fixture = createFakeNavigatorFixture({
+    position: bot.entity?.position ?? null,
+    ready: options.ready,
+  });
+  const world = fixture.baritone.getPlayerContext().world();
+  fixture.baritone.getPlayerContext = () => ({
+    playerFeet: () => {
+      const pos = bot.entity?.position;
+      if (pos == null) return { x: Number.NaN, y: Number.NaN, z: Number.NaN };
+      return {
+        x: Math.floor(Number(pos.x)),
+        y: Math.floor(Number(pos.y) + 0.1251),
+        z: Math.floor(Number(pos.z)),
+      };
+    },
+    world: () => world,
+  });
+  fixture.customGoalProcess.setGoalAndPath = (goal) => {
+    fixture.customGoalProcess.setGoalAndPathCalls.push(goal);
+    if (goal == null) {
+      fixture.customGoalProcess.onLostControl();
+      return;
+    }
+    fixture.customGoalProcess.goal = goal;
+    fixture.customGoalProcess.active = true;
+    fixture.pathingBehavior.goal = goal;
+    if (options.onGoal != null) {
+      void options.onGoal(goal, fixture, bot);
+      return;
+    }
+    const target = goal as { x?: unknown; y?: unknown; z?: unknown };
+    if (typeof target.x === 'number' && typeof target.y === 'number' && typeof target.z === 'number') {
+      bot.entity = bot.entity ?? {};
+      bot.entity.position = { x: target.x, y: target.y, z: target.z };
+    }
+    fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+  };
+  bot.baritone = fixture.baritone;
+  bot.game = { ...(bot.game ?? {}), dimension: 'minecraft:overworld' };
+  bot.controlState = bot.controlState ?? { ...fixture.controlState };
+  bot.getControlState = bot.getControlState ?? ((key: string) => bot.controlState?.[key] === true);
+  return fixture;
+}
+
+/** 让下一次 goto 证明无路（exhausted → NoPath）；onBeforeFail 可先移动 bot 模拟途中位移。 */
+function failGoto(
+  onBeforeFail?: (goal: any, fixture: FakeNavigatorFixture, bot: Record<string, any>) => void,
+): (goal: any, fixture: FakeNavigatorFixture, bot: Record<string, any>) => void {
+  return (goal, fixture, bot) => {
+    onBeforeFail?.(goal, fixture, bot);
+    fixture.pathingBehavior.lastFailureReason = 'exhausted';
+    fixture.pathingBehavior.calcFailed = true;
+    fixture.gameEventHandler.emitPathEvent(PathEvent.CALC_FAILED);
+  };
+}
 
 /** (1,64,0) 处单箱的窗口测试 bot。 */
 function chestBot(): FakeSlotBot {
@@ -435,12 +508,12 @@ test('收集：数量不放大，正好挖要的个数', async () => {
       return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
     },
     inventory: { items: () => items, slots: [] },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
       dug += 1;
       items.push({ name: 'raw_iron', count: 1 });
     },
   });
+  attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
   const { ctx, checkpoints } = context();
 
@@ -471,12 +544,12 @@ test('收集：从检查点续做，只补剩下的', async () => {
       return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
     },
     inventory: { items: () => items, slots: [] },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
       dug += 1;
       items.push({ name: 'raw_iron', count: 1 });
     },
   });
+  attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
   const { ctx } = context();
 
@@ -523,19 +596,18 @@ function liquidTrapBot(dugAt: Array<{ x: number; y: number; z: number }>, oreCou
     findBlocks: (options: { count: number }) => orePositions.slice(0, options.count),
     blockAt: (pos: { x: number; y: number; z: number }) => known.get(`${pos.x},${pos.y},${pos.z}`) ?? stone,
     inventory: { items: () => items, slots: [] },
-    pathfinder: {
-      setMovements: () => {},
-      // 模拟步行：goto 之后 bot 真的站到目标旁（GoalNear 1.5 格内）。
-      goto: async (goal: { x: number; y: number; z: number }) => {
-        bot.entity.position = { x: goal.x + 1.5, y: goal.y, z: goal.z + 0.5 };
-      },
-      stop: () => {},
-    },
     dig: async (block: { position: { x: number; y: number; z: number } }) => {
       dugAt.push(block.position);
       items.push({ name: 'raw_iron', count: 1 });
     },
   };
+  // 模拟步行：goto（GoalNear 1.5）之后 bot 真的站到目标旁。
+  attachFakeBaritone(bot, {
+    onGoal: (goal, fixture) => {
+      bot.entity.position = { x: goal.x + 1.5, y: goal.y, z: goal.z + 0.5 };
+      fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+    },
+  });
   return bot;
 }
 
@@ -567,6 +639,129 @@ test('收集：唯一目标会引水到身上时如实报 0 并说避开了，�
   assert.match(text ?? '', /避开 1 个/);
   assert.doesNotMatch(text ?? '', /掉了 iron_ore/, '没挖到就不能说掉了');
   assert.doesNotMatch(text ?? '', /先 goTo/, '不该把"先挪到别处"抛给模型');
+});
+
+test('收集：候选耗尽且仍不够时继续补扫远处同类方块', async () => {
+  const blocks = [5, 10, 15].map((x) => ({ name: 'iron_ore', position: { x, y: 64, z: 0 } }));
+  const items: Array<{ name: string; count: number }> = [];
+  const dugAt: number[] = [];
+  const scanCounts: number[] = [];
+  const bot = baseBot({
+    entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+    findBlocks: (options: { count: number }) => {
+      scanCounts.push(options.count);
+      return blocks.map((block) => block.position).slice(0, options.count);
+    },
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const block = blocks.find(
+        (candidate) =>
+          candidate.position.x === pos.x && candidate.position.y === pos.y && candidate.position.z === pos.z,
+      );
+      return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
+    },
+    inventory: { items: () => items, slots: [] },
+    dig: async (block: { position: { x: number } }) => {
+      dugAt.push(block.position.x);
+      items.push({ name: 'raw_iron', count: 1 });
+    },
+  });
+  const fail = failGoto();
+  attachFakeBaritone(bot, {
+    onGoal: (goal, fixture, targetBot) => {
+      if (goal.x === 5) {
+        fail(goal, fixture, targetBot);
+        return;
+      }
+      targetBot.entity.position = { x: goal.x, y: goal.y, z: goal.z };
+      fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+    },
+  });
+  const text = await makePrimitives(bot).collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
+  assert.deepEqual(dugAt, [10, 15], '第一个目标走不过去后补扫到第三个');
+  assert.deepEqual(scanCounts, [2, 3], '补扫请求更多最近目标并按已看过位置去重');
+  assert.match(text ?? '', /累计 2\/2/);
+  assert.match(text ?? '', /1 个目标走不过去/);
+});
+
+test('收集：收尾拾取期间取消仍回被打断而不是成功', async () => {
+  const pos = { x: 1, y: 64, z: 0 };
+  const items: Array<{ name: string; count: number }> = [];
+  const checkpoints: unknown[] = [];
+  const aborter = new AbortController();
+  let spawned = false;
+  const bot: Record<string, any> = baseBot({
+    entity: { position: { x: 0.5, y: 64, z: 0.5 } },
+    entities: {},
+    findBlocks: (options: { count: number }) => [pos].slice(0, options.count),
+    blockAt: (p: { x: number; y: number; z: number }) =>
+      p.x === 1 && p.y === 64 && p.z === 0
+        ? { name: 'iron_ore', position: pos, canHarvest: () => true, diggable: true, hardness: 1.5 }
+        : null,
+    inventory: { items: () => items, slots: [] },
+    dig: async () => {
+      items.push({ name: 'raw_iron', count: 1 });
+    },
+  });
+  attachFakeBaritone(bot, {
+    onGoal: (goal, fixture, targetBot) => {
+      if (goal.x === 3) return; // 收尾拾取走向掉落物时挂起，等取消
+      targetBot.entity.position = { x: goal.x, y: goal.y, z: goal.z };
+      fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+    },
+  });
+  const primitives = makePrimitives(bot);
+  const ctx: ActionContext = {
+    signal: aborter.signal,
+    checkpoint: (value) => {
+      checkpoints.push(value);
+      if (!spawned) {
+        spawned = true;
+        bot.entities[99] = { id: 99, name: 'item', position: { x: 3.5, y: 64, z: 0.5 } };
+      }
+    },
+  };
+  const pending = primitives.collectBlock?.({ type: 'iron_ore', count: 1 }, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  aborter.abort();
+  const text = await pending;
+  assert.match(text ?? '', /被打断/);
+  assert.match(text ?? '', /进度 1\/1/);
+  assert.ok(checkpoints.some((cp) => (cp as { got?: number }).got === 1));
+});
+
+test('收集：装备失败保留真实原因，不再误报没有可用工具', async () => {
+  const pos = { x: 1, y: 64, z: 0 };
+  let dug = 0;
+  const pick = { name: 'stone_pickaxe', type: 1, slot: 37 };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    findBlocks: (options: { count: number }) => [pos].slice(0, options.count),
+    blockAt: (p: { x: number; y: number; z: number }) =>
+      p.x === 1 && p.y === 64 && p.z === 0
+        ? {
+            name: 'iron_ore',
+            position: pos,
+            boundingBox: 'block',
+            harvestTools: { 1: true },
+            diggable: true,
+            hardness: 3,
+          }
+        : null,
+    heldItem: null,
+    inventory: { items: () => [pick], slots: [] },
+    equip: async () => {
+      throw new Error('equip boom');
+    },
+    lookAt: async () => {},
+    dig: async () => {
+      dug += 1;
+    },
+  });
+  attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).collectBlock?.({ type: 'iron_ore', count: 1 }, context().ctx);
+  assert.match(text ?? '', /尝试装备 stone_pickaxe 失败：equip boom/);
+  assert.doesNotMatch(text ?? '', /没有能收获/);
+  assert.equal(dug, 0);
 });
 
 test('furnace read：按 furnace:* 地址列三槽与能否烧，记录观察，关窗一次', async () => {
@@ -1439,7 +1634,8 @@ test('furnace resume：自身坐标不可读时不当作已经站在熔炉旁', 
 
 test('挖方块：先自动换上能收获的工具，再 dig', async () => {
   const events: string[] = [];
-  let held = { name: 'dirt', type: 3, slot: 36 };
+  const dirt = { name: 'dirt', type: 3, slot: 36 };
+  const pick = { name: 'stone_pickaxe', type: 1, slot: 37 };
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
     blockAt: () => ({
@@ -1449,26 +1645,355 @@ test('挖方块：先自动换上能收获的工具，再 dig', async () => {
       diggable: true,
       hardness: 3,
     }),
-    heldItem: held,
-    tool: {
-      equipForBlock: async () => {
-        events.push('equip');
-        held = { name: 'stone_pickaxe', type: 1, slot: 37 };
-        bot.heldItem = held;
-      },
+    heldItem: dirt,
+    inventory: { items: () => [dirt, pick], slots: [] },
+    equip: async (item: any) => {
+      events.push(`equip:${item.name}`);
+      bot.heldItem = item;
     },
-    inventory: { items: () => [held], slots: [] },
     lookAt: async () => {},
     dig: async () => {
       events.push('dig');
     },
-    pathfinder: { setMovements: () => {}, stop: () => {} },
     entities: {},
   });
   const prims = makePrimitives(bot);
   const text = await prims.mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
-  assert.deepEqual(events, ['equip', 'dig'], '必须先换工具再挖');
+  assert.deepEqual(events, ['equip:stone_pickaxe', 'dig'], '必须先换工具再挖');
   assert.match(text ?? '', /挖掉了 iron_ore/);
+  assert.equal(bot.heldItem?.name, 'stone_pickaxe');
+});
+
+test('挖方块：按方块 digTime 与剩余耐久选最合适的收获工具', async () => {
+  // 两种都能收获：digTime 更短（效率更高）的优先，哪怕剩下耐久少。
+  {
+    const stone = { name: 'stone_pickaxe', type: 101, slot: 36, durabilityUsed: 120, maxDurability: 131 };
+    const iron = { name: 'iron_pickaxe', type: 102, slot: 37, durabilityUsed: 200, maxDurability: 250 };
+    const bot = baseBot({
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      blockAt: () => ({
+        name: 'stone',
+        position: { x: 1, y: 64, z: 0 },
+        boundingBox: 'block',
+        harvestTools: { 101: true, 102: true },
+        diggable: true,
+        hardness: 1.5,
+        digTime: (type: number) => (type === 101 ? 40 : 10),
+      }),
+      heldItem: stone,
+      inventory: { items: () => [stone, iron], slots: [] },
+      equip: async (item: any) => {
+        bot.heldItem = item;
+      },
+      lookAt: async () => {},
+      dig: async () => {},
+    });
+    const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.equal(bot.heldItem?.name, 'iron_pickaxe', 'digTime 更短的铁镐应被选中');
+    assert.match(text ?? '', /挖掉了 stone/);
+  }
+  // 效率相同时不按剩余耐久乱换（不再用同速耐久 tie-break）。
+  {
+    const worn = { name: 'stone_pickaxe', type: 101, slot: 36, durabilityUsed: 130, maxDurability: 131 };
+    const fresh = { name: 'iron_pickaxe', type: 102, slot: 37, durabilityUsed: 20, maxDurability: 250 };
+    let equips = 0;
+    const bot = baseBot({
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      blockAt: () => ({
+        name: 'stone',
+        position: { x: 1, y: 64, z: 0 },
+        boundingBox: 'block',
+        harvestTools: { 101: true, 102: true },
+        diggable: true,
+        hardness: 1.5,
+        digTime: () => 10,
+      }),
+      heldItem: worn,
+      inventory: { items: () => [worn, fresh], slots: [] },
+      equip: async (item: any) => {
+        equips += 1;
+        bot.heldItem = item;
+      },
+      lookAt: async () => {},
+      dig: async () => {},
+    });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.equal(equips, 0, '同速不换工具');
+    assert.equal(bot.heldItem?.name, 'stone_pickaxe', '不能按剩余耐久把同速工具换掉');
+  }
+  // 无 digTime 时用注册表材料倍率比较采集效率。
+  {
+    const wood = { name: 'wooden_axe', type: 201, slot: 36 };
+    const iron = { name: 'iron_axe', type: 202, slot: 37 };
+    const bot = baseBot({
+      registry: {
+        itemsByName: {},
+        blocksByName: {},
+        materials: { 'mineable/axe': { 201: 2, 202: 6 } },
+      },
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      blockAt: () => ({
+        name: 'oak_log',
+        position: { x: 1, y: 64, z: 0 },
+        boundingBox: 'block',
+        material: 'mineable/axe',
+        harvestTools: { 201: true, 202: true },
+        diggable: true,
+        hardness: 2,
+      }),
+      heldItem: wood,
+      inventory: { items: () => [wood, iron], slots: [] },
+      equip: async (item: any) => {
+        bot.heldItem = item;
+      },
+      lookAt: async () => {},
+      dig: async () => {},
+    });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.equal(bot.heldItem?.name, 'iron_axe', '材料倍率高的铁斧应被选中');
+  }
+  // 同名同类型不同槽位但同速：不因剩余耐久换工具。
+  {
+    const worn = { name: 'stone_pickaxe', type: 101, slot: 36, durabilityUsed: 130, maxDurability: 131 };
+    const fresh = { name: 'stone_pickaxe', type: 101, slot: 37, durabilityUsed: 0, maxDurability: 131 };
+    let equips = 0;
+    const bot = baseBot({
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      blockAt: () => ({
+        name: 'stone',
+        position: { x: 1, y: 64, z: 0 },
+        boundingBox: 'block',
+        harvestTools: { 101: true },
+        diggable: true,
+        hardness: 1.5,
+        digTime: () => 10,
+      }),
+      heldItem: worn,
+      inventory: { items: () => [worn, fresh], slots: [] },
+      equip: async (item: any) => {
+        equips += 1;
+        bot.heldItem = item;
+      },
+      lookAt: async () => {},
+      dig: async () => {},
+    });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.equal(equips, 0);
+    assert.equal(bot.heldItem?.slot, 36, '同速不换槽位');
+  }
+});
+
+test('挖方块：手采方块只在有已知效率工具时换手，不随便换成背包里的非工具方块', async () => {
+  const dirt = { name: 'dirt', type: 3, slot: 36 };
+  const shovel = { name: 'stone_shovel', type: 301, slot: 37 };
+  const block = {
+    name: 'dirt',
+    position: { x: 1, y: 64, z: 0 },
+    boundingBox: 'block',
+    material: 'mineable/shovel',
+    diggable: true,
+    hardness: 0.5,
+    canHarvest: () => true, // 手采方块：空手/任意类型都能收获
+  };
+  let equips = 0;
+  const bot = baseBot({
+    registry: { itemsByName: {}, blocksByName: {}, materials: { 'mineable/shovel': { 301: 4 } } },
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: () => block,
+    heldItem: dirt,
+    inventory: { items: () => [dirt, shovel], slots: [] },
+    equip: async (item: any) => {
+      equips += 1;
+      bot.heldItem = item;
+    },
+    lookAt: async () => {},
+    dig: async () => {},
+  });
+  await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.equal(equips, 1);
+  assert.equal(bot.heldItem?.name, 'stone_shovel');
+
+  // 只有非工具方块时：保持手里原样，不把手里的 dirt 换成背包里另一块 dirt。
+  let equips2 = 0;
+  const dirt2 = { name: 'dirt', type: 3, slot: 37 };
+  const bot2 = baseBot({
+    registry: { itemsByName: {}, blocksByName: {}, materials: { 'mineable/shovel': { 301: 4 } } },
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: () => block,
+    heldItem: dirt,
+    inventory: { items: () => [dirt, dirt2, { name: 'cobblestone', type: 4, slot: 38 }], slots: [] },
+    equip: async (item: any) => {
+      equips2 += 1;
+      bot2.heldItem = item;
+    },
+    lookAt: async () => {},
+    dig: async () => {},
+  });
+  await makePrimitives(bot2).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.equal(equips2, 0);
+});
+
+/** 真实 1.21.4 方块/物品环境：块是 prismarine-block 实例，物品带真实 id/组件。 */
+function realHarvestEnv(blockName: string, options: { held?: any; items?: any[]; equipError?: string } = {}) {
+  const require = createRequire(import.meta.url);
+  const mcData = require('minecraft-data')('1.21.4');
+  const Block = require('prismarine-block')('1.21.4');
+  const targetBlock = Block.fromProperties(blockName, {}, 0);
+  targetBlock.position = { x: 1, y: 64, z: 0 };
+  const air = Block.fromProperties('air', {}, 0);
+  const events: string[] = [];
+  const bot: Record<string, any> = baseBot({
+    registry: mcData,
+    entity: { position: { x: 0.5, y: 64, z: 0.5 }, onGround: true },
+    blockAt: (pos: any) => {
+      if (pos != null && Math.floor(pos.x) === 1 && Math.floor(pos.y) === 64 && Math.floor(pos.z) === 0) {
+        return targetBlock;
+      }
+      const block = Object.create(air) as any;
+      block.position = {
+        x: Math.floor(Number(pos?.x) || 0),
+        y: Math.floor(Number(pos?.y) || 0),
+        z: Math.floor(Number(pos?.z) || 0),
+      };
+      return block;
+    },
+    inventory: { items: () => options.items ?? [], slots: [] },
+    heldItem: options.held ?? null,
+    equip: async (item: any) => {
+      events.push(`equip:${item.name}#${item.slot}`);
+      if (options.equipError != null) throw new Error(options.equipError);
+      bot.heldItem = item;
+    },
+    lookAt: async () => {},
+    dig: async () => {
+      events.push('dig');
+    },
+    entities: {},
+  });
+  return { bot, events, mcData };
+}
+
+test('挖方块（真实 1.21.4 数据）：dirt 手/镐同速不换，铲子更快才换', async () => {
+  const require = createRequire(import.meta.url);
+  const mcData = require('minecraft-data')('1.21.4');
+  const item = (name: string, slot: number) => ({ name, type: mcData.itemsByName[name].id, slot });
+  {
+    const pick = item('stone_pickaxe', 36);
+    const other = item('diamond_pickaxe', 37);
+    const { bot, events } = realHarvestEnv('dirt', { held: pick, items: [pick, other] });
+    const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['dig'], '镐对 dirt 同速不换');
+    assert.equal(bot.heldItem?.name, 'stone_pickaxe');
+    assert.match(text ?? '', /挖掉了 dirt/);
+  }
+  {
+    const pick = item('stone_pickaxe', 37);
+    const { bot, events } = realHarvestEnv('dirt', { held: null, items: [pick] });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['dig'], '空手与镐对 dirt 同速不换');
+    assert.equal(bot.heldItem, null);
+  }
+  {
+    const shovel = item('stone_shovel', 37);
+    const { bot, events } = realHarvestEnv('dirt', { held: null, items: [shovel] });
+    const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['equip:stone_shovel#37', 'dig']);
+    assert.equal(bot.heldItem?.name, 'stone_shovel');
+    assert.match(text ?? '', /挖掉了 dirt/);
+  }
+  {
+    const pick = item('stone_pickaxe', 36);
+    const shovel = item('stone_shovel', 37);
+    const { bot, events } = realHarvestEnv('dirt', { held: pick, items: [pick, shovel] });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['equip:stone_shovel#37', 'dig']);
+  }
+});
+
+test('挖方块（真实 1.21.4 数据）：iron_ore 不把钻石镐换成慢石镐，黑曜石按 harvestTools 选', async () => {
+  const require = createRequire(import.meta.url);
+  const mcData = require('minecraft-data')('1.21.4');
+  const item = (name: string, slot: number) => ({ name, type: mcData.itemsByName[name].id, slot });
+  {
+    const diamond = item('diamond_pickaxe', 36);
+    const stone = item('stone_pickaxe', 37);
+    const { bot, events } = realHarvestEnv('iron_ore', { held: diamond, items: [diamond, stone] });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['dig'], '钻石镐不应被同表倍率误判成与石镐同速而换掉');
+    assert.equal(bot.heldItem?.name, 'diamond_pickaxe');
+  }
+  {
+    const stone = item('stone_pickaxe', 36);
+    const diamond = item('diamond_pickaxe', 37);
+    const { bot, events } = realHarvestEnv('iron_ore', { held: stone, items: [stone, diamond] });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['equip:diamond_pickaxe#37', 'dig'], '石镐应换成更快的钻石镐');
+    assert.equal(bot.heldItem?.name, 'diamond_pickaxe');
+  }
+  {
+    const diamond = item('diamond_pickaxe', 37);
+    const { bot, events } = realHarvestEnv('obsidian', { held: null, items: [diamond] });
+    await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.deepEqual(events, ['equip:diamond_pickaxe#37', 'dig'], '空手不能收获黑曜石，应换钻石镐');
+  }
+});
+
+test('挖方块（真实 1.21.4 数据）：效率附魔按真实组件计入采掘速度', async () => {
+  const require = createRequire(import.meta.url);
+  const mcData = require('minecraft-data')('1.21.4');
+  const efficiencyId = mcData.enchantmentsByName.efficiency.id;
+  const diamond = { name: 'diamond_pickaxe', type: mcData.itemsByName.diamond_pickaxe.id, slot: 36 };
+  // 效率 V 石镐挖铁矿 (150ms) 比无附魔钻石镐 (600ms) 更快：真实附魔必须参与选择。
+  const enchantedStone = {
+    name: 'stone_pickaxe',
+    type: mcData.itemsByName.stone_pickaxe.id,
+    slot: 37,
+    components: [
+      { type: 'enchantments', data: { enchantments: [{ id: efficiencyId, level: 5 }], showInTooltip: true } },
+    ],
+  };
+  const { bot, events } = realHarvestEnv('iron_ore', { held: diamond, items: [diamond, enchantedStone] });
+  await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.deepEqual(events, ['equip:stone_pickaxe#37', 'dig']);
+  assert.equal(bot.heldItem?.slot, 37);
+});
+
+test('挖方块（真实 1.21.4 数据）：装备失败保留真实原因，不再误报没有工具', async () => {
+  const require = createRequire(import.meta.url);
+  const mcData = require('minecraft-data')('1.21.4');
+  const pick = { name: 'stone_pickaxe', type: mcData.itemsByName.stone_pickaxe.id, slot: 37 };
+  {
+    const { bot, events } = realHarvestEnv('iron_ore', {
+      held: null,
+      items: [pick],
+      equipError: 'server rejected equip',
+    });
+    const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.match(text ?? '', /尝试装备 stone_pickaxe 失败：server rejected equip/);
+    assert.match(text ?? '', /未挖掘/);
+    assert.doesNotMatch(text ?? '', /没有能收获|背包已自动搜索/);
+    assert.equal(events.includes('dig'), false);
+  }
+  {
+    const stone = { name: 'stone_pickaxe', type: mcData.itemsByName.stone_pickaxe.id, slot: 36 };
+    const diamond = { name: 'diamond_pickaxe', type: mcData.itemsByName.diamond_pickaxe.id, slot: 37 };
+    const { bot, events } = realHarvestEnv('iron_ore', {
+      held: stone,
+      items: [stone, diamond],
+      equipError: 'equip failed',
+    });
+    const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+    assert.match(text ?? '', /尝试装备 diamond_pickaxe 失败：equip failed/);
+    assert.match(text ?? '', /未挖掘/);
+    assert.equal(events.includes('dig'), false);
+  }
+});
+
+test('挖方块（真实 1.21.4 数据）：没有能收获的工具时拒绝裸挖', async () => {
+  const { bot, events } = realHarvestEnv('iron_ore', { held: null, items: [] });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /没有能收获 iron_ore 的工具/);
+  assert.deepEqual(events, []);
 });
 
 test('挖方块：没有能收获的工具时，要掉落就拒绝挖', async () => {
@@ -1489,7 +2014,6 @@ test('挖方块：没有能收获的工具时，要掉落就拒绝挖', async ()
     dig: async () => {
       dug = true;
     },
-    pathfinder: { setMovements: () => {}, stop: () => {} },
     entities: {},
   });
   const prims = makePrimitives(bot);
@@ -1513,7 +2037,6 @@ test('挖方块：没有收获工具时，回执如实说背包已搜过，不�
     inventory: { items: () => [], slots: [] },
     lookAt: async () => {},
     dig: async () => {},
-    pathfinder: { setMovements: () => {}, stop: () => {} },
     entities: {},
   });
   const prims = makePrimitives(bot);
@@ -1542,7 +2065,6 @@ test('挖方块：force 允许只求挖开', async () => {
     dig: async () => {
       dug = true;
     },
-    pathfinder: { setMovements: () => {}, stop: () => {} },
     entities: {},
   });
   const prims = makePrimitives(bot);
@@ -1600,10 +2122,9 @@ test('收集：方块没真的消失就不算收到', async () => {
       const block = blocks.find((candidate) => candidate.position.x === pos.x);
       return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
     },
-    collectBlock: { collect: async () => {}, cancelTask: async () => {} },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {},
   });
+  attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
   const { ctx } = context();
 
@@ -1614,8 +2135,8 @@ test('收集：方块没真的消失就不算收到', async () => {
 
 test('收集：目标走不过去时回执说明一个也没挖到和走不过去的数量', async () => {
   const blocks = [
-    { name: 'iron_ore', position: { x: 1, y: 64, z: 0 } },
-    { name: 'iron_ore', position: { x: 2, y: 64, z: 0 } },
+    { name: 'iron_ore', position: { x: 5, y: 64, z: 0 } },
+    { name: 'iron_ore', position: { x: 6, y: 64, z: 0 } },
   ];
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
@@ -1625,17 +2146,11 @@ test('收集：目标走不过去时回执说明一个也没挖到和走不过�
       return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
     },
     inventory: { items: () => [], slots: [] },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async () => {
-        throw new Error('NoPath');
-      },
-      stop: () => {},
-    },
     dig: async () => {
       throw new Error('不该挖到');
     },
   });
+  attachFakeBaritone(bot, { onGoal: failGoto() });
   const prims = makePrimitives(bot);
   const text = await prims.collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
   assert.match(text ?? '', /一个也没挖到/);
@@ -1647,68 +2162,146 @@ test('收集：目标走不过去时回执说明一个也没挖到和走不过�
 
 test('采集失败回执区分寻路不可用与目标不可达', async () => {
   const positions = [
-    { x: 1, y: 64, z: 0 },
-    { x: 2, y: 64, z: 0 },
+    { x: 5, y: 64, z: 0 },
+    { x: 6, y: 64, z: 0 },
   ];
-  const collectBot = (pathfinder?: Record<string, unknown>, registry?: unknown) =>
+  const collectBot = () =>
     baseBot({
       entity: { position: { x: 0, y: 64, z: 0 } },
-      ...(registry == null ? {} : { registry }),
       findBlocks: (options: { count: number }) => positions.slice(0, options.count),
       blockAt: (pos: { x: number; y: number; z: number }) =>
         positions.some((p) => p.x === pos.x && p.y === pos.y && p.z === pos.z)
           ? { name: 'iron_ore', position: pos, canHarvest: () => true, diggable: true, hardness: 3 }
           : null,
       inventory: { items: () => [], slots: [] },
-      ...(pathfinder == null ? {} : { pathfinder }),
       dig: async () => {
         throw new Error('不该挖到');
       },
     });
 
-  // 没有 pathfinder 插件：寻路不可用，不能算成目标走不过去。
+  // 没有 baritone 插件：寻路不可用，不能算成目标走不过去。
   const noPathfinder = makePrimitives(collectBot());
   const noPathfinderText = await noPathfinder.collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
   assert.match(noPathfinderText ?? '', /寻路不可用/);
   assert.doesNotMatch(noPathfinderText ?? '', /走不过去/);
 
-  // Navigator 因 Movements 初始化失败粘滞不可用：同样如实报寻路不可用。
-  const require = createRequire(import.meta.url);
-  const mcData = require('minecraft-data')('1.21.4');
-  const brokenNavigator = makePrimitives(
-    collectBot(
-      {
-        setMovements: () => {
-          throw new Error('boom');
-        },
-        goto: async () => {
-          throw new Error('不应调用');
-        },
-        stop: () => {},
-      },
-      mcData,
-    ),
-  );
-  const brokenText = await brokenNavigator.collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
+  // Navigator 配置应用失败粘滞不可用：同样如实报寻路不可用。
+  const brokenBot = collectBot();
+  const brokenFixture = attachFakeBaritone(brokenBot);
+  brokenFixture.baritone.settings = () => {
+    throw new Error('settings broke');
+  };
+  const brokenText = await makePrimitives(brokenBot).collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
   assert.match(brokenText ?? '', /寻路不可用/);
-  assert.match(brokenText ?? '', /Movements 初始化失败/);
+  assert.match(brokenText ?? '', /settings broke/);
   assert.doesNotMatch(brokenText ?? '', /走不过去/);
 
-  // 其他真实寻路错误（例如液体守卫拒绝）保留原因，不冒充走不过去或寻路不可用。
-  const rejected = makePrimitives(
-    collectBot({
-      setMovements: () => {},
-      goto: async () => {
-        throw new Error('拒绝寻路：目标 (1, 64, 0) 是液体，不主动进水/岩浆');
-      },
-      stop: () => {},
-    }),
-  );
-  const rejectedText = await rejected.collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
+  // 其他真实寻路错误（引擎异常）保留原因逐个列出，不冒充走不过去或寻路不可用。
+  const rejectedBot = collectBot();
+  attachFakeBaritone(rejectedBot, {
+    onGoal: () => {
+      throw new Error('boom');
+    },
+  });
+  const rejectedText = await makePrimitives(rejectedBot).collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
   assert.match(rejectedText ?? '', /2 个目标寻路失败/);
-  assert.match(rejectedText ?? '', /拒绝寻路：目标 \(1, 64, 0\) 是液体/);
+  assert.match(rejectedText ?? '', /寻路引擎异常：boom/);
   assert.doesNotMatch(rejectedText ?? '', /走不过去/);
   assert.doesNotMatch(rejectedText ?? '', /寻路不可用/);
+});
+
+test('收集：路上掉血中止并如实回报进度，不继续挖', async () => {
+  const pos = { x: 5, y: 64, z: 0 };
+  let dug = 0;
+  const bot = baseBot({
+    health: 20,
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    findBlocks: (options: { count: number }) => [pos, { x: 6, y: 64, z: 0 }].slice(0, options.count),
+    blockAt: (p: { x: number; y: number; z: number }) =>
+      p.x === 5 || p.x === 6
+        ? {
+            name: 'iron_ore',
+            position: { x: p.x, y: p.y, z: p.z },
+            canHarvest: () => true,
+            diggable: true,
+            hardness: 3,
+          }
+        : null,
+    inventory: { items: () => [], slots: [] },
+    dig: async () => {
+      dug += 1;
+    },
+  });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
+  const prims = makePrimitives(bot);
+  const pending = prims.collectBlock?.({ type: 'iron_ore', count: 2 }, context().ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.health = 17;
+  const text = await pending;
+  assert.match(text ?? '', /收集 iron_ore 失败：去 \(5, 64, 0\) 的路上掉血了（20 → 17）/);
+  assert.match(text ?? '', /进度 0\/2/);
+  assert.equal(dug, 0, '掉血中止后不再继续挖');
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1);
+});
+
+test('合成：走向工作台时掉血立即停手并如实回报，不继续合成', async () => {
+  let craftCalls = 0;
+  const bot = baseBot({
+    health: 20,
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    registry: {
+      itemsByName: { oak_planks: { id: 5 } },
+      blocksByName: { crafting_table: { id: 58 } },
+      items: { 5: { name: 'oak_planks' } },
+    },
+    inventory: { items: () => [], slots: [] },
+    findBlock: (options: { maxDistance: number }) =>
+      options.maxDistance >= 16 ? { name: 'crafting_table', position: { x: 10, y: 64, z: 0 } } : null,
+    recipesFor: () => [],
+    recipesAll: () => [],
+    craft: async () => {
+      craftCalls += 1;
+    },
+  });
+  attachFakeBaritone(bot, { onGoal: () => {} });
+  const prims = makePrimitives(bot);
+  const pending = prims.craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.health = 16;
+  const text = await pending;
+  assert.match(text ?? '', /中止合成 oak_planks：.*掉血/);
+  assert.match(text ?? '', /20 → 16/);
+  assert.equal(craftCalls, 0, '掉血后不得继续调用 bot.craft');
+});
+
+test('合成：寻路不可用时不降级继续，如实报寻路不可用', async () => {
+  let craftCalls = 0;
+  const bot = baseBot({
+    health: 20,
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    registry: {
+      itemsByName: { oak_planks: { id: 5 } },
+      blocksByName: { crafting_table: { id: 58 } },
+      items: { 5: { name: 'oak_planks' } },
+    },
+    inventory: { items: () => [], slots: [] },
+    findBlock: (options: { maxDistance: number }) =>
+      options.maxDistance >= 16 ? { name: 'crafting_table', position: { x: 10, y: 64, z: 0 } } : null,
+    recipesFor: () => [],
+    recipesAll: () => [],
+    craft: async () => {
+      craftCalls += 1;
+    },
+  });
+  const fixture = attachFakeBaritone(bot);
+  fixture.baritone.settings = () => {
+    throw new Error('settings broke');
+  };
+  const text = await makePrimitives(bot).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(text ?? '', /做不出 oak_planks/);
+  assert.match(text ?? '', /寻路不可用/);
+  assert.match(text ?? '', /settings broke/);
+  assert.equal(craftCalls, 0);
 });
 
 test('合成：count 是产出个数，配方一次产 4 个就只合成 1 次', async () => {
@@ -1896,77 +2489,76 @@ test('挖方块：超时也停手，不只是不再等', async () => {
   assert.equal(stopped, true, '超时必须 abort 底层操作');
 });
 
-test('攻击怪物：也走 mineflayer-pvp，不另造近战路径', async () => {
-  let pvpCalls = 0;
-  let stopCalls = 0;
+test('攻击怪物：自写近战在攻击距离内 lookAt 后挥击，直到击杀', async () => {
   const swings: number[] = [];
-  const target: any = { id: 7, name: 'zombie', isValid: true, health: 1, position: { x: 1, y: 64, z: 0 } };
+  const looks: Array<{ x: number; y: number; z: number }> = [];
+  const target: any = {
+    id: 7,
+    name: 'zombie',
+    height: 1.95,
+    isValid: true,
+    health: 1,
+    position: { x: 1, y: 64, z: 0 },
+  };
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
     entities: { 7: target },
     inventory: { items: () => [{ name: 'stone_sword', slot: 36 }], slots: [] },
     heldItem: { name: 'stone_sword', slot: 36 },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
-    lookAt: async () => {},
+    lookAt: async (point: any) => {
+      looks.push({ x: point.x, y: point.y, z: point.z });
+    },
     attack: async (entity: any) => {
       swings.push(entity.id);
-    },
-    on: () => {},
-    removeListener: () => {},
-    pvp: {
-      attack: async () => {
-        pvpCalls += 1;
-        // 测试桩用 health=0 结束战斗；真机击杀确认依赖 entityDead 事件（见专用用例）。
-        target.health = 0;
-      },
-      forceStop: () => {
-        stopCalls += 1;
-      },
+      target.health = 0;
     },
   });
+  const fixture = attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
   const text = await prims.attack?.({ entityId: 7 }, context().ctx);
-  assert.equal(pvpCalls, 1, '怪物也必须走 mineflayer-pvp');
-  assert.equal(swings.length, 0, '不应再有自建近战路径');
-  assert.match(text ?? '', /mineflayer-pvp/);
-  assert.match(text ?? '', /打死了 zombie/);
-  assert.ok(stopCalls >= 1, '结束后要停插件');
+  assert.equal(swings.length, 1, '在攻击距离内直接挥击');
+  assert.equal(fixture.customGoalProcess.setGoalAndPathCalls.length, 0, '在攻击距离内不发起寻路');
+  assert.equal(looks.length, 1, '挥击前必须 lookAt 目标');
+  assert.equal(looks[0]?.x, 1);
+  assert.ok(Math.abs((looks[0]?.y ?? 0) - (64 + 1.95)) < 1e-9, '看向目标位置 + 目标高度');
+  assert.match(text ?? '', /打死了 zombie#7/);
+  assert.doesNotMatch(text ?? '', /mineflayer-pvp/);
 });
 
-test('攻击玩家：保留 mineflayer-pvp 路径', async () => {
-  let pvpCalls = 0;
+test('攻击玩家：目标在攻击距离外用 Navigator 追近后再打', async () => {
+  let followGoal: any = null;
   const target: any = {
     id: 7,
     name: 'Steve',
     type: 'player',
     isValid: true,
-    health: 20,
-    position: { x: 1, y: 64, z: 0 },
+    health: 1,
+    position: { x: 10, y: 64, z: 0 },
   };
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
     entities: { 7: target },
     inventory: { items: () => [{ name: 'iron_sword', slot: 36 }], slots: [] },
     heldItem: { name: 'iron_sword', slot: 36 },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     lookAt: async () => {},
-    attack: async () => {},
-    on: () => {},
-    removeListener: () => {},
-    pvp: {
-      attack: async () => {
-        pvpCalls += 1;
-        // 测试桩用 health=0 结束战斗；真机击杀确认依赖 entityDead 事件（见专用用例）。
-        target.health = 0;
-      },
-      forceStop: () => {},
+    attack: async (entity: any) => {
+      assert.equal(entity.id, 7);
+      target.health = 0;
+    },
+  });
+  const fixture = attachFakeBaritone(bot, {
+    onGoal: (goal, f) => {
+      followGoal = goal;
+      bot.entity.position = { x: goal.x - 1, y: goal.y, z: goal.z };
+      f.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
     },
   });
   const prims = makePrimitives(bot);
   const text = await prims.attack?.({ entityId: 7 }, context().ctx);
-  assert.equal(pvpCalls, 1);
-  assert.match(text ?? '', /mineflayer-pvp/);
-  assert.match(text ?? '', /打死了 Steve/);
+  assert.ok(followGoal instanceof GoalNear);
+  assert.deepEqual(followGoal.toJSON(), { type: 'GoalNear', x: 10, y: 64, z: 0, range: 2 });
+  assert.match(text ?? '', /打死了 Steve#7/);
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1, '结束后停掉追击移动');
 });
 
 test('placeBlock：两把自定义名称不同的同名 dirt 栈，只装备并放置指定槽位那格', async () => {
@@ -2983,161 +3575,245 @@ test('双箱：清点任一半后，用另一半坐标的移动命中同一份�
   assert.equal(bot.inventory.slots[12]?.count, 5);
 });
 
-test('goTo：使用最大自由度 movements，不退回“只走路”配置', async () => {
+test('goTo：走 Navigator 的 full 配置档，目标 near(x,y,z,1)，到达回执完整', async () => {
   const require = createRequire(import.meta.url);
   const mcData = require('minecraft-data')('1.21.4');
-  let used: unknown = null;
   const position = { x: 0, y: 64, z: 0 };
-  const bot: Record<string, any> = baseBot({
-    registry: mcData,
-    entity: { position },
-    pathfinder: {
-      setMovements: (value: unknown) => {
-        used = value;
-      },
-      goto: async (goal: any) => {
-        position.x = goal.x;
-        position.y = goal.y;
-        position.z = goal.z;
-      },
-      stop: () => {},
-    },
-  });
+  const bot: Record<string, any> = baseBot({ registry: mcData, entity: { position } });
+  const fixture = attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
   const text = await prims.goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
-  assert.ok(used != null, 'goTo 前必须装上 Movements');
-  assert.equal((used as { canDig: boolean }).canDig, true, '必须是最大自由度配置（可挖）');
-  assert.match(text ?? '', /目标/);
+  const goals = fixture.customGoalProcess.setGoalAndPathCalls;
+  assert.equal(goals.length, 1, '不本地分段，直接交给统一引擎');
+  assert.ok(goals[0] instanceof GoalNear);
+  assert.deepEqual(goals[0].toJSON(), { type: 'GoalNear', x: 5, y: 65, z: 5, range: 1 });
+  assert.equal(fixture.settings.allowBreak.value, true, 'full 配置档可挖');
+  assert.equal(fixture.settings.allowPlace.value, true, 'full 配置档可垫/放');
+  assert.equal(fixture.settings.allowInventory.value, true);
+  assert.equal(fixture.settings.allowSwimming.value, true);
+  assert.equal(fixture.settings.waterPathCost.value, 1_000_000);
+  assert.equal(fixture.settings.maxFallHeightNoWater.value, 3);
+  assert.equal(fixture.settings.allowWaterBucketFall.value, false);
+  assert.equal(text, '从 (0,64,0) 到了 (5,65,5)，目标是 (5,65,5)');
 });
 
-test('goTo：失败时把 pathfinder 错误原样交给模型', async () => {
+test('goTo：非有限坐标目标直接拒绝，不发起寻路', async () => {
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } } });
+  const fixture = attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).goTo?.({ x: Number.NaN, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /目标坐标必须是有限数字/);
+  assert.equal(fixture.customGoalProcess.setGoalAndPathCalls.length, 0);
+});
+
+test('goTo：证明无路时把 NoPath 原因如实交给模型并停手', async () => {
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } } });
+  const fixture = attachFakeBaritone(bot, { onGoal: failGoto() });
+  const prims = makePrimitives(bot);
+  const text = await prims.goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
+  assert.match(text ?? '', /没走到 \(5,65,5\)/);
+  assert.match(text ?? '', /NoPath/);
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1, '失败返回前已停底层');
+  assert.equal(fixture.customGoalProcess.isActive(), false);
+  assert.equal(fixture.pathingBehavior.goal, null);
+});
+
+test('goTo：向上远处/深目标都只发一次统一目标，不本地分段也不走旧下潜分支', async () => {
+  for (const target of [
+    { x: 0, y: 120, z: 0 },
+    { x: 100, y: -59, z: 0 },
+  ]) {
+    const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } } });
+    const fixture = attachFakeBaritone(bot);
+    const prims = makePrimitives(bot);
+    const text = await prims.goTo?.(target, context().ctx);
+    const goals = fixture.customGoalProcess.setGoalAndPathCalls;
+    assert.equal(goals.length, 1, `目标 ${JSON.stringify(target)} 应一次交给统一引擎`);
+    assert.ok(goals[0] instanceof GoalNear);
+    assert.deepEqual(goals[0].toJSON(), { type: 'GoalNear', ...target, range: 1 });
+    assert.match(text ?? '', /到了/);
+    assert.ok((text ?? '').includes(`目标是 (${target.x},${target.y},${target.z})`));
+  }
+  const mod = (await import('../src/body/primitives.ts')) as unknown as Record<string, unknown>;
+  assert.equal(mod.descendShaft, undefined, '旧下潜步骤已移除');
+});
+
+test('goTo：不设业务超时，长时间未到达仍等待直到到达或取消', async () => {
+  const position = { x: 0, y: 64, z: 0 };
+  const bot = baseBot({ entity: { position } });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
+  const prims = makePrimitives(bot);
+  let settled = false;
+  const pending = (prims.goTo?.({ x: 5, y: 65, z: 5 }, context().ctx) ?? Promise.resolve('')).then((text) => {
+    settled = true;
+    return text;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 160));
+  assert.equal(settled, false, '没有 timeoutMs 时不得自行超时结束');
+  position.x = 5;
+  position.y = 65;
+  position.z = 5;
+  fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+  const text = await pending;
+  assert.match(text, /到了/);
+});
+
+test('goTo：液体目标由 Navigator 入口统一拒绝并记录 goto-liquid，不发起寻路', async () => {
+  const notes: GuardNote[] = [];
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async () => {
-        throw new Error('NoPath');
-      },
-      stop: () => {},
-    },
+    blockAt: (pos: { x: number; y: number; z: number }) =>
+      Math.floor(pos.x) === 5 && Math.floor(pos.z) === 0 && (pos.y === 64 || pos.y === 65)
+        ? { name: 'water', position: pos, boundingBox: 'empty' }
+        : { name: 'air', position: pos, boundingBox: 'empty' },
   });
+  const fixture = attachFakeBaritone(bot);
+  attachNavigator(bot, { onGuard: (note) => notes.push(note) });
   const prims = makePrimitives(bot);
-  const text = await prims.goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
-  assert.match(text ?? '', /没走到/);
-  assert.match(text ?? '', /NoPath/);
+  const text = await prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /没走到 \(5,64,0\)/);
+  assert.match(text ?? '', /拒绝寻路：目标 \(5, 64, 0\) 是液体/);
+  assert.equal(fixture.customGoalProcess.setGoalAndPathCalls.length, 0, '液体目标不发起寻路');
+  assert.ok(
+    notes.some((note) => note.guard === 'goto-liquid' && note.detail.includes('(5, 64, 0)')),
+    'goto-liquid 观测由 Navigator 统一记录',
+  );
 });
 
-test('goTo：向上很远也分段推进，不套用下潜逻辑', async () => {
-  const position = { x: 0, y: 64, z: 0 };
-  const goals: Array<{ x: number; y: number; z: number }> = [];
-  const bot: Record<string, any> = baseBot({
-    entity: { position },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async (goal: any) => {
-        goals.push({ x: goal.x, y: goal.y, z: goal.z });
-        position.x = goal.x;
-        position.y = goal.y;
-        position.z = goal.z;
-      },
-      stop: () => {},
-    },
-  });
+test('goTo：取消时返回被打断，Navigator 已停稳', async () => {
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } } });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
   const prims = makePrimitives(bot);
-  await prims.goTo?.({ x: 0, y: 120, z: 0 }, context().ctx);
-  assert.ok(goals.length > 1, `向上应分段，实际 ${goals.length} 次`);
-  assert.ok(goals.every((goal) => goal.y <= 120));
+  const { ctx, aborter } = context();
+  const pending = prims.goTo?.({ x: 5, y: 65, z: 5 }, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  aborter.abort();
+  const text = await pending;
+  assert.equal(text, '去 (5,65,5) 的路上被打断了');
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1);
+  assert.equal(fixture.customGoalProcess.isActive(), false);
+  assert.equal(fixture.pathingBehavior.goal, null);
 });
 
-test('goTo：长距离分成多段推进，不一次 A* 搜到底', async () => {
-  const position = { x: 0, y: 64, z: 0 };
-  const goals: Array<{ x: number; y: number; z: number }> = [];
-  const bot: Record<string, any> = baseBot({
-    entity: { position },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async (goal: any) => {
-        goals.push({ x: goal.x, y: goal.y, z: goal.z });
-        position.x = goal.x;
-        position.y = goal.y;
-        position.z = goal.z;
-      },
-      stop: () => {},
-    },
-  });
+test('goTo：路上掉血立即停手并如实回报（Navigator HealthDrop 驱动）', async () => {
+  const bot = baseBot({ health: 20, entity: { position: { x: 0, y: 64, z: 0 } } });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
   const prims = makePrimitives(bot);
-  const text = await prims.goTo?.({ x: 100, y: 64, z: 0 }, context().ctx);
-  assert.match(text ?? '', /目标/);
-  assert.ok(goals.length >= 3, '应该分段推进，实际 ' + goals.length + ' 次');
-  assert.ok(goals[0]!.x <= 24, '第一段不应直接搜到 100：' + goals[0]!.x);
-  assert.equal(position.x, 100);
-});
-
-test('goTo：路上掉血立即停手并如实回报', async () => {
-  const position = { x: 0, y: 64, z: 0 };
-  const bot: Record<string, any> = baseBot({
-    health: 20,
-    entity: { position },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async (goal: any) => {
-        position.x = goal.x;
-        position.y = goal.y;
-        position.z = goal.z;
-        bot.health = 17;
-      },
-      stop: () => {},
-    },
-  });
-  const prims = makePrimitives(bot);
-  const text = await prims.goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
-  assert.match(text ?? '', /中止 goTo/);
-  assert.match(text ?? '', /掉血/);
+  const pending = prims.goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.health = 17;
+  const text = await pending;
+  assert.match(text ?? '', /中止 goTo：去 \(5,65,5\) 的路上掉血了（20 → 17），已停手，不再继续走。/);
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1);
+  assert.equal(fixture.customGoalProcess.isActive(), false);
 });
 
 test('goTo：起始血量未知不按满血 20 当基线，后来的 18 血不误报掉血', async () => {
   const position = { x: 0, y: 64, z: 0 };
-  const bot: Record<string, any> = baseBot({
-    entity: { position },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async (goal: any) => {
-        position.x = goal.x;
-        position.y = goal.y;
-        position.z = goal.z;
-        bot.health = 18;
-      },
-      stop: () => {},
-    },
-  });
+  const bot = baseBot({ entity: { position } });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
   const prims = makePrimitives(bot);
-  const text = await prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
-  assert.doesNotMatch(text ?? '', /掉血/, '起始血量读不到时不能拿 20 当基线');
-  assert.match(text ?? '', /目标/);
+  let settled = false;
+  const pending = (prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx) ?? Promise.resolve('')).then((text) => {
+    settled = true;
+    return text;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.health = 18; // 第一次读数作为基线，不是拿满血 20 当起点
+  await new Promise((resolve) => setTimeout(resolve, 140));
+  assert.equal(settled, false, '基线 18 本身不触发掉血中止');
+  position.x = 5;
+  position.y = 64;
+  position.z = 0;
+  fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+  const text = await pending;
+  assert.doesNotMatch(text, /掉血/, '起始血量读不到时不能拿 20 当基线');
+  assert.match(text, /目标/);
 });
 
-test('goTo：掉血后血量读数丢失，回报显示 ? 而不是 0', async () => {
-  const position = { x: 0, y: 64, z: 0 };
-  const bot: Record<string, any> = baseBot({
-    health: 20,
-    entity: { position },
-    pathfinder: {
-      setMovements: () => {},
-      goto: async (goal: any) => {
-        position.x = goal.x;
-        position.y = goal.y;
-        position.z = goal.z;
-        bot.health = 16;
-        await new Promise((resolve) => setTimeout(resolve, 130));
-        delete bot.health;
-      },
-      stop: () => {},
+test('goTo：掉血回执按基线起止读数（20 → 16），不把未知显示成 0', async () => {
+  const bot = baseBot({ health: 20, entity: { position: { x: 0, y: 64, z: 0 } } });
+  attachFakeBaritone(bot, { onGoal: () => {} });
+  const prims = makePrimitives(bot);
+  const pending = prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.health = 16;
+  const text = await pending;
+  assert.match(text ?? '', /掉血了（20 → 16）/);
+  assert.doesNotMatch(text ?? '', /→ 0/);
+});
+
+test('goTo：掉血错误缺少起止读数时回执显示 ? 而不是 0', async () => {
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } }, health: 20 });
+  attachFakeBaritone(bot);
+  const nav = navigatorFor(bot);
+  nav.goto = async () => {
+    const error = new Error('去 (5, 65, 5) 的路上掉血了（? → ?）');
+    error.name = 'HealthDrop';
+    throw error;
+  };
+  const text = await makePrimitives(bot).goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
+  assert.match(text ?? '', /中止 goTo：去 \(5,65,5\) 的路上掉血了（\? → \?），已停手，不再继续走。/);
+  assert.doesNotMatch(text ?? '', /→ 0/);
+});
+
+test('goTo：脚格距离 1 的相邻格中心（连续欧氏 1.58 格）成功到达不误判失败', async () => {
+  const bot = baseBot({ entity: { position: { x: 0.5, y: 64, z: 0.5 } }, health: 20 });
+  attachFakeBaritone(bot, {
+    onGoal: (_goal, fixture, targetBot) => {
+      // 目标 (5,65,5)；玩家站到相邻格 (6,65,5) 中心，GoalNear(range 1) 按脚格判定已到达。
+      targetBot.entity.position = { x: 6.5, y: 65, z: 5.5 };
+      fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
     },
   });
-  const prims = makePrimitives(bot);
-  const text = await prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
-  assert.match(text ?? '', /掉血了（20 → \?）/);
-  assert.doesNotMatch(text ?? '', /→ 0/);
+  const text = await makePrimitives(bot).goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
+  assert.match(text ?? '', /到了 \(6,65,5\)/);
+  assert.doesNotMatch(text ?? '', /没走到|还差|没有正常完成/);
+});
+
+test('goTo：到达相邻格成功回执从起点到终点完整', async () => {
+  const bot = baseBot({ entity: { position: { x: 0.5, y: 64, z: 0.5 } }, health: 20 });
+  attachFakeBaritone(bot, {
+    onGoal: (_goal, fixture, targetBot) => {
+      targetBot.entity.position = { x: 4.5, y: 64, z: 0.5 };
+      fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+    },
+  });
+  const text = await makePrimitives(bot).goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
+  assert.equal(text, '从 (0,64,0) 到了 (4,64,0)，目标是 (5,64,0)');
+});
+
+test('goTo：寻路成功但读不到当前位置时如实说明未知，不冒充没走到', async () => {
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } }, health: 20 });
+  attachFakeBaritone(bot);
+  navigatorFor(bot).goto = async () => {
+    bot.entity.position = null;
+  };
+  const text = await makePrimitives(bot).goTo?.({ x: 5, y: 65, z: 5 }, context().ctx);
+  assert.match(text ?? '', /成功到达/);
+  assert.match(text ?? '', /读不到当前位置/);
+  assert.doesNotMatch(text ?? '', /没走到/);
+});
+
+test('goTo：已在目标附近成功时不输出“从 A 到 A”', async () => {
+  const bot = baseBot({ entity: { position: { x: 0.5, y: 64, z: 0.5 } }, health: 20 });
+  attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).goTo?.({ x: 0, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /已在目标附近/);
+  assert.doesNotMatch(text ?? '', /从 \(0,64,0\) 到 \(0,64,0\)/);
+});
+
+test('goTo：非 number/数值字符串的坐标直接拒绝，不发起寻路；数值字符串按数值接受', async () => {
+  for (const bad of [true, null, {}, '', 'abc', undefined]) {
+    const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } } });
+    const fixture = attachFakeBaritone(bot);
+    const text = await makePrimitives(bot).goTo?.({ x: bad, y: 64, z: 0 }, context().ctx);
+    assert.match(text ?? '', /目标坐标必须是有限数字/);
+    assert.equal(fixture.customGoalProcess.setGoalAndPathCalls.length, 0);
+  }
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } } });
+  attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).goTo?.({ x: '5', y: '65', z: '5' }, context().ctx);
+  assert.match(text ?? '', /到了 \(5,65,5\)/);
 });
 
 test('收集 scope=loaded：扫所有已加载区块，不受 radius 限制', async () => {
@@ -3173,11 +3849,11 @@ test('收集 scope=loaded：扫所有已加载区块，不受 radius 限制', as
         ? { name: 'oak_log', position: logPos, canHarvest: () => true, diggable: true, hardness: 2 }
         : null,
     inventory: { items: () => items, slots: [] },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
       items.push({ name: 'oak_log', count: 1 });
     },
   });
+  attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
 
   const missed = await prims.collectBlock?.({ type: 'oak_log', count: 1 }, context().ctx);
@@ -3232,12 +3908,12 @@ test('收集 scope=loaded：扫描不完整但已找到部分目标时继续处�
         ? { name: 'oak_log', position: logPos, canHarvest: () => true, diggable: true, hardness: 2 }
         : null,
     inventory: { items: () => items, slots: [] },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
       dug += 1;
       items.push({ name: 'oak_log', count: 1 });
     },
   });
+  attachFakeBaritone(bot);
   const prims = makePrimitives(bot);
   const text = await prims.collectBlock?.({ type: 'oak_log', count: 1, scope: 'loaded' }, context().ctx);
   assert.equal(dug, 1, '已找到的局部目标仍要处理');
@@ -3959,34 +4635,6 @@ test('mineBlock：水在更上方隔着空气柱，挖开后也会流到头上�
   assert.match(text ?? '', /会被淹/);
 });
 
-test('下潜：站立层旁边有水也会在挖前拒绝', async () => {
-  const mod = (await import('../src/body/primitives.ts')) as unknown as Record<string, unknown>;
-  const descendShaft = mod.descendShaft as
-    | ((bot: any, context: any, targetY: number, timeoutMs: number) => Promise<{ ok: boolean; message: string }>)
-    | undefined;
-  assert.equal(typeof descendShaft, 'function', '下潜步骤应可单独验证');
-  const stone = { name: 'stone', boundingBox: 'block', diggable: true, hardness: 1.5 };
-  const air = { name: 'air', boundingBox: 'empty' };
-  const water = { name: 'water', boundingBox: 'empty' };
-  let digs = 0;
-  const bot: any = {
-    entity: { position: { x: 0.5, y: 64, z: 0.5 } },
-    blockAt: (pos: { x: number; y: number; z: number }) => {
-      if (pos.x === 1 && pos.y === 64 && pos.z === 0) return water;
-      if (pos.x === 0 && pos.z === 0 && (pos.y === 64 || pos.y === 65)) return air;
-      return stone;
-    },
-    dig: async () => {
-      digs += 1;
-      bot.entity.position = { x: 0.5, y: 63, z: 0.5 };
-    },
-    stopDigging: () => {},
-  };
-  const result = await descendShaft!(bot, { signal: new AbortController().signal }, 63, 1000);
-  assert.equal(result.ok, false, '站立层旁边有水，挖下去落水前就应中止');
-  assert.equal(digs, 0, '未通过液体判定不应发起 dig');
-});
-
 test('守卫观测：观测钩子失败不影响动作本身', async () => {
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
@@ -4066,15 +4714,8 @@ test('placeBlock：目标被占时返回附近可放置位置', async () => {
 });
 
 test('goTo：一步没动时回执说“原地没动”而不是“从 A 到 A”', async () => {
-  const bot = baseBot({
-    entity: { position: { x: 0, y: 64, z: 0 } },
-    health: 20,
-    pathfinder: {
-      setMovements: () => {},
-      goto: async () => {},
-      stop: () => {},
-    },
-  });
+  const bot = baseBot({ entity: { position: { x: 0, y: 64, z: 0 } }, health: 20 });
+  attachFakeBaritone(bot, { onGoal: failGoto() });
   const prims = makePrimitives(bot);
   const text = await prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
   assert.match(text ?? '', /原地没动/);
@@ -4083,17 +4724,12 @@ test('goTo：一步没动时回执说“原地没动”而不是“从 A 到 A�
 
 test('goTo：小幅移动仍在原整格时回执不说“从 A 到 A”', async () => {
   const entity = { position: { x: 0, y: 64, z: 0 } };
-  const bot = baseBot({
-    health: 20,
-    entity,
-    pathfinder: {
-      setMovements: () => {},
-      goto: async () => {
-        // 真机每次 tick 换新 Vec3；原地替换新对象才能表达“动了一点但整格坐标没变”
-        entity.position = { x: 0.6, y: 64, z: 0 };
-      },
-      stop: () => {},
-    },
+  const bot = baseBot({ health: 20, entity });
+  attachFakeBaritone(bot, {
+    onGoal: failGoto((_goal, _fixture, b) => {
+      // 真机每次 tick 换新 Vec3；原地替换新对象才能表达“动了一点但整格坐标没变”
+      b.entity.position = { x: 0.6, y: 64, z: 0 };
+    }),
   });
   const prims = makePrimitives(bot);
   const text = await prims.goTo?.({ x: 5, y: 64, z: 0 }, context().ctx);
@@ -4316,38 +4952,7 @@ function itemWithoutStackSize(name: string, count: number, type = 999): FakeSlot
   return item;
 }
 
-test('攻击：目标短暂离开实体表又回来不算死亡，重新出现后确认死亡才报击杀（health 分支仅测试桩）', async () => {
-  // 真机击杀确认依赖 entityDead 事件；这里用返回对象的 health=0 走测试桩分支。
-  let reads = 0;
-  const target: any = { id: 7, name: 'zombie', isValid: true, position: { x: 1, y: 64, z: 0 } };
-  const entities: Record<string, unknown> = {};
-  Object.defineProperty(entities, '7', {
-    enumerable: true,
-    configurable: true,
-    get: () => {
-      reads += 1;
-      if (reads === 1) return target; // 初始锁定目标
-      if (reads === 2) return undefined; // 第一次轮询：暂时不在实体表
-      if (reads === 3) return target; // 第二次轮询：目标回来
-      return { ...target, health: 0 }; // 之后：测试桩写入 health=0
-    },
-  });
-  const bot = baseBot({
-    entity: { position: { x: 0, y: 64, z: 0 } },
-    entities,
-    inventory: { items: () => [], slots: [] },
-    heldItem: null,
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
-    on: () => {},
-    removeListener: () => {},
-    pvp: { attack: async () => {}, forceStop: () => {} },
-  });
-  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
-  assert.match(text ?? '', /打死了 zombie/);
-  assert.match(text ?? '', /瞬移了 1 次/);
-});
-
-test('攻击：目标一直看不到时如实报丢失，不冒充击杀', async () => {
+test('攻击：目标从实体表消失时立即如实报丢失，不冒充击杀', async () => {
   let reads = 0;
   const target: any = { id: 7, name: 'zombie', isValid: true, position: { x: 1, y: 64, z: 0 } };
   const entities: Record<string, unknown> = {};
@@ -4361,27 +4966,46 @@ test('攻击：目标一直看不到时如实报丢失，不冒充击杀', async
     entities,
     inventory: { items: () => [], slots: [] },
     heldItem: null,
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
-    on: () => {},
-    removeListener: () => {},
-    pvp: { attack: async () => {}, forceStop: () => {} },
+    lookAt: async () => {},
+    attack: async () => {},
   });
+  attachFakeBaritone(bot);
   const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
-  assert.match(text ?? '', /暂时看不到|已丢失/);
+  assert.match(text ?? '', /已丢失/);
   assert.match(text ?? '', /无法确认是否死亡/);
   assert.doesNotMatch(text ?? '', /打死了/);
   assert.doesNotMatch(text ?? '', /90 秒/);
 });
 
-test('攻击：收到 entityDead 事件才算确认死亡并报击杀', async () => {
-  const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
-  const target: any = { id: 7, name: 'zombie', isValid: true, position: { x: 1, y: 64, z: 0 } };
+test('攻击：超出 128 格视野按丢失去向如实收尾，不发起追击', async () => {
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 200, y: 64, z: 0 } };
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
     entities: { 7: target },
     inventory: { items: () => [], slots: [] },
     heldItem: null,
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+  });
+  const fixture = attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /已丢失/);
+  assert.match(text ?? '', /超出 128 格|跑出 128 格/);
+  assert.doesNotMatch(text ?? '', /打死了/);
+  assert.equal(fixture.customGoalProcess.setGoalAndPathCalls.length, 0, '超出视野不发起追击');
+});
+
+test('攻击：收到 entityDead 事件才算确认死亡并报击杀（health 未归零也能确认）', async () => {
+  const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {
+      for (const handler of handlers.get('entityHurt') ?? []) handler(target);
+      for (const handler of handlers.get('entityDead') ?? []) handler(target);
+    },
     on: (name: string, handler: (...args: unknown[]) => void) => {
       const list = handlers.get(name) ?? [];
       list.push(handler);
@@ -4394,18 +5018,395 @@ test('攻击：收到 entityDead 事件才算确认死亡并报击杀', async ()
         list.filter((entry) => entry !== handler),
       );
     },
-    pvp: {
-      attack: async () => {
-        setTimeout(() => {
-          for (const handler of handlers.get('entityDead') ?? []) handler(target);
-        }, 20);
-      },
-      forceStop: () => {},
+  });
+  attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /打死了 zombie#7/);
+  assert.match(text ?? '', /命中 1 次/);
+  assert.equal(handlers.get('entityDead')?.length ?? 0, 0, '结束后要移除监听');
+  assert.equal(handlers.get('entityHurt')?.length ?? 0, 0, '结束后要移除命中监听');
+});
+
+test('攻击：苦力怕引爆时副手有盾先停手举盾，metadata 解除后继续打', async () => {
+  const swings: string[] = [];
+  let raised = 0;
+  let lowered = 0;
+  let lookedAtCreeper = false;
+  const target: any = {
+    id: 9,
+    name: 'creeper',
+    isValid: true,
+    health: 2,
+    metadata: { 16: 1 },
+    position: { x: 2, y: 64, z: 0 },
+  };
+  const offhandSlot = 45;
+  const slots: any[] = new Array(46).fill(null);
+  slots[offhandSlot] = { name: 'shield', count: 1, slot: offhandSlot };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 9: target },
+    inventory: { items: () => [slots[offhandSlot]], slots },
+    getEquipmentDestSlot: () => offhandSlot,
+    heldItem: null,
+    lookAt: async (point: any) => {
+      if (Math.abs(point.x - 2) < 0.01 && point.y === 65) lookedAtCreeper = true;
+    },
+    activateItem: (offhand?: boolean) => {
+      if (offhand === true) raised += 1;
+    },
+    deactivateItem: () => {
+      lowered += 1;
+    },
+    attack: async () => {
+      assert.equal(target.metadata[16], 0, '引爆状态解除后才挥击');
+      swings.push(target.id);
+      target.health = 0;
     },
   });
+  attachFakeBaritone(bot);
+  const prims = makePrimitives(bot);
+  const aborter = new AbortController();
+  const timer = setTimeout(() => {
+    target.metadata[16] = 0;
+  }, 120);
+  const text = await prims.attack?.({ entityId: 9 }, { signal: aborter.signal, checkpoint: () => {} });
+  clearTimeout(timer);
+  assert.equal(raised, 1, '引爆时举盾一次');
+  assert.ok(lookedAtCreeper, '引爆时看向苦力怕');
+  assert.equal(lowered, 1, '引爆状态解除后放下盾');
+  assert.equal(swings.length, 1);
+  assert.match(text ?? '', /打死了 creeper#9/);
+});
+
+test('攻击：挥击冷却按主手武器真实攻速（4.0 攻速约 250ms 一次）', async () => {
+  const swingTimes: number[] = [];
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 100, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [{ name: 'netherite_hoe', slot: 36 }], slots: [] },
+    heldItem: { name: 'netherite_hoe', slot: 36 },
+    lookAt: async () => {},
+    attack: async () => {
+      swingTimes.push(Date.now());
+    },
+  });
+  attachFakeBaritone(bot);
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  const deadline = Date.now() + 800;
+  while (swingTimes.length < 2 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  aborter.abort();
+  const text = await pending;
+  assert.ok(swingTimes.length >= 2, '冷却结束后应继续挥击');
+  const gap = swingTimes[1]! - swingTimes[0]!;
+  // netherite_hoe 原版攻速 4.0 → 完整充能 250ms；不能按 50ms 观察节拍连挥。
+  assert.ok(gap >= 230, `两次挥击间隔 ${gap}ms 应接近 250ms 充能`);
+  assert.match(text ?? '', /被打断/);
+});
+
+test('攻击：追近目标寻路证明无路时如实报失败并停手', async () => {
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 10, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+  });
+  const fixture = attachFakeBaritone(bot, { onGoal: failGoto() });
   const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
-  assert.match(text ?? '', /打死了 zombie/);
-  assert.equal(handlers.get('entityDead')?.length ?? 0, 0, '结束后要移除监听');
+  assert.match(text ?? '', /失败：.*NoPath/);
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1);
+});
+
+test('攻击：苦力怕引爆但副手没有盾时不举盾，照常近战', async () => {
+  let raised = 0;
+  let swings = 0;
+  const target: any = {
+    id: 9,
+    name: 'creeper',
+    isValid: true,
+    health: 1,
+    metadata: { 16: 1 },
+    position: { x: 2, y: 64, z: 0 },
+  };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 9: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    activateItem: () => {
+      raised += 1;
+    },
+    attack: async () => {
+      swings += 1;
+      target.health = 0;
+    },
+  });
+  attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).attack?.({ entityId: 9 }, context().ctx);
+  assert.equal(raised, 0, '没有盾就不举盾');
+  assert.equal(swings, 1);
+  assert.match(text ?? '', /打死了 creeper#9/);
+});
+
+test('攻击：追击途中取消立刻停手并返回被打断', async () => {
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 10, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+  });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  aborter.abort();
+  const text = await pending;
+  assert.match(text ?? '', /打 zombie#7 被打断/);
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1, '取消后停掉追击移动');
+  assert.equal(fixture.customGoalProcess.isActive(), false);
+});
+
+test('攻击：目标在 3.0–3.5 格时继续跟随（GoalNear 2）而不是提前停步', async () => {
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 3.2, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {},
+  });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const goals = fixture.customGoalProcess.setGoalAndPathCalls.filter((goal) => goal != null);
+  assert.equal(goals.length, 1, '同一格只下发一次跟随目标');
+  assert.deepEqual((goals[0] as any).toJSON(), { type: 'GoalNear', x: 3, y: 64, z: 0, range: 2 });
+  assert.equal(fixture.pathingBehavior.forceCancelCalls, 0, '进入 3.5 格攻击边界不得提前停步');
+  await new Promise((resolve) => setTimeout(resolve, 80));
+  assert.equal(
+    fixture.customGoalProcess.setGoalAndPathCalls.filter((goal) => goal != null).length,
+    1,
+    '不每 tick 重发同一目标',
+  );
+  aborter.abort();
+  const text = await pending;
+  assert.match(text ?? '', /被打断/);
+});
+
+test('攻击：目标跨格移动时重设跟随目标', async () => {
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 3.2, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {},
+  });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  const deadline = Date.now() + 500;
+  const goalsNow = () => fixture.customGoalProcess.setGoalAndPathCalls.filter((goal) => goal != null);
+  while (goalsNow().length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(goalsNow().length, 1);
+  target.position = { x: 4.5, y: 64, z: 0 };
+  while (goalsNow().length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(goalsNow().length, 2, '目标跨格后重设一次目标');
+  assert.deepEqual((goalsNow()[1] as any).toJSON(), { type: 'GoalNear', x: 4, y: 64, z: 0, range: 2 });
+  aborter.abort();
+  const text = await pending;
+  assert.match(text ?? '', /被打断/);
+});
+
+test('攻击：进入 2.5 格内原地攻击，不发起跟随移动', async () => {
+  let swings = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 2, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {
+      swings += 1;
+      target.health = 0;
+    },
+  });
+  const fixture = attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.equal(swings, 1);
+  assert.equal(fixture.customGoalProcess.setGoalAndPathCalls.length, 0, '已在停手距离内不发起跟随');
+  assert.match(text ?? '', /打死了 zombie#7/);
+});
+
+test('攻击：目标被击退变远后重新跟随', async () => {
+  let swings = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 100, position: { x: 2, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {
+      swings += 1;
+      if (swings === 1) target.position = { x: 4, y: 64, z: 0 };
+    },
+  });
+  const fixture = attachFakeBaritone(bot);
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  const deadline = Date.now() + 800;
+  const goalsNow = () => fixture.customGoalProcess.setGoalAndPathCalls.filter((goal) => goal != null);
+  while (goalsNow().length < 1 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(swings >= 1);
+  assert.deepEqual((goalsNow()[0] as any).toJSON(), { type: 'GoalNear', x: 4, y: 64, z: 0, range: 2 });
+  aborter.abort();
+  const text = await pending;
+  assert.match(text ?? '', /被打断/);
+});
+
+test('攻击：bot.attack 返回永不 resolve 的 Promise 时 Stop 不卡死', async () => {
+  let attackCalls = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: () => {
+      attackCalls += 1;
+      return new Promise<void>(() => {});
+    },
+  });
+  attachFakeBaritone(bot);
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  const deadline = Date.now() + 500;
+  while (attackCalls === 0 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.equal(attackCalls, 1);
+  aborter.abort();
+  const text = await Promise.race([
+    pending,
+    new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Stop 卡在 bot.attack')), 1_000)),
+  ]);
+  assert.match(text ?? '', /被打断/);
+});
+
+test('攻击：bot.lookAt 返回永不 resolve 的 Promise 时 Stop 不卡死', async () => {
+  let swings = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: () => new Promise<void>(() => {}),
+    attack: async () => {
+      swings += 1;
+    },
+  });
+  attachFakeBaritone(bot);
+  const { ctx, aborter } = context();
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, ctx);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  aborter.abort();
+  const text = await Promise.race([
+    pending,
+    new Promise<string>((_, reject) => setTimeout(() => reject(new Error('Stop 卡在 bot.lookAt')), 1_000)),
+  ]);
+  assert.match(text ?? '', /被打断/);
+  assert.equal(swings, 0);
+});
+
+test('攻击：追击途中掉血立即停手并返回中止回执，不再挥击', async () => {
+  let swings = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 10, y: 64, z: 0 } };
+  const bot = baseBot({
+    health: 20,
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {
+      swings += 1;
+    },
+  });
+  const fixture = attachFakeBaritone(bot, { onGoal: () => {} });
+  const pending = makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.health = 16;
+  const text = await pending;
+  assert.match(text ?? '', /中止攻击：.*掉血/);
+  assert.match(text ?? '', /20 → 16/);
+  assert.equal(swings, 0, '掉血中止后不得继续挥击');
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1);
+});
+
+test('攻击：entityHurt 来自其他实体时不计入我方命中', async () => {
+  const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {
+      for (const handler of handlers.get('entityHurt') ?? []) handler(target, { id: 99 });
+      for (const handler of handlers.get('entityDead') ?? []) handler(target);
+    },
+    on: (name: string, handler: (...args: unknown[]) => void) => {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+    },
+    removeListener: (name: string, handler: (...args: unknown[]) => void) => {
+      const list = handlers.get(name) ?? [];
+      handlers.set(
+        name,
+        list.filter((entry) => entry !== handler),
+      );
+    },
+  });
+  attachFakeBaritone(bot);
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /打死了 zombie#7/);
+  assert.match(text ?? '', /命中 0 次/);
+});
+
+test('攻击：寻路未就绪时拒绝并说明原因，不发起攻击', async () => {
+  let swings = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, health: 20, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    lookAt: async () => {},
+    attack: async () => {
+      swings += 1;
+    },
+  });
+  attachFakeBaritone(bot, { ready: false });
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /寻路不可用/);
+  assert.match(text ?? '', /尚未就绪/);
+  assert.equal(swings, 0);
 });
 
 test('挖方块：方块缺少 canHarvest 与 harvestTools 时如实拒绝，不默认放行', async () => {
@@ -4500,11 +5501,11 @@ test('收集：无法确认收获数据时如实失败，不裸挖', async () =>
     blockAt: (p: { x: number; y: number; z: number }) =>
       p.x === pos.x ? { name: 'iron_ore', position: pos, boundingBox: 'block', diggable: true, hardness: 3 } : null,
     inventory: { items: () => [], slots: [] },
-    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
       dug = true;
     },
   });
+  attachFakeBaritone(bot);
   const text = await makePrimitives(bot).collectBlock?.({ type: 'iron_ore', count: 1 }, context().ctx);
   assert.match(text ?? '', /失败：无法确认/);
   assert.equal(dug, false);
@@ -4917,7 +5918,6 @@ test('收集：读不到或无法确定方块掉落数据时在挖前拒绝，�
       findBlocks: (options: { count: number }) => [pos].slice(0, options.count),
       blockAt: (p: { x: number; y: number; z: number }) => (p.x === pos.x ? block : null),
       inventory: { items: () => [], slots: [] },
-      pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
       dig: async () => {
         dug += 1;
       },

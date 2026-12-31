@@ -11,6 +11,7 @@ import {
   stopNetherPortal,
   type PortalSite,
 } from '../src/body/portal.ts';
+import { navigatorFor } from '../src/body/navigator.ts';
 import { createPortalBot, fakePos } from './portal_fake.ts';
 
 const context = (signal = new AbortController().signal): any => ({ signal, checkpoint: () => {} });
@@ -440,8 +441,43 @@ test('停手收水：等待状态不变时 abort 立刻返回（停寻路/停挖
   assert.ok(bot.waitCalls <= 5, `abort 后不应继续轮询（waitCalls=${bot.waitCalls}）`);
   assert.equal(bot.activateItemCalls.length, 1);
   assert.ok(bot.navStopCalls >= 1);
+  assert.ok(bot.clearControlCalls >= 1, '停寻路时应清理控制状态');
+  assert.ok(bot.fixture.inputOverrideHandler.clearAllKeysCalls >= 1, '停寻路时应清空引擎输入');
   assert.ok(bot.stopDigCalls >= 1);
   assert.ok(bot.deactivateCalls >= 1, '取消时应停用物品');
+});
+
+test('寻路目标：建门经 Navigator 发送 GoalNear（坐标取整、半径保持），到达后清理导航状态', async () => {
+  const bot = createPortalBot({ items: obsidianItems() });
+  const site = selectPortalSite(bot, 8);
+  assert.ok(site != null);
+  installPlaceDigDelays(bot);
+  installLightAndEnterSim(bot, site!, { enterDelay: 3 });
+  const text = await buildNetherPortal(bot, context(), 8);
+  assert.match(text, /下界门已点亮并进入下界/);
+  assert.ok(bot.navGoals.length > 0);
+  for (const goal of bot.navGoals) {
+    const json = goal.toJSON();
+    assert.equal(json.type, 'GoalNear');
+    assert.ok(Number.isInteger(json.x) && Number.isInteger(json.y) && Number.isInteger(json.z));
+    assert.ok([0.5, 0.6, 1].includes(json.range));
+  }
+  const expectedStand =
+    site!.axis === 'x'
+      ? { x: site!.origin.x + 0.5, y: site!.origin.y, z: site!.origin.z - 2.5, range: 1 }
+      : { x: site!.origin.x - 2.5, y: site!.origin.y, z: site!.origin.z + 0.5, range: 1 };
+  const first = bot.navGoals[0].toJSON();
+  assert.deepEqual(
+    { x: first.x, y: first.y, z: first.z, range: first.range },
+    {
+      x: Math.floor(expectedStand.x),
+      y: expectedStand.y,
+      z: Math.floor(expectedStand.z),
+      range: expectedStand.range,
+    },
+  );
+  assert.ok(bot.clearControlCalls >= 1, '到达后导航清理控制状态');
+  assert.ok(bot.fixture.inputOverrideHandler.clearAllKeysCalls >= 1, '到达后清空引擎输入');
 });
 
 test('摆框路线：放置/挖掘/点亮都等真实世界状态后完成', async () => {
@@ -780,9 +816,80 @@ test('寻路失败降级原地尝试，但把降级原因显式写入最终回�
   const text = await buildNetherPortal(bot, context(), 8);
   assert.match(text, /下界门已点亮并进入下界/);
   assert.match(text, /过程提示/);
-  assert.match(text, /无路可走/);
+  assert.match(text, /NoPath/);
+  assert.ok(bot.navGoals.length > 0, '寻路失败前已通过导航请求目标');
   assert.equal(bot.placed.length, 20);
   assert.equal(bot.dug.length, 10);
+});
+
+test('建门中 goto 触发 HealthDrop：立即中止并返回掉血回执，不再施工/浇筑/点火', async () => {
+  const bot = createPortalBot({ items: obsidianItems() });
+  const nav = navigatorFor(bot);
+  nav.goto = async () => {
+    const error = new Error('去 (0, 64, 0) 的路上掉血了（20 → 16）');
+    error.name = 'HealthDrop';
+    throw error;
+  };
+  const text = await buildNetherPortal(bot, context(), 8);
+  assert.match(text, /建门中断（掉血中止）/);
+  assert.match(text, /路上掉血了（20 → 16）/);
+  assert.match(text, /场地 .*已保留，可再次调用续做/);
+  assert.equal(bot.placed.length, 0, '掉血中止后不得继续放置方块');
+  assert.equal(bot.digCalls, 0, '掉血中止后不得继续挖掘');
+  assert.equal(bot.activateBlockCalls, 0, '掉血中止后不得点火');
+  assert.equal(bot.activateItemCalls.length, 0, '掉血中止后不得浇筑物品');
+});
+
+test('建门中进入阶段触发 HealthDrop：保留已建好的门框与过程提示，不再继续进入', async () => {
+  const bot = createPortalBot({ items: obsidianItems() });
+  const site = selectPortalSite(bot, 8);
+  assert.ok(site != null);
+  installPlaceDigDelays(bot);
+  installLightAndEnterSim(bot, site!, { enterDelay: 3 });
+  const nav = navigatorFor(bot);
+  const originalGoto = nav.goto.bind(nav);
+  nav.goto = async (target, ctx, opts) => {
+    if (bot.placed.length >= 20 && bot.dug.length >= 10) {
+      const error = new Error('去 (0, 64, 0) 的路上掉血了（20 → 16）');
+      error.name = 'HealthDrop';
+      throw error;
+    }
+    return originalGoto(target, ctx, opts);
+  };
+  const text = await buildNetherPortal(bot, context(), 8);
+  assert.match(text, /建门中断（掉血中止）/);
+  assert.match(text, /路上掉血了（20 → 16）/);
+  assert.match(text, /场地 .*已保留，可再次调用续做/);
+  assert.equal(bot.placed.length, 20, '掉血前已完成的摆框进度保留');
+  assert.equal(bot.dug.length, 10, '掉血前已完成的拆脚手架进度保留');
+  assert.equal(bot.controls.forward, false, '掉血后不再继续按前进键进入');
+  assert.equal(bot.game.dimension, 'minecraft:overworld', '掉血中止后没有进入下界');
+});
+
+test('建门中寻路不可用（NavigationUnavailable）：如实失败中止，不降级原地尝试或施工', async () => {
+  const bot = createPortalBot({ items: obsidianItems() });
+  const nav = navigatorFor(bot);
+  nav.goto = async () => {
+    const error = new Error('寻路不可用：测试引擎不可用');
+    error.name = 'NavigationUnavailable';
+    throw error;
+  };
+  const text = await buildNetherPortal(bot, context(), 8);
+  assert.match(text, /建门中断：寻路不可用：测试引擎不可用/);
+  assert.doesNotMatch(text, /改为原地尝试/);
+  assert.equal(bot.placed.length, 0);
+  assert.equal(bot.activateBlockCalls, 0);
+  assert.equal(bot.activateItemCalls.length, 0);
+});
+
+test('建门中 Navigator 未就绪：寻路不可用如实失败，不降级原地施工', async () => {
+  const bot = createPortalBot({ items: obsidianItems() });
+  bot.fixture.baritone.pathWorker = null;
+  const text = await buildNetherPortal(bot, context(), 8);
+  assert.match(text, /建门中断：寻路不可用：/);
+  assert.doesNotMatch(text, /改为原地尝试/);
+  assert.equal(bot.placed.length, 0);
+  assert.equal(bot.activateBlockCalls, 0);
 });
 
 test('寻路无业务超时：goto 挂起时只由 signal 取消，abort 立刻中断并停寻路', async () => {
@@ -795,6 +902,8 @@ test('寻路无业务超时：goto 挂起时只由 signal 取消，abort 立刻�
   const text = await buildNetherPortal(bot, context(controller.signal), 8);
   assert.match(text, /建门中断：aborted/);
   assert.ok(bot.navStopCalls >= 1);
+  assert.ok(bot.clearControlCalls >= 1, 'abort 后应清理控制状态');
+  assert.ok(bot.fixture.inputOverrideHandler.clearAllKeysCalls >= 1, 'abort 后应清空引擎输入');
 });
 
 test('浇筑路线：岩浆/水回读等待真实状态（超过旧轮询窗口也成功），最终 10 格门框都是 obsidian', async () => {

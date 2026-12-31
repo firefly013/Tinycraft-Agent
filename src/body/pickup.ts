@@ -15,8 +15,9 @@
  * 调用方必须在 PickupOptions 里显式给出。执行体不按连续失败次数静默停止，单件失败
  * 只跳过该实体并继续其余目标；只有观察到实体真实消失才计入已捡。
  */
-import type { ActionContext } from '../shared/body.ts';
-import { goals, navigatorFor } from './navigator.ts';
+import { isAbortedError, isHealthDrop, isNavigationUnavailable, type ActionContext } from '../shared/body.ts';
+import { normalizeItemName } from './items.ts';
+import { navTargets, navigatorFor } from './navigator.ts';
 import { scanThreatContext } from './threat.ts';
 import type { ThreatTracker } from './threat.ts';
 
@@ -85,30 +86,175 @@ function isNewItemEntity(snapshot: ItemEntitySnapshot, entity: any, key?: string
 }
 
 /**
- * 一次丢弃动作的实体身份观察器：构造时同步记录丢弃前的 item 实体快照；
- * 动作期间监听 entitySpawn 收集候选但不提前标记，动作成功后 `commit(expectedCount)` 才把
- * 新出现的真实 item 实体逐个 markDiscarded，并继续监听异步晚到的服务端生成。
+ * 一次丢弃动作的实体身份观察器：构造时同步记录丢弃前的 item 实体快照、丢弃前背包清点与
+ * 丢弃位置；动作期间监听 entitySpawn 收集候选但不提前标记，动作成功后 `commit(expectedCount)`
+ * 才把新出现的真实 item 实体逐个 markDiscarded，并继续收尾本动作的异步生成。
  * 动作失败调用 `cancel()`：不标记任何实体、不留监听。
  *
- * 非阻塞：commit 不等待实体生成，回执立即返回；未决批次由每个 bot 共用的一组监听
- * （entitySpawn / physicsTick 实体表扫描 / end·kicked 清理）承载，预期数量观察完毕、
- * 取消信号中断或 bot 断开时释放监听；没有固定等待毫秒或次数上限。
+ * 未决批次的收口全部是状态驱动，没有固定毫秒或次数上限：
+ *   - 同一 bot 同时只保留一个活动批次：新的丢弃动作开始（watch 构造）或 commit 时，
+ *     旧未决批次立即收口并释放监听，旧批次不会继续等待或误标新动作的掉落；
+ *   - 匹配用真实信息缩小范围：优先按背包清点差识别本次丢出的物品名，若实体 metadata
+ *     可读出掉落物种类则要求一致，并按丢弃时自身位置限定掉落区域；读不到 metadata 时
+ *     退化为“丢弃位置 + 仅本动作开始后的新实体”；
+ *   - 观察到预期数量的新实体即收口；否则本动作的异步生成窗口到下一个物理 tick 的实体表
+ *     扫描为止（一次世界同步节拍后仍未出现的不再归属本次动作）；取消信号、bot 断开即清理。
  */
 export interface DiscardWatch {
-  /** 丢弃动作成功：标记已出现的预期新 item 实体；剩余预期的异步生成继续监听。 */
+  /** 丢弃动作成功：标记已出现的预期新 item 实体；剩余预期的异步生成继续观察。 */
   commit(expectedCount: number): void;
   /** 丢弃动作失败/取消：放弃本次观察，不标记任何实体。 */
   cancel(): void;
 }
 
-interface PendingDiscardBatch {
+interface Point3 {
+  x: number;
+  y: number;
+  z: number;
+}
+
+interface DroppedItemIdentity {
+  name: string;
+  count: number;
+}
+
+function finitePoint(value: unknown): Point3 | null {
+  if (value == null || typeof value !== 'object') return null;
+  const raw = value as { x?: unknown; y?: unknown; z?: unknown };
+  const x = Number(raw.x);
+  const y = Number(raw.y);
+  const z = Number(raw.z);
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+  return { x, y, z };
+}
+
+function rawEntityPosition(entity: any): Point3 | null {
+  return finitePoint(entity?.position);
+}
+
+function botPosition(bot: any): Point3 | null {
+  return finitePoint(bot?.entity?.position);
+}
+
+/**
+ * 从真实 item 实体读取掉落实体身份（1.21.4：metadataKeys 的 item ⇒ metadata[8] 是
+ * 协议 Slot `{ itemCount, itemId, ... }`；mineflayer 的 prismarine-entity 提供
+ * getDroppedItem() 把 Slot 解析成 Item）。读不到返回 null（不编造）。
+ */
+function droppedItemIdentity(bot: any, entity: any): DroppedItemIdentity | null {
+  if (entity == null || typeof entity !== 'object') return null;
+  try {
+    if (typeof entity.getDroppedItem === 'function') {
+      const item = entity.getDroppedItem();
+      if (item != null && typeof item === 'object') {
+        const name = normalizeItemName((item as { name?: unknown }).name);
+        const count = Number((item as { count?: unknown }).count);
+        if (name !== '' && Number.isFinite(count) && count > 0) return { name, count };
+      }
+    }
+  } catch {
+    // metadata 解析失败按读不到处理，继续尝试原始 metadata 槽位。
+  }
+  const metadata = entity.metadata;
+  if (metadata == null || typeof metadata !== 'object') return null;
+  const values: unknown[] = Array.isArray(metadata) ? metadata : Object.values(metadata as Record<string, unknown>);
+  const registry = bot?.registry as
+    | {
+        items?: Record<string, { name?: unknown } | undefined>;
+        itemsByInternalId?: Record<string, { name?: unknown } | undefined>;
+      }
+    | undefined;
+  for (const value of values) {
+    if (value == null || typeof value !== 'object') continue;
+    const stack = value as { itemCount?: unknown; itemId?: unknown };
+    const count = Number(stack.itemCount);
+    const itemId = Number(stack.itemId);
+    if (!Number.isFinite(count) || count <= 0 || !Number.isFinite(itemId)) continue;
+    const template = registry?.items?.[itemId] ?? registry?.itemsByInternalId?.[itemId];
+    const name = normalizeItemName(template?.name);
+    if (name !== '') return { name, count };
+  }
+  return null;
+}
+
+type InventoryCounts = Map<string, number>;
+
+/** 记录背包里各物品的总数量；读不到背包返回 null，不把未知当空背包。 */
+function snapshotInventoryCounts(bot: any): InventoryCounts | null {
+  try {
+    const inventory = bot?.inventory;
+    if (inventory == null || typeof inventory !== 'object') return null;
+    let entries: unknown[] | null = null;
+    if (Array.isArray(inventory.slots)) entries = inventory.slots;
+    else if (typeof inventory.items === 'function') {
+      const items = inventory.items();
+      if (Array.isArray(items)) entries = items;
+    }
+    if (entries == null) return null;
+    const counts: InventoryCounts = new Map();
+    for (const item of entries) {
+      if (item == null || typeof item !== 'object') continue;
+      const name = normalizeItemName((item as { name?: unknown }).name);
+      const count = Number((item as { count?: unknown }).count);
+      if (name === '' || !Number.isFinite(count) || count <= 0) continue;
+      counts.set(name, (counts.get(name) ?? 0) + count);
+    }
+    return counts;
+  } catch {
+    // 背包读取异常视为未知，退回位置 + 新实体匹配。
+    return null;
+  }
+}
+
+const NO_DISCARDED_NAMES: ReadonlySet<string> = new Set();
+
+function removedInventoryNames(before: InventoryCounts | null, after: InventoryCounts | null): ReadonlySet<string> {
+  if (before == null || after == null) return NO_DISCARDED_NAMES;
+  const names = new Set<string>();
+  for (const [name, count] of before) {
+    if ((after.get(name) ?? 0) < count) names.add(name);
+  }
+  return names;
+}
+
+/**
+ * 丢弃物落地/飞出的局部区域：以丢弃时的自身位置为基准，水平同格或相邻一格、
+ * 垂直与自身高度相差不超过 2 格（投掷物从眼高附近生成、随后落到脚边）。
+ * 这是位置归属边界，不是等待时间或次数上限。
+ */
+function withinDropArea(origin: Point3, position: Point3): boolean {
+  return (
+    Math.abs(Math.floor(position.x) - Math.floor(origin.x)) <= 1 &&
+    Math.abs(Math.floor(position.z) - Math.floor(origin.z)) <= 1 &&
+    Math.abs(position.y - origin.y) <= 2
+  );
+}
+
+interface DiscardBatchMatch {
   readonly before: ItemEntitySnapshot;
+  readonly names: ReadonlySet<string>;
+  readonly origin: Point3 | null;
+}
+
+function matchesDiscardBatch(bot: any, batch: DiscardBatchMatch, entity: any): boolean {
+  if (entity == null || typeof entity !== 'object' || entity.name !== 'item' || isDiscarded(entity)) return false;
+  const identity = droppedItemIdentity(bot, entity);
+  // 背包清点与实体 metadata 都读得到时，种类必须一致；metadata 读不到时不能冒充不符，交给位置约束。
+  if (batch.names.size > 0 && identity != null && !batch.names.has(identity.name)) return false;
+  if (batch.origin != null) {
+    const position = rawEntityPosition(entity);
+    if (position == null || !withinDropArea(batch.origin, position)) return false;
+  }
+  return true;
+}
+
+interface PendingDiscardBatch extends DiscardBatchMatch {
   remaining: number;
   abortCleanup: (() => void) | null;
 }
 
 interface PendingDiscardState {
-  readonly batches: PendingDiscardBatch[];
+  batch: PendingDiscardBatch | null;
   detach: (() => void) | null;
 }
 
@@ -132,59 +278,39 @@ function addBotListener(bot: any, event: string, handler: (...args: any[]) => vo
   };
 }
 
-function pendingDiscardStateFor(bot: any): PendingDiscardState {
-  const existing = pendingDiscardStates.get(bot);
-  if (existing != null) return existing;
-  const created: PendingDiscardState = { batches: [], detach: null };
-  pendingDiscardStates.set(bot, created);
-  return created;
+function retirePendingDiscard(bot: any, state?: PendingDiscardState): void {
+  const current = state ?? pendingDiscardStates.get(bot);
+  if (current == null) return;
+  const batch = current.batch;
+  current.batch = null;
+  batch?.abortCleanup?.();
+  if (batch != null) batch.abortCleanup = null;
+  const detach = current.detach;
+  current.detach = null;
+  detach?.();
+  if (pendingDiscardStates.get(bot) === current) pendingDiscardStates.delete(bot);
 }
 
 function considerPendingDiscard(bot: any, state: PendingDiscardState, entity: any, key?: string): void {
-  if (state.batches.length === 0) return;
+  const batch = state.batch;
+  if (batch == null || batch.remaining <= 0) return;
   if (entity == null || typeof entity !== 'object' || entity.name !== 'item' || isDiscarded(entity)) return;
-  for (const batch of [...state.batches]) {
-    if (batch.remaining <= 0) continue;
-    if (!isNewItemEntity(batch.before, entity, key)) continue;
-    markDiscarded(entity);
-    batch.remaining -= 1;
-    if (batch.remaining === 0) finishPendingDiscardBatch(bot, state, batch);
-    return;
-  }
+  if (!isNewItemEntity(batch.before, entity, key)) return;
+  if (!matchesDiscardBatch(bot, batch, entity)) return;
+  markDiscarded(entity);
+  batch.remaining -= 1;
+  if (batch.remaining <= 0) retirePendingDiscard(bot, state);
 }
 
 function scanPendingDiscardEntities(bot: any, state: PendingDiscardState): void {
+  const batch = state.batch;
+  if (batch == null) return;
   const entities = bot?.entities;
   if (entities == null || typeof entities !== 'object') return;
   for (const [key, entity] of Object.entries(entities as Record<string, any>)) {
-    if (state.batches.length === 0) return;
+    if (state.batch !== batch) return;
     considerPendingDiscard(bot, state, entity, key);
   }
-}
-
-function finishPendingDiscardBatch(bot: any, state: PendingDiscardState, batch: PendingDiscardBatch): void {
-  const index = state.batches.indexOf(batch);
-  if (index < 0) return;
-  state.batches.splice(index, 1);
-  batch.abortCleanup?.();
-  batch.abortCleanup = null;
-  if (state.batches.length > 0) return;
-  const detach = state.detach;
-  state.detach = null;
-  detach?.();
-  if (pendingDiscardStates.get(bot) === state) pendingDiscardStates.delete(bot);
-}
-
-function clearPendingDiscardState(bot: any, state: PendingDiscardState): void {
-  for (const batch of state.batches) {
-    batch.abortCleanup?.();
-    batch.abortCleanup = null;
-  }
-  state.batches.length = 0;
-  const detach = state.detach;
-  state.detach = null;
-  detach?.();
-  if (pendingDiscardStates.get(bot) === state) pendingDiscardStates.delete(bot);
 }
 
 /** 挂上每个 bot 共用的一组监听；无法挂监听（不支持 on/off 的测试桩）返回 false。 */
@@ -196,9 +322,14 @@ function attachPendingDiscardListeners(bot: any, state: PendingDiscardState): bo
     if (cleanup != null) cleanups.push(cleanup);
   };
   add('entitySpawn', (entity: any) => considerPendingDiscard(bot, state, entity));
-  add('physicsTick', () => scanPendingDiscardEntities(bot, state));
-  add('end', () => clearPendingDiscardState(bot, state));
-  add('kicked', () => clearPendingDiscardState(bot, state));
+  add('physicsTick', () => {
+    scanPendingDiscardEntities(bot, state);
+    // 本次丢弃动作的异步生成观察窗口收口在下一个物理 tick 的实体表扫描之后：
+    // 仍未出现的预期实体不再归属本次动作，不会继续等待/误标之后的无关掉落。
+    if (state.batch != null) retirePendingDiscard(bot, state);
+  });
+  add('end', () => retirePendingDiscard(bot, state));
+  add('kicked', () => retirePendingDiscard(bot, state));
   if (cleanups.length === 0) return false;
   state.detach = () => {
     while (cleanups.length > 0) cleanups.pop()?.();
@@ -209,6 +340,10 @@ function attachPendingDiscardListeners(bot: any, state: PendingDiscardState): bo
 /** 在丢弃动作开始前创建观察器（内部已记录快照）。 */
 export function watchDiscardedItems(bot: any, signal?: AbortSignal): DiscardWatch {
   const before = snapshotItemEntities(bot);
+  const beforeInventory = snapshotInventoryCounts(bot);
+  const initialOrigin = botPosition(bot);
+  // 新的丢弃动作开始即收口旧未决批次：同一 bot 同时只允许一个活动观察批次。
+  if (bot != null && typeof bot === 'object') retirePendingDiscard(bot);
   const candidates: any[] = [];
   let closed = false;
   let tempCleanup: (() => void) | null =
@@ -232,6 +367,11 @@ export function watchDiscardedItems(bot: any, signal?: AbortSignal): DiscardWatc
         throw new RangeError(`丢弃物观察的预期数量必须是正整数，收到 ${String(expectedCount)}`);
       }
       if (bot == null || typeof bot !== 'object') return;
+      // 防御：commit 与 watch 构造之间若另有旧批次，也在此收口，避免跨批次归属。
+      retirePendingDiscard(bot);
+      const names = removedInventoryNames(beforeInventory, snapshotInventoryCounts(bot));
+      const origin = initialOrigin ?? botPosition(bot);
+      const matcher: DiscardBatchMatch = { before, names, origin };
       const seen = new Set<object>();
       const fresh: any[] = [];
       for (const entity of candidates) {
@@ -251,29 +391,29 @@ export function watchDiscardedItems(bot: any, signal?: AbortSignal): DiscardWatc
       let remaining = expectedCount;
       for (const entity of fresh) {
         if (remaining <= 0) break;
-        if (isDiscarded(entity)) continue;
+        if (!matchesDiscardBatch(bot, matcher, entity)) continue;
         markDiscarded(entity);
         remaining -= 1;
       }
       if (remaining <= 0 || signal?.aborted === true) return;
-      const state = pendingDiscardStateFor(bot);
-      // 已有未决批次时，把本次动作开始前就已存在的实体并入旧批次快照，
-      // 避免旧批次把新动作开始前就存在的东西误认为自己的新掉落。
-      for (const batch of state.batches) {
-        for (const object of before.objects) batch.before.objects.add(object);
-        for (const id of before.ids) batch.before.ids.add(id);
+      let state = pendingDiscardStates.get(bot);
+      if (state == null) {
+        state = { batch: null, detach: null };
+        pendingDiscardStates.set(bot, state);
       }
-      const batch: PendingDiscardBatch = { before, remaining, abortCleanup: null };
+      const batch: PendingDiscardBatch = { before, names, origin, remaining, abortCleanup: null };
       if (signal != null) {
-        const onAbort = (): void => finishPendingDiscardBatch(bot, state, batch);
+        const onAbort = (): void => {
+          if (state!.batch === batch) retirePendingDiscard(bot, state!);
+        };
         signal.addEventListener('abort', onAbort, { once: true });
         batch.abortCleanup = () => signal.removeEventListener('abort', onAbort);
       }
-      state.batches.push(batch);
+      state.batch = batch;
       const attached = attachPendingDiscardListeners(bot, state);
       if (!attached) {
         // 无法挂监听时无法观察异步生成，不留下永远等不到的批次。
-        finishPendingDiscardBatch(bot, state, batch);
+        retirePendingDiscard(bot, state);
       } else {
         // 监听挂上之后再扫一次实体表，兜住 commit 前后同步进入实体表的新实体。
         scanPendingDiscardEntities(bot, state);
@@ -312,7 +452,7 @@ export interface PickupOptions {
   budgetMs?: number;
   /** 最多尝试捡几件；省略 = 不限制尝试件数，直到没有目标/取消/预算到点。 */
   maxItems?: number;
-  /** 走到掉落物旁边的 GoalNear 半径（格）；省略 = 0（站到掉落物所在方块）。 */
+  /** 走到掉落物旁边的导航到达半径（格）；省略 = 0（站到掉落物所在方块）。 */
   range?: number;
   /** 单次寻路超时（毫秒）；省略时给了 budgetMs 用剩余预算，否则不设业务超时（靠 context.signal 取消）。 */
   gotoTimeoutMs?: number;
@@ -323,6 +463,11 @@ export interface PickupOptions {
    * 不给时直接用同一个完整扫描 scanThreatContext(bot, 0) 做门卫（不新建隐式追踪状态，仍检查 known）。
    */
   threatTracker?: ThreatTracker;
+  /**
+   * 单件尝试确认为失败（走不到/到位后实体仍在等）时回调，供调用方做状态驱动的失败记忆。
+   * 被取消、威胁打断、掉血中止或寻路不可用中断整轮时不回调；不影响本函数的数字返回语义。
+   */
+  onItemFailed?: (entity: unknown) => void;
 }
 
 function assertNonNegativeOption(name: string, value: number | undefined, integer = false): void {
@@ -457,9 +602,10 @@ export async function pickupDrops(bot: any, context: ActionContext, options: Pic
     }, PICKUP_THREAT_POLL_MS);
     (monitor as { unref?: () => void }).unref?.();
     const approachContext: ActionContext = { ...context, signal: threatAbort.signal };
+    let itemFailed = false;
     try {
       await nav.goto(
-        new goals.GoalNear(nearest.position.x, nearest.position.y, nearest.position.z, range),
+        navTargets.near(nearest.position.x, nearest.position.y, nearest.position.z, range),
         approachContext,
         gotoTimeout === undefined ? {} : { timeoutMs: gotoTimeout, timeoutText: 'pickup goto timeout' },
       );
@@ -467,15 +613,19 @@ export async function pickupDrops(bot: any, context: ActionContext, options: Pic
       // 途中出现威胁/未知或外部取消：当前这件不计入已捡，立即停止。
       if (threatAbort.signal.aborted || threatHit) break;
       if (!entityPresent(bot, nearest.entity)) picked += 1;
-    } catch {
-      // 单件寻路失败（NoPath/超时/液体守卫等）或取消：不虚报已捡；该实体已记入 attempted，
-      // 不会在同一轮拾取里原地重试，继续尝试其余掉落物（不按失败次数静默停止）。
-      if (threatHit) break; // 威胁打断寻路：不计数、不继续下一件
-      if (context.signal.aborted) break;
+      else itemFailed = true;
+    } catch (error: unknown) {
+      // 威胁打断 / 外部取消 / 掉血中止 / 寻路不可用：整轮立即停止，不计数、不继续下一件。
+      // 其余单件寻路失败（NoPath/超时/液体守卫等）：不虚报已捡，记一次失败后继续尝试其余掉落物。
+      if (threatHit) break;
+      if (context.signal.aborted || isAbortedError(error)) break;
+      if (isHealthDrop(error) || isNavigationUnavailable(error)) break;
+      itemFailed = true;
     } finally {
       clearInterval(monitor);
       context.signal.removeEventListener('abort', forwardContextAbort);
     }
+    if (itemFailed) options.onItemFailed?.(nearest.entity);
   }
   return picked;
 }

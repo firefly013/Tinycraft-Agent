@@ -289,13 +289,14 @@ describe('PathWorkerClient', () => {
     await client.terminate()
   })
 
-  it('rejects the active search when the worker errors or exits', async () => {
+  it('rejects the active search and records a fatal error when the worker fails before ready', async () => {
     const state = makeWorkerState(ROOM_CHUNKS)
     const errorFake = makeFakeWorker(state, { runSearch: false })
     const errorClient = makeClient(errorFake)
     const errorPromise = errorClient.search(request(new GoalBlock(3, 64, 0)))
     errorFake.emitEvent('error', new Error('worker crashed'))
     await expect(errorPromise).rejects.toThrow('worker crashed')
+    expect(errorClient.getFatalError()).toBe('worker crashed')
     await errorClient.terminate()
 
     const exitFake = makeFakeWorker(state, { runSearch: false })
@@ -303,13 +304,56 @@ describe('PathWorkerClient', () => {
     const exitPromise = exitClient.search(request(new GoalBlock(3, 64, 0)))
     exitFake.emitEvent('exit', 2)
     await expect(exitPromise).rejects.toThrow('path worker exited with code 2')
+    expect(exitClient.getFatalError()).toBe('path worker exited with code 2')
     await exitClient.terminate()
   })
 
-  it('creates a fresh worker after a worker error', async () => {
+  it('latches a fatal initialization error and does not respawn the worker on further searches', async () => {
+    const state = makeWorkerState(ROOM_CHUNKS)
+    const fake = makeFakeWorker(state, { runSearch: false })
+    let created = 0
+    const client = new PathWorkerClient({
+      minY: FLAT_MIN_Y,
+      height: FLAT_HEIGHT,
+      dimension: FLAT_DIMENSION,
+      createWorker: () => {
+        created++
+        return fake.worker
+      }
+    })
+    expect(client.getFatalError()).toBeNull()
+    const pending = client.search(request(new GoalBlock(3, 64, 0)))
+    fake.emitEvent('error', new Error('setup module import failed'))
+    await expect(pending).rejects.toThrow('setup module import failed')
+    expect(client.getFatalError()).toBe('setup module import failed')
+    expect(client.getLastWorkerError()).toBeNull()
+
+    await expect(client.search(request(new GoalBlock(3, 64, 0)))).rejects.toThrow('setup module import failed')
+    expect(created).toBe(1)
+    // World mirror updates after a fatal failure are ignored without throwing or respawning.
+    expect(() => client.chunkLoad(makeChunkLoad(0, 0, flatFloor))).not.toThrow()
+    expect(created).toBe(1)
+    await client.terminate()
+  })
+
+  it('records createWorker throws as a fatal initialization error', async () => {
+    const client = new PathWorkerClient({
+      minY: FLAT_MIN_Y,
+      height: FLAT_HEIGHT,
+      dimension: FLAT_DIMENSION,
+      createWorker: () => {
+        throw new Error('cannot spawn worker')
+      }
+    })
+    await expect(client.search(request(new GoalBlock(3, 64, 0)))).rejects.toThrow('cannot spawn worker')
+    expect(client.getFatalError()).toBe('cannot spawn worker')
+    await client.terminate()
+  })
+
+  it('creates a fresh worker after a post-ready worker error and clears the recoverable error on ready', async () => {
     const state = makeWorkerState(ROOM_CHUNKS)
     const first = makeFakeWorker(state, { runSearch: false })
-    const second = makeFakeWorker(state)
+    const second = makeFakeWorker(state, { runSearch: false })
     let created = 0
     const client = new PathWorkerClient({
       minY: FLAT_MIN_Y,
@@ -321,12 +365,23 @@ describe('PathWorkerClient', () => {
       }
     })
     const pending = client.search(request(new GoalBlock(3, 64, 0)))
+    first.emit({ type: 'ready' })
+    expect(client.getFatalError()).toBeNull()
+    expect(client.getLastWorkerError()).toBeNull()
     first.emitEvent('error', new Error('worker crashed'))
     await expect(pending).rejects.toThrow('worker crashed')
+    expect(client.getFatalError()).toBeNull()
+    expect(client.getLastWorkerError()).toBe('worker crashed')
 
-    const outcome = await client.search(request(new GoalBlock(3, 64, 0)))
+    const nextSearch = client.search(request(new GoalBlock(3, 64, 0)))
+    expect(created).toBe(2)
+    second.emit({ type: 'ready' })
+    expect(client.getLastWorkerError()).toBeNull()
+    second.emit(handleSearchRequest((second.posted.at(-1) as SearchRequestMessage), state))
+    const outcome = await nextSearch
     expect(outcome.status).toBe('success')
     expect(created).toBe(2)
+    expect(client.getFatalError()).toBeNull()
     await client.terminate()
   })
 

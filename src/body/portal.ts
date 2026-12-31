@@ -14,11 +14,16 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
-import { withAbort, type ActionContext } from '../shared/body.ts';
-import { clearStuckPathfinderMining } from './dig_guard.ts';
+import {
+  isAbortedError,
+  isHealthDrop,
+  isNavigationUnavailable,
+  withAbort,
+  type ActionContext,
+} from '../shared/body.ts';
 import { waterEvaporatesIn } from './hazards.ts';
 import { countInventoryByName, findInventoryItemByName, inventoryItems, stripNamespace } from './items.ts';
-import { goals, navigatorFor } from './navigator.ts';
+import { navTargets, navigatorFor, type NavTarget } from './navigator.ts';
 
 const require = createRequire(import.meta.url);
 const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number) => any };
@@ -253,23 +258,36 @@ async function lookAtPoint(bot: any, point: any, context: ActionContext): Promis
   );
 }
 
-/** 寻路失败/不可用只降级为原地尝试，但把原因记入过程提示；取消则直接抛出。 */
+function unavailableError(description: string): Error {
+  const error = new Error(`寻路不可用：${description}（Navigator 未就绪）`);
+  error.name = 'NavigationUnavailable';
+  return error;
+}
+
+/**
+ * 寻路失败的处理按错误性质区分：
+ *   - 取消/Stop：直接抛取消，不再继续施工；
+ *   - 掉血中止（HealthDrop）：原样抛出，由主流程返回明确的掉血中止回执，保留现场；
+ *   - 寻路不可用（NavigationUnavailable / 未就绪）：不降级原地继续，如实失败；
+ *   - NoPath 等普通走不到：降级为原地尝试，并把原因记入过程提示。
+ */
 async function attemptGoto(
   nav: ReturnType<typeof navigatorFor>,
-  goal: unknown,
+  goal: NavTarget,
   context: ActionContext,
   notes: string[],
   description: string,
 ): Promise<boolean> {
-  if (!nav.available) {
-    note(notes, `${description}失败，改为原地尝试：寻路不可用`);
-    return false;
-  }
+  if (!nav.available) throw unavailableError(description);
   try {
     await nav.goto(goal, context, {});
     return true;
   } catch (error: unknown) {
-    if (context.signal.aborted) throw new Error('aborted');
+    if (context.signal.aborted || isAbortedError(error)) {
+      throw new Error('aborted');
+    }
+    if (isHealthDrop(error)) throw error;
+    if (isNavigationUnavailable(error)) throw error;
     note(notes, `${description}失败，改为原地尝试：${errorText(error)}`);
     return false;
   }
@@ -577,7 +595,6 @@ async function digCell(bot: any, cell: { x: number; y: number; z: number }, cont
     if (context.signal.aborted) throw new Error('aborted');
     throw new Error(`看向 (${cell.x},${cell.y},${cell.z}) 失败：${errorText(error)}`);
   }
-  clearStuckPathfinderMining(bot);
   checkAbort(context);
   try {
     await withAbort(
@@ -737,7 +754,7 @@ async function placeAt(
   return `${lastError === '' ? '没有可用的依附面' : lastError}（目标 ${target.x},${target.y},${target.z}；bot ${at}；下方 ${belowName}；手持 ${bot.heldItem?.name ?? '空'}）`;
 }
 
-/** 绕墙侧面走：避免 pathfinder 为了从正面到背面直接穿墙。 */
+/** 绕墙侧面走：避免寻路引擎为了从正面到背面直接穿墙。 */
 async function goAround(
   bot: any,
   site: PortalSite,
@@ -770,13 +787,7 @@ async function goAround(
         ];
   for (const point of points) {
     checkAbort(context);
-    await attemptGoto(
-      nav,
-      new goals.GoalNear(point.x, point.y, point.z, 1),
-      context,
-      notes,
-      `绕墙走到 ${fmtPos(point)}`,
-    );
+    await attemptGoto(nav, navTargets.near(point.x, point.y, point.z, 1), context, notes, `绕墙走到 ${fmtPos(point)}`);
   }
 }
 
@@ -786,7 +797,7 @@ async function standNearSite(bot: any, site: PortalSite, context: ActionContext,
   const z = site.axis === 'x' ? site.origin.z - 2.5 : site.origin.z + 0.5;
   await attemptGoto(
     nav,
-    new goals.GoalNear(x, site.origin.y, z, 1),
+    navTargets.near(x, site.origin.y, z, 1),
     context,
     notes,
     `走到场地附近 (${x},${site.origin.y},${z})`,
@@ -810,10 +821,7 @@ async function ensureReach(
     return;
   }
   const nav = navigatorFor(bot);
-  if (!nav.available) {
-    note(notes, `寻路不可用，无法靠近 ${fmtPos(cell)}，改为原地尝试`);
-    return;
-  }
+  if (!nav.available) throw unavailableError(`无法靠近 ${fmtPos(cell)}`);
   const wall = site.axis === 'x' ? site.origin.z : site.origin.x;
   const lateral = site.axis === 'x' ? self.z : self.x;
   const cellLabel = `操作格 ${fmtPos(cell)}`;
@@ -836,7 +844,7 @@ async function ensureReach(
   await goAround(bot, site, goal, context, notes);
   const gotoOk = await attemptGoto(
     nav,
-    new goals.GoalNear(goal.x, goal.y, goal.z, 0.5),
+    navTargets.near(goal.x, goal.y, goal.z, 0.5),
     context,
     notes,
     `靠近 ${fmtPos(cell)}`,
@@ -855,7 +863,7 @@ async function walkTo(
 ): Promise<void> {
   await attemptGoto(
     navigatorFor(bot),
-    new goals.GoalNear(goal.x, goal.y, goal.z, 0.6),
+    navTargets.near(goal.x, goal.y, goal.z, 0.6),
     context,
     notes,
     `走到 ${fmtPos(goal)}`,
@@ -1771,7 +1779,7 @@ async function enterPortal(bot: any, site: PortalSite, context: ActionContext, n
       : { x: center.x - 1.5, y: site.origin.y, z: center.z + 0.5 };
   await attemptGoto(
     navigatorFor(bot),
-    new goals.GoalNear(front.x, front.y, front.z, 1),
+    navTargets.near(front.x, front.y, front.z, 1),
     context,
     notes,
     `走到门前 ${fmtPos({ x: front.x, y: front.y, z: front.z })}`,
@@ -1907,8 +1915,9 @@ export async function buildNetherPortal(
       notes,
     );
   } catch (error: unknown) {
+    const prefix = isHealthDrop(error) ? '建门中断（掉血中止）' : '建门中断';
     return withNotes(
-      `建门中断：${errorText(error)}；场地 (${site.origin.x},${site.origin.y},${site.origin.z}) 已保留，可再次调用续做`,
+      `${prefix}：${errorText(error)}；场地 (${site.origin.x},${site.origin.y},${site.origin.z}) 已保留，可再次调用续做`,
       notes,
     );
   }

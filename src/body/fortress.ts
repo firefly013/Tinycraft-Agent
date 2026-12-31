@@ -6,10 +6,10 @@
  * 找不到就明确说“走了 N 格没发现”，把换方向的决定交回模型。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { isBoundedTimeout, type ActionContext } from '../shared/body.ts';
+import { type ActionContext } from '../shared/body.ts';
 import { finitePosition, num } from '../shared/live_state.ts';
 import { stripNamespace } from './items.ts';
-import { goals, navigatorFor } from './navigator.ts';
+import { navTargets, navigatorFor } from './navigator.ts';
 import { nearestBlocks } from './ores.ts';
 
 export type Direction = 'x+' | 'x-' | 'z+' | 'z-';
@@ -28,12 +28,6 @@ const SCAN_RADIUS = 48;
 const BLAZE_RADIUS = 24;
 const TARGET_Y_MIN = 60;
 const TARGET_Y_MAX = 80;
-/**
- * 单段寻路不设隐藏墙钟超时：只由取消信号（Stop）或寻路自身错误结束。
- * Navigator.goto 接口要求毫秒超时，这里取 Node 定时器允许的最大延迟（约 24.8 天），
- * 不再保留未批准的 45 秒单段上限。
- */
-const NO_SEGMENT_TIMEOUT_MS = 2_147_483_647;
 
 function received(value: unknown): string {
   return typeof value === 'string' ? JSON.stringify(value) : String(value);
@@ -243,40 +237,28 @@ export async function findFortress(
   if (walked > maxDistance) {
     return `检查点已朝 ${direction} 走了 ${walked} 格，超过本次 maxDistance ${maxDistance}；不再前进。`;
   }
-  // 每段目标始终基于真实进度 walked 推进（超时也只更新真实进度后再算下一段）；
-  // lastTarget 防止超时零前进时反复重试同一个目标。
-  let lastTarget: number | null = null;
-
+  // 每段目标基于已确认到达的真实进度 walked 推进；goto 不传业务超时，
+  // 只由取消信号、Stop、NoPath/引擎错误或掉血中止结束。
   while (!context.signal.aborted && walked < maxDistance) {
     const next = Math.min(maxDistance, walked + STEP);
-    if (lastTarget != null && next <= lastTarget) break;
-    lastTarget = next;
     const x = origin.x + dx * next;
     const z = origin.z + dz * next;
-    let timedOut = false;
     try {
       // 不走 `if (nav.available)` 分支：寻路不可用时 goto 会立即明确拒绝，
       // 不能跳过行走却照样推进 walked、最后虚报“走了 N 格”。
-      await nav.goto(new goals.GoalNear(x, targetY, z, 2), context, { timeoutMs: NO_SEGMENT_TIMEOUT_MS });
+      await nav.goto(navTargets.near(x, targetY, z, 2), context, {});
     } catch (error: unknown) {
-      if (context.signal.aborted) {
+      if (context.signal.aborted || (error instanceof Error && error.message === 'aborted')) {
         return interruptedReport(bot, context, origin, direction, maxDistance, walked);
       }
-      // 超时 = 这一段放弃等待，继续朝下一段走；真实错误（寻路不可用/液体守卫等）停手如实报。
-      if (!isBoundedTimeout(error)) {
-        return `走到 (${x},${targetY},${z}) 失败：${error instanceof Error ? error.message : String(error)}`;
-      }
-      timedOut = true;
-    }
-    if (timedOut) {
+      const reason = error instanceof Error ? error.message : String(error);
       const actual = actualProgress(bot, origin, direction, maxDistance);
       if (actual == null) {
-        return `走到 (${x},${targetY},${z}) 寻路超时，且自己的坐标读不到，无法确认实际位置和进度；上次检查点进度 ${walked} 格。`;
+        return `走到 (${x},${targetY},${z}) 失败：${reason}；自己的坐标读不到，无法确认已走距离`;
       }
-      walked = actual;
-    } else {
-      walked = next;
+      return `走到 (${x},${targetY},${z}) 失败：${reason}；实际已走 ${actual} 格`;
     }
+    walked = next;
     context.checkpoint({ phase: 'walk', origin, direction, walked });
 
     // 不设命中数量上限：最近 4 个都不可读时仍要看到更远的可读目标。

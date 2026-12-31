@@ -188,8 +188,11 @@ describe('mineflayer plugin entry', () => {
     const worker = new FakePathWorker()
     baritone.pathWorker = worker as unknown as typeof baritone.pathWorker
 
+    const worldView = baritone.getPlayerContext().world() as { revision?: number }
+    const revisionBeforeLoad = worldView.revision ?? 0
     bot.addChunk(0, 0)
     bot.emit('chunkColumnLoad', { x: 0, z: 0 })
+    expect(worldView.revision ?? 0).toBeGreaterThan(revisionBeforeLoad)
     expect(worker.chunks).toHaveLength(1)
     const snapshot = worker.chunks[0]!
     expect(snapshot.chunkX).toBe(0)
@@ -211,11 +214,13 @@ describe('mineflayer plugin entry', () => {
     bot.addChunk(1, -1)
     bot.emit('chunkColumnLoad', { x: 16, z: -16 })
     const beforeBlock = worker.cacheChunks.length
+    const revisionBeforeBlockUpdate = worldView.revision ?? 0
     bot.setBlockState(17, 100, -15, CHEST_ID)
     bot.emit('blockUpdate',
       { position: { x: 17, y: 100, z: -15 }, stateId: AIR_ID },
       { position: { x: 17, y: 100, z: -15 }, stateId: CHEST_ID }
     )
+    expect(worldView.revision ?? 0).toBeGreaterThan(revisionBeforeBlockUpdate)
     expect(worker.blockUpdates).toEqual([[17, 100, -15, CHEST_ID]])
     expect(worker.cacheChunks.length).toBe(beforeBlock + 1)
     expect(worker.cacheChunks.at(-1)!.special.some(([name]) => name === 'chest')).toBe(true)
@@ -382,6 +387,8 @@ describe('mineflayer plugin entry', () => {
     const baritone = getBaritone(asBot(bot))
     const firstWorker = new FakePathWorker()
     baritone.pathWorker = firstWorker as unknown as typeof baritone.pathWorker
+    firstWorker.fatalError = 'old worker init failed'
+    expect(baritone.getFatalError()).toBe('old worker init failed')
 
     bot.game.dimension = 'the_nether'
     bot.game.minY = 0
@@ -391,6 +398,7 @@ describe('mineflayer plugin entry', () => {
     expect(baritone.getWorldProvider().getCurrentWorld()!.dimension.name).toBe('nether')
     expect(baritone.pathWorker).not.toBe(firstWorker)
     expect(firstWorker.terminated).toBe(1)
+    expect(baritone.getFatalError()).toBeNull()
   })
 
   it('flushes pending packs before saving on dimension change and shutdown', async () => {

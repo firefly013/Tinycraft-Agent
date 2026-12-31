@@ -6,6 +6,7 @@
  * 全局按安全间距排序；方向本身不淘汰，某个距离点不合格只淘汰该点。行走一次
  * 只设一个精确目标，到达/超时/无路/中止都先停稳再分类或尝试下一候选。
  */
+import { isHealthDrop } from '../shared/body.ts';
 import { safeDistanceFor } from './threat.ts';
 import { hazardOf, isLiquidBlock } from './hazards.ts';
 
@@ -266,13 +267,15 @@ export function planRetreat(input: {
 
 export interface RetreatWalker {
   gotoExact(target: RetreatPoint): Promise<void>;
-  stop(): Promise<void>;
+  /** 停手并等停稳；timeoutMs 由撤退循环显式传入（与当前 walkTimeoutMs 同一配置，无隐藏默认）。 */
+  stop(timeoutMs: number): Promise<void>;
 }
 
 export type RetreatOutcome = 'safe' | 'no-way' | 'unknown' | 'aborted';
 export type WalkOutcome = 'reached' | 'advanced' | 'failed' | 'aborted';
 export type WalkStoppedBy = 'resolved' | 'rejected' | 'timeout' | 'aborted';
-export type WalkFailure = 'no-path' | 'walker-error' | 'not-standable' | 'no-improvement' | 'stop-failed';
+export type WalkFailure =
+  'no-path' | 'walker-error' | 'not-standable' | 'no-improvement' | 'stop-failed' | 'health-drop';
 
 export type RetreatObservation =
   | {
@@ -502,7 +505,7 @@ export async function runSafeRetreat(
       // 到达/超时/无路/中止都先停稳并等待确认，再分类或尝试下一候选。
       let stopError: unknown = null;
       try {
-        await deps.walker.stop();
+        await deps.walker.stop(config.walkTimeoutMs);
       } catch (error) {
         stopError = error;
       }
@@ -516,6 +519,9 @@ export async function runSafeRetreat(
       const footBlock = to == null ? null : { x: Math.floor(to.x), y: Math.floor(to.y), z: Math.floor(to.z) };
       const standable = footBlock != null && isStandableDryPoint(deps.blockAt, footBlock);
       const aborted = settlement.kind === 'aborted' || signal.aborted;
+      const healthDrop =
+        settlement.kind === 'rejected' &&
+        (isHealthDrop(settlement.error) || errorName(settlement.error) === 'HealthDrop');
       const reached =
         footBlock != null && footBlock.x === target.x && footBlock.y === target.y && footBlock.z === target.z;
       let outcome: WalkOutcome;
@@ -526,11 +532,17 @@ export async function runSafeRetreat(
         // 停稳未确认：本腿记失败并立即终态退出，绝不设置下一目标。
         outcome = 'failed';
         stoppedBy = aborted ? 'aborted' : settlement.kind;
-        failure = 'stop-failed';
+        failure = healthDrop ? 'health-drop' : 'stop-failed';
         error =
           settlement.kind === 'rejected'
             ? `${errorText(settlement.error)}; 停止失败：${errorText(stopError)}`
             : errorText(stopError);
+      } else if (healthDrop) {
+        // 掉血中止是终态：立即停止整趟撤退，不再尝试下一候选点。
+        outcome = 'aborted';
+        stoppedBy = 'rejected';
+        failure = 'health-drop';
+        error = errorText(settlement.error);
       } else {
         if (aborted) outcome = 'aborted';
         else if (reached) outcome = 'reached';
@@ -562,7 +574,7 @@ export async function runSafeRetreat(
         marginAfter,
       });
       if (stopError != null) {
-        if (aborted) {
+        if (aborted || healthDrop) {
           emit({ event: 'round.end', round, result: 'aborted', chosen: null });
           return emitEnd('aborted');
         }

@@ -62,6 +62,15 @@ export class MineflayerWorldView implements WorldLike {
     return this.source.height
   }
 
+  /** Monotonic revision of the loaded world view (chunk load/unload, block updates, dimension). */
+  get revision (): number {
+    return this.source.revision
+  }
+
+  bumpRevision (): void {
+    this.source.bumpRevision()
+  }
+
   getState (x: number, y: number, z: number): BlockState | null {
     return this.source.getState(x, y, z)
   }

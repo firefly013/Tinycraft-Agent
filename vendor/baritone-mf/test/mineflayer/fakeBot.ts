@@ -146,6 +146,7 @@ export class FakePathWorker {
   readonly cacheRegionEvictions: Array<[number, number]> = []
   cancelCount = 0
   terminated = 0
+  fatalError: string | null = null
   private readonly pending: Array<{ resolve: (o: SearchOutcome) => void; reject: (e: Error) => void }> = []
 
   search (request: PathSearchRequest, handlers: PathSearchHandlers = {}): Promise<SearchOutcome> {
@@ -190,6 +191,10 @@ export class FakePathWorker {
 
   cacheRegionEvict (regionX: number, regionZ: number): void {
     this.cacheRegionEvictions.push([regionX, regionZ])
+  }
+
+  getFatalError (): string | null {
+    return this.fatalError
   }
 
   async terminate (): Promise<void> {

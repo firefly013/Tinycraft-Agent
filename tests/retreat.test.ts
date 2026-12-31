@@ -668,6 +668,80 @@ test('撤退：威胁状态未知且无已知敌对时不判安全，按 unknown
   assert.ok(retreatEnd?.event === 'retreat.end' && retreatEnd.outcome === 'unknown');
 });
 
+test('受控行走：walk 处理器返回 HealthDrop 时立即中止整趟撤退，不再尝试下一候选点', async () => {
+  const goals: RetreatPoint[] = [];
+  const observations: RetreatObservation[] = [];
+  let stops = 0;
+  const walker: RetreatWalker = {
+    async gotoExact(target) {
+      goals.push({ ...target });
+      const error = new Error('去 (-12, 64, 0) 的路上掉血了（20 → 16）');
+      error.name = 'HealthDrop';
+      throw error;
+    },
+    async stop() {
+      stops += 1;
+    },
+  };
+  const deps: RetreatDeps = {
+    selfPosition: () => ({ ...self }),
+    hostiles: () => [{ name: 'spider', position: { ...self } }],
+    blockAt: flatWorld(),
+    walker,
+    observe: (observation) => observations.push(observation),
+  };
+
+  assert.equal(
+    await runSafeRetreat(deps, new AbortController().signal, { bearings: 4, distances: [12] }),
+    'aborted',
+    '掉血中止按 aborted 收口，不冒充 no-way',
+  );
+  assert.equal(goals.length, 1, '第一候选点掉血后不得尝试下一候选点');
+  assert.equal(stops, 1, '仍先停稳再收口');
+  const walks = observations.filter((o): o is Extract<RetreatObservation, { event: 'walk' }> => o.event === 'walk');
+  assert.equal(walks.length, 1);
+  assert.equal(walks[0]?.outcome, 'aborted');
+  assert.equal(walks[0]?.stoppedBy, 'rejected');
+  assert.equal(walks[0]?.failure, 'health-drop');
+  assert.match(walks[0]?.error ?? '', /掉血了（20 → 16）/);
+  const roundEnds = observations.filter(
+    (o): o is Extract<RetreatObservation, { event: 'round.end' }> => o.event === 'round.end',
+  );
+  assert.deepEqual(
+    roundEnds.map((o) => o.result),
+    ['aborted'],
+  );
+  const retreatEnd = observations.at(-1);
+  assert.ok(retreatEnd?.event === 'retreat.end' && retreatEnd.outcome === 'aborted');
+});
+
+test('受控行走：stop 收到的时限与当前 walkTimeoutMs 配置一致（默认 6000 / 自定义同值）', async () => {
+  const stopTimeouts: number[] = [];
+  const run = async (options: Parameters<typeof runSafeRetreat>[2]): Promise<void> => {
+    let position: RetreatPoint = { ...self };
+    const walker: RetreatWalker = {
+      async gotoExact(target) {
+        position = { x: target.x + 0.5, y: target.y, z: target.z + 0.5 };
+      },
+      async stop(timeoutMs) {
+        stopTimeouts.push(timeoutMs);
+      },
+    };
+    const deps: RetreatDeps = {
+      selfPosition: () => ({ ...position }),
+      hostiles: () => [{ name: 'zombie', position: { x: 0.5, y: 64, z: 0.5 } }],
+      blockAt: flatWorld(),
+      walker,
+    };
+    assert.equal(await runSafeRetreat(deps, new AbortController().signal, options), 'safe');
+  };
+  await run(undefined);
+  assert.deepEqual(stopTimeouts, [6000], '默认配置显式传 walkTimeoutMs=6000');
+  stopTimeouts.length = 0;
+  await run({ bearings: 4, distances: [48], walkTimeoutMs: 1234 });
+  assert.deepEqual(stopTimeouts, [1234], '自定义 walkTimeoutMs 时 stop 使用同一数值');
+});
+
 test('撤退：威胁状态未知但仍有已知敌对时继续远离它们，脱险后仍只能按 unknown 收口', async () => {
   const observations: RetreatObservation[] = [];
   const goals: RetreatPoint[] = [];

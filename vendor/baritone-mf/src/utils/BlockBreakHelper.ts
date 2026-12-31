@@ -63,6 +63,10 @@ export class BlockBreakHelper {
   private guardWorld (): BreakGuardWorld {
     const world = this.ctx.world()
     return {
+      get revision (): number {
+        const revision = world.revision
+        return typeof revision === 'number' ? revision : 0
+      },
       getBlockState: (x, y, z) => world.getState(x, y, z),
       isLoaded: (x, z) => world.isLoaded(x, z)
     }

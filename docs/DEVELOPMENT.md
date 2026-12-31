@@ -83,7 +83,7 @@ node scripts/self/supervisor.ts [--worktree ../tinycraft-labs-self] [--branch se
   2. 回滚一个提交：给坏提交打 tag `self-bad-<时间戳>`（失败不影响回滚），`git reset --hard HEAD~1`；没有上一版可回滚时只记日志；
   3. 写 `rollback-notice`，下次启动让模型知道上一版没有生效，并提示不一定是代码问题，先查日志/git；
   4. 连续崩溃计数加一；达到 `--max-crashes`（默认 3）后停机；否则延迟 `--crash-delay-ms`（默认 3000ms）后重启。
-- 子进程正常退出（退出码 0）或 Token 预算耗尽（停机标记存在，或 `token-budget.json` 中 `used >= limit` 且 `limit > 0`）时 supervisor 停机，不再重启。
+- 子进程正常退出（退出码 0）或 Token 预算耗尽（停机标记存在，或 `token-budget.json` 中 `used >= limit` 且 `limit > 0`）时 supervisor 停机（退出码 0），不再重启；预算状态文件损坏/不可读/字段非法或 `exhausted` 与 used/limit 不一致时按 fail-closed 停机（退出码 1）并写 `bugs.jsonl`，不启动子进程、不触发回滚。
 - 宿主**没有补丁门禁**：不限制 diff 大小或路径；由最终人工审查筛选。机制只负责崩了能退回能跑的版本。
 - `Stop` 不影响 supervisor；生产进程不会被自我进化自动重启或合入。
 

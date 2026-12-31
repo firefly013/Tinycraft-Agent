@@ -39,6 +39,8 @@ function makeOps(initial: Record<string, string>, inventory: Record<string, numb
   const calls: string[] = [];
   let failPlace = false;
   let failNext = 0;
+  let reachError: unknown = null;
+  let reachErrorCount = 0;
   const ops: PlaceOps = {
     stateAt: (pos) => (cells.has(key(pos)) ? (cells.get(key(pos)) as string) : AIR),
     solidAt: (pos) => {
@@ -55,6 +57,12 @@ function makeOps(initial: Record<string, string>, inventory: Record<string, numb
     },
     reach: async (pos) => {
       calls.push(`reach ${key(pos)}`);
+      if (reachError != null && reachErrorCount > 0) {
+        reachErrorCount -= 1;
+        const error = reachError;
+        if (reachErrorCount === 0) reachError = null;
+        throw error;
+      }
     },
     place: async (pos, state) => {
       calls.push(`place ${key(pos)}`);
@@ -73,6 +81,10 @@ function makeOps(initial: Record<string, string>, inventory: Record<string, numb
     fail: () => (failPlace = true),
     failNext: (count: number) => {
       failNext = count;
+    },
+    failNextReach: (error: unknown) => {
+      reachError = error;
+      reachErrorCount = 1;
     },
   };
 }
@@ -139,13 +151,13 @@ test('真实执行器：规划阶段已经满足的方块不生成步骤', async
   env.cleanup();
 });
 
-test('真实执行器：目标位置有别的方块，先挖再放', async () => {
+test('真实执行器：目标位置有别的方块，先走到位再挖再装备再放', async () => {
   const env = setup(planOfBlocks([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }]), {
     '0,0,0': 'minecraft:stone',
     '0,1,0': 'minecraft:dirt',
   });
   await env.build();
-  assert.deepEqual(env.fake.calls.slice(0, 2), ['dig 0,1,0', 'reach 0,1,0']);
+  assert.deepEqual(env.fake.calls, ['reach 0,1,0', 'dig 0,1,0', 'equip stone', 'place 0,1,0']);
   env.cleanup();
 });
 
@@ -252,5 +264,106 @@ test('撤销：没有快照时明确说没有现场', async () => {
   const env = setup(planOfBlocks([]), {});
   const text = await env.undo();
   assert.match(text, /没有可还原的现场/);
+  env.cleanup();
+});
+
+test('真实执行器：施工中掉血中止整个计划，不继续后续移动/放置', async () => {
+  const env = setup(
+    planOfBlocks([
+      { x: 0, y: 1, z: 0, state: 'minecraft:stone' },
+      { x: 1, y: 1, z: 0, state: 'minecraft:stone' },
+    ]),
+    { '0,0,0': 'minecraft:stone', '1,0,0': 'minecraft:stone' },
+  );
+  const error = new Error('去 (0, 1, 0) 的路上掉血了（20 → 16）');
+  error.name = 'HealthDrop';
+  env.fake.failNextReach(error);
+  const text = await env.build();
+  assert.match(text, /施工中断：.*掉血/);
+  assert.equal(env.fake.calls.length, 1, '掉血后不得继续移动/挖/放后续块');
+  assert.match(env.fake.calls[0]!, /^reach /);
+  assert.deepEqual(env.checkpoints, [{ mode: 'place', index: 0, total: 2 }], '中止步不推进检查点');
+  env.cleanup();
+});
+
+test('真实执行器：寻路不可用中止整个计划并如实报告', async () => {
+  const env = setup(
+    planOfBlocks([
+      { x: 0, y: 1, z: 0, state: 'minecraft:stone' },
+      { x: 1, y: 1, z: 0, state: 'minecraft:stone' },
+    ]),
+    { '0,0,0': 'minecraft:stone', '1,0,0': 'minecraft:stone' },
+  );
+  const error = new Error('寻路不可用：baritone 插件或世界尚未就绪');
+  error.name = 'NavigationUnavailable';
+  env.fake.failNextReach(error);
+  const text = await env.build();
+  assert.match(text, /施工中断：寻路不可用/);
+  assert.equal(env.fake.calls.length, 1);
+  env.cleanup();
+});
+
+test('真实执行器：取消（aborted）中止整个计划，不继续后续块', async () => {
+  const env = setup(
+    planOfBlocks([
+      { x: 0, y: 1, z: 0, state: 'minecraft:stone' },
+      { x: 1, y: 1, z: 0, state: 'minecraft:stone' },
+    ]),
+    { '0,0,0': 'minecraft:stone', '1,0,0': 'minecraft:stone' },
+  );
+  env.fake.failNextReach(new Error('aborted'));
+  await assert.rejects(() => env.build(), /aborted/);
+  assert.equal(env.fake.calls.length, 1);
+  assert.equal(env.fake.cells.has('0,1,0'), false, '中止后不放置任何目标块');
+  env.cleanup();
+});
+
+test('撤销：先走到位，再挖/装备/放', async () => {
+  const env = setup(
+    planOfBlocks([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }]),
+    { '0,0,0': 'minecraft:stone', '0,1,0': 'minecraft:dirt' },
+    { stone: 9, dirt: 9 },
+  );
+  await env.build();
+  env.fake.calls.length = 0;
+  const text = await env.undo();
+  assert.match(text, /还原完成/);
+  assert.deepEqual(env.fake.calls, ['reach 0,1,0', 'dig 0,1,0', 'equip dirt', 'place 0,1,0']);
+  assert.equal(env.fake.cells.get('0,1,0'), 'minecraft:dirt');
+  env.cleanup();
+});
+
+test('撤销：还原成空气时也先走到位再挖', async () => {
+  const env = setup(planOfBlocks([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }]), {
+    '0,0,0': 'minecraft:stone',
+  });
+  await env.build();
+  env.fake.calls.length = 0;
+  const text = await env.undo();
+  assert.match(text, /还原完成/);
+  assert.deepEqual(env.fake.calls, ['reach 0,1,0', 'dig 0,1,0']);
+  assert.equal(env.fake.cells.get('0,1,0'), 'minecraft:air');
+  env.cleanup();
+});
+
+test('撤销：掉血中止整个还原并保留快照，去掉故障后可续做', async () => {
+  const env = setup(
+    planOfBlocks([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }]),
+    { '0,0,0': 'minecraft:stone', '0,1,0': 'minecraft:dirt' },
+    { stone: 9, dirt: 9 },
+  );
+  await env.build();
+  env.fake.calls.length = 0;
+  const error = new Error('去 (0, 1, 0) 的路上掉血了（20 → 16）');
+  error.name = 'HealthDrop';
+  env.fake.failNextReach(error);
+  const text = await env.undo();
+  assert.match(text, /还原中断：.*掉血/);
+  assert.equal(env.fake.calls.length, 1);
+  assert.match(env.fake.calls[0]!, /^reach /);
+  assert.equal(env.fake.cells.get('0,1,0'), 'minecraft:stone');
+  const again = await env.undo();
+  assert.match(again, /还原完成/);
+  assert.equal(env.fake.cells.get('0,1,0'), 'minecraft:dirt');
   env.cleanup();
 });

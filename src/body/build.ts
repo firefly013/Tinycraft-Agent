@@ -3,7 +3,7 @@
  *
  * 两种执行器共用同一份 `.schem`：
  *   - command：`/fill` + `/setblock`，需要 op，几秒钟完成；
- *   - place：以玩家身份逐块放置（规划器 + pathfinder），慢，但不需要权限。
+ *   - place：以玩家身份逐块放置（规划器 + 寻路引擎），慢，但不需要权限。
  *
  * 检查点：
  *   - command：`{ mode: 'command', index }`，index = 已发完的批次数；
@@ -13,7 +13,7 @@
 import { existsSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
 import { createRequire } from 'node:module';
-import type { ActionContext } from '../shared/body.ts';
+import { isAbortedError, isHealthDrop, isNavigationUnavailable, type ActionContext } from '../shared/body.ts';
 import type { McBuild, EmitCommand, EmitPlan } from './mcbuild.ts';
 import { planBuild, isAirState, itemForState, satisfiesState } from './build_planner.ts';
 import type { PlacementStep, WorldView } from './build_planner.ts';
@@ -322,18 +322,27 @@ async function runPlacePlan(
     }
     if (current != null) record(step, current);
     try {
-      if (step.clear) await ops.dig(step);
+      // 先走到位再挖/装备/放：mineflayer 的 dig 只等本地计时、不校验距离（远处白挖），
+      // 且 digLiquidRisk 必须在人已就位的动作时刻判定（ops.dig 内部重新判）；寻路引擎
+      // 移动时会重排快捷栏（allowInventory），装备放在 reach 之后才不会被换出。
       await ops.reach(step, context);
-      // 走到位再拿物品：pathfinder 移动时会换手持槽，先装备会被它覆盖。
+      if (step.clear) await ops.dig(step);
       await ops.equip(step.item);
       await ops.place(step, step.state);
       if (!alreadyThere(ops.stateAt(step), step.state)) throw new Error('放完状态不符');
       placed += 1;
       consecutive = 0;
     } catch (error: unknown) {
+      if (context.signal.aborted || isAbortedError(error)) throw new Error('aborted');
+      const reason = error instanceof Error ? error.message : String(error);
+      if (isHealthDrop(error) || isNavigationUnavailable(error)) {
+        // 掉血/寻路不可用是中止信号：不得跳过当前块继续移动/放置后续块。
+        details.push(`(${step.x},${step.y},${step.z}) ${reason}`);
+        const head = `施工中断：${reason}。已放置 ${placed}，跳过 ${skipped}（逐块放置，停在第 ${index + 1}/${steps.length} 步）。`;
+        return details.length === 0 ? head : `${head}\n${details.join('\n')}`;
+      }
       skipped += 1;
       consecutive += 1;
-      const reason = error instanceof Error ? error.message : String(error);
       details.push(`(${step.x},${step.y},${step.z}) ${reason}`);
     }
     context.checkpoint({ mode: 'place', index: index + 1, total: steps.length });
@@ -469,27 +478,44 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     context.signal.addEventListener('abort', stop, { once: true });
     let restored = 0;
     let skipped = 0;
+    let fatal: string | null = null;
     try {
       for (const record of records.reverse()) {
         if (context.signal.aborted) throw new Error('aborted');
         try {
           const current = ops.stateAt(record);
+          const needDig = current != null && !isAirState(current);
           if (isAirState(record.state)) {
-            if (current != null && !isAirState(current)) await ops.dig(record);
+            if (needDig) {
+              await ops.reach(record, context);
+              await ops.dig(record);
+            }
+          } else if (current != null && alreadyThere(current, record.state)) {
+            // 已经是目标状态，不移动也不重放。
           } else {
-            if (current != null && alreadyThere(current, record.state)) continue;
-            if (current != null && !isAirState(current)) await ops.dig(record);
-            await ops.equip(itemForState(record.state));
+            // 与施工同一顺序：先走到位，再挖/装备/放——避免远处挖（dig 不校验距离、
+            // 液体风险须在动作时刻判定）和寻路重排快捷栏把已装备方块换出。
             await ops.reach(record, context);
+            if (needDig) await ops.dig(record);
+            await ops.equip(itemForState(record.state));
             await ops.place(record, record.state);
           }
           restored += 1;
-        } catch {
+        } catch (error: unknown) {
+          if (context.signal.aborted || isAbortedError(error)) throw new Error('aborted');
+          if (isHealthDrop(error) || isNavigationUnavailable(error)) {
+            fatal = error instanceof Error ? error.message : String(error);
+            break;
+          }
           skipped += 1;
         }
       }
     } finally {
       context.signal.removeEventListener('abort', stop);
+    }
+    if (fatal != null) {
+      // 中止时未还原完，保留撤销快照供续做；不冒充还原完成。
+      return `还原中断：${fatal}。已还原 ${restored} 格，跳过 ${skipped} 格（剩余快照保留）。`;
     }
     clearUndo(dir);
     return `还原完成：${restored} 格，跳过 ${skipped}`;

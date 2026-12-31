@@ -274,10 +274,14 @@ test('当前行为文档同步：进食未知、拾取部分成功与未知门�
   }
 });
 
-test('当前行为文档同步：寻路不可用状态与落地水只回收实际放置格', () => {
+test('当前行为文档同步：Navigator/baritone-mf 契约与落地水只回收实际放置格', () => {
   const architecture = doc('ARCHITECTURE.md');
-  assert.match(architecture, /ensureMovements/, 'ARCHITECTURE 应说明寻路配置入口 ensureMovements');
+  assert.match(architecture, /baritone-mf/, 'ARCHITECTURE 应说明 vendored baritone-mf 唯一寻路引擎');
+  assert.match(architecture, /ensureReady/, 'ARCHITECTURE 应说明 Navigator 就绪入口 ensureReady');
+  assert.match(architecture, /navTargets/, 'ARCHITECTURE 应说明结构化寻路目标 navTargets');
+  assert.match(architecture, /NoPath/, 'ARCHITECTURE 应写证明无路 NoPath 的结果分类');
   assert.match(architecture, /不可用/, 'ARCHITECTURE 应写寻路初始化失败后的不可用状态');
+  assert.match(architecture, /blockOpensLiquidRisk/, 'ARCHITECTURE 应说明寻路挖路共用完整液体破坏守卫');
   for (const [label, text] of [
     ['README.md', readme('README.md')],
     ['docs/ARCHITECTURE.md', architecture],
@@ -353,13 +357,22 @@ test('当前文档与模型可见提示词不出现已删除的伤害来源镜�
 
 test('当前行为文档同步：采样未知、组件耐久、远程装备反伤与拾取途中威胁', () => {
   const runscript = doc('RUNSCRIPT.md');
+  const architecture = doc('ARCHITECTURE.md');
   const prompt = TOOL_TEXT.RunScript?.description ?? '';
-  // 三类采样完整性标记取代旧合并 samplingKnown；docs 正文由 W2-docs 同步前保留两种写法都能匹配。
+  // 三类采样完整性标记取代旧合并 samplingKnown：模型可见文案与人读文档都必须使用新字段。
   assert.match(prompt, /entitiesKnown/, 'prompts.ts 应写明实体采样完整性标记');
   assert.match(prompt, /blocksKnown/, 'prompts.ts 应写明方块采样完整性标记');
   assert.match(prompt, /fluidsKnown/, 'prompts.ts 应写明液体采样完整性标记');
   assert.doesNotMatch(prompt, /samplingKnown/, 'prompts.ts 不再使用已拆分的 samplingKnown');
-  assert.match(runscript, /samplingKnown|entitiesKnown/, 'docs/RUNSCRIPT.md 应写明快照采样未知标记');
+  for (const [label, text] of [
+    ['docs/RUNSCRIPT.md', runscript],
+    ['docs/ARCHITECTURE.md', architecture],
+  ] as const) {
+    assert.match(text, /entitiesKnown/, `${label} 应写明实体采样完整性标记`);
+    assert.match(text, /blocksKnown/, `${label} 应写明方块采样完整性标记`);
+    assert.match(text, /fluidsKnown/, `${label} 应写明液体采样完整性标记`);
+    assert.doesNotMatch(text, /samplingKnown/, `${label} 不应再出现已拆分的 samplingKnown`);
+  }
   assert.match(
     runscript,
     /damage.*max_damage.*removedComponents|removedComponents.*不.*回退/,
@@ -395,4 +408,291 @@ test('当前行为文档同步：采样未知、组件耐久、远程装备反�
       `${label} 应写明撤退未知收口`,
     );
   }
+});
+
+test('当前行为文档同步：baritone-mf 导航、水域规则 B 与旧寻路表述清理', () => {
+  const waterRuleB = /(极高代价|无干路|没有干路)/;
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+    ['docs/CONVENTIONS.md', doc('CONVENTIONS.md')],
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+  ] as const) {
+    assert.match(text, /(baritone-mf|Navigator|导航)/, `${label} 应写明统一导航引擎`);
+    assert.match(text, /(水域规则 B|规则 B|干路)/, `${label} 应写明水域规则 B 的干路优先`);
+    assert.match(text, waterRuleB, `${label} 应写明水/岩浆以极高代价回避、无干路才过河`);
+  }
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+    ['docs/CONVENTIONS.md', doc('CONVENTIONS.md')],
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+    ['docs/OPERATIONS.md', doc('OPERATIONS.md')],
+    ['docs/NETHER.md', doc('NETHER.md')],
+    ['docs/BUILDING.md', doc('BUILDING.md')],
+  ] as const) {
+    assert.doesNotMatch(
+      text,
+      /ensureMovements|thinkTimeout|samplingKnown|MLG_FALL_VELOCITY|mineflayer-pathfinder|mineflayer-pvp|mineflayer-collectblock|GoalNear|半高|Movements|水不进入寻路图|让自动寻路不进水域/,
+      `${label} 不应残留已删除依赖/旧寻路/旧超时的现状表述`,
+    );
+  }
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+    ['docs/NETHER.md', doc('NETHER.md')],
+  ] as const) {
+    assert.doesNotMatch(text, /90 秒|6 分钟/, `${label} 不应残留已移除的操作时长上限表述`);
+  }
+  const toL = doc('TOOLS.md');
+  const runscript = doc('RUNSCRIPT.md');
+  for (const [label, text] of [
+    ['docs/TOOLS.md', toL],
+    ['docs/RUNSCRIPT.md', runscript],
+  ] as const) {
+    assert.match(text, /半径 6、预算 2 秒/, `${label} 应写明 collectBlock 每块后的显式拾取参数`);
+    assert.match(text, /半径 8、预算 5 秒/, `${label} 应写明局部拾取的显式半径与预算`);
+    assert.match(text, /真实攻速|1000\/attackSpeed/, `${label} 应写明 attack 按真实攻速冷却`);
+  }
+});
+
+test('当前行为文档同步：MLG 真实回读、下界失败停止、快照三类未知与运维契约', () => {
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+  ] as const) {
+    assert.match(text, /ceil\(|ceil\s*\(/, `${label} 应写明摔落伤害按 ceil(落差-3) 判定`);
+    assert.match(text, /非坠落|着地.*水|水.*蛛网|鞘翅/, `${label} 应写明 MLG 排除非坠落状态`);
+    assert.match(text, /水源/, `${label} 应写明纯水只认水源方块`);
+    assert.match(text, /实际放置格/, `${label} 应写明只回收实际放置格`);
+  }
+  const nether = doc('NETHER.md');
+  assert.match(nether, /实际已走/, 'NETHER 应写明 FindFortress 失败按真实坐标报告已走距离');
+  assert.match(nether, /立即停止/, 'NETHER 应写明 FindFortress 寻路失败立即停止');
+  assert.match(nether, /baby/, 'NETHER 应写明猪灵幼年按 metadata baby 标记判断');
+  const operations = doc('OPERATIONS.md');
+  for (const token of ['fileKey', 'startLine', 'compact.info', 'fail-closed']) {
+    assert.ok(operations.includes(token), `docs/OPERATIONS.md 缺少 ${token}`);
+  }
+  assert.match(operations, /Number\.MAX_SAFE_INTEGER|全尺寸/, 'OPERATIONS 应写明图片进模型的 resize 配置');
+});
+
+test('当前行为文档同步：goTo 权威成功回执、采集工具选择与近战契约', () => {
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(
+      text,
+      /成功回执[^\n]{0,40}Navigator[^\n]{0,20}权威/,
+      `${label} 应写明 goTo 成功回执以 Navigator 成功为权威`,
+    );
+    assert.match(text, /坐标只接受有限 number 或非空数值字符串/, `${label} 应写明 goTo 坐标参数校验`);
+    assert.match(text, /读不到当前位置[^\n]{0,20}如实/, `${label} 应写明 goTo 成功但位置读不到时如实说明`);
+    assert.match(text, /≤\s*2\.5 格[^\n]{0,20}停步/, `${label} 应写明近战跟随到 ≤2.5 格停步`);
+    assert.match(text, /挥击距离 ≤\s*3\.5/, `${label} 应写明近战挥击距离 ≤3.5`);
+    assert.match(text, /无进展[^\n]{0,160}(Stop-only|只由[^\n]{0,80}收口)/, `${label} 应写明无进展 Stop-only 收口`);
+    assert.match(text, /entityDead[^\n]{0,20}(或|or)[^\n]{0,20}(health|血量)/, `${label} 应写明击杀判定`);
+  }
+  for (const [label, text] of [
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(text, /harvestTools[^\n]{0,40}canHarvest/, `${label} 应写明可收获判定来源`);
+    assert.match(text, /digTime[^\n]{0,80}incorrect_for_/, `${label} 应写明真实挖掘速度与材质修正`);
+    assert.match(text, /同速不换/, `${label} 应写明同速不换工具`);
+    assert.match(text, /装备失败如实报告原因/, `${label} 应写明装备失败如实报告原因`);
+    assert.match(text, /数据读不到不乱换/, `${label} 应写明数据读不到不乱换`);
+    assert.match(text, /entityHurt[^\n]{0,80}(source|来源)/, `${label} 应写明命中按来源过滤的 entityHurt`);
+    assert.doesNotMatch(text, /剩余耐久/, `${label} 不应保留按剩余耐久选工具的旧表述`);
+  }
+});
+
+test('当前行为文档同步：HealthDrop/NavigationUnavailable 向调用方传播', () => {
+  const architecture = doc('ARCHITECTURE.md');
+  assert.match(
+    architecture,
+    /HealthDrop[^\n]{0,20}aborted[^\n]{0,20}NavigationUnavailable[^\n]{0,20}传播/,
+    'ARCHITECTURE 应写明 HealthDrop/aborted/NavigationUnavailable 传播',
+  );
+  assert.match(architecture, /portal[^\n]{0,80}建门中断（掉血中止）/, 'ARCHITECTURE 应写明建门掉血中止');
+  assert.match(architecture, /pickup[^\n]{0,80}立即停止整轮/, 'ARCHITECTURE 应写明拾取遇中止立即停止整轮');
+  assert.match(architecture, /retreat[^\n]{0,80}掉血[^\n]{0,60}终态中止/, 'ARCHITECTURE 应写明撤退掉血终态中止');
+  assert.match(architecture, /UndoBuild[^\n]{0,100}撤销保留未完成快照/, 'ARCHITECTURE 应写明撤销中止保留快照');
+  assert.match(architecture, /KillAura[^\n]{0,60}掉血 ≥3/, 'ARCHITECTURE 应写明 KillAura 掉血阈值');
+  const nether = doc('NETHER.md');
+  assert.match(nether, /建门中断（掉血中止）/, 'NETHER 应写明建门掉血中止回执');
+  assert.match(nether, /寻路不可用[^\n]{0,60}不降级原地继续/, 'NETHER 应写明寻路不可用不降级原地');
+  assert.match(nether, /只有 NoPath 等普通走不到才/, 'NETHER 应写明只有普通走不到才原地尝试');
+  for (const [label, text] of [
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(text, /掉血[^\n]{0,40}中止合成/, `${label} 应写明合成遇掉血中止`);
+    assert.match(text, /寻路不可用[^\n]{0,20}→寻路不可用失败/, `${label} 应写明合成寻路不可用失败`);
+    assert.match(text, /NoPath[^\n]{0,60}没有工作台/, `${label} 应写明只有普通走不到才按没有工作台处理`);
+    assert.doesNotMatch(text, /失败按没有工作台处理/, `${label} 不应保留合成失败一律按没有工作台的旧表述`);
+  }
+  const building = doc('BUILDING.md');
+  assert.match(
+    building,
+    /先走到交互位置[\s\S]{0,260}挖掉现有方块[\s\S]{0,260}装备对应物品[\s\S]{0,160}放置/,
+    'BUILDING 应写明逐块施工的顺序',
+  );
+  assert.match(
+    building,
+    /HealthDrop[^\n]{0,60}NavigationUnavailable[^\n]{0,40}中止整个计划/,
+    'BUILDING 应写明施工遇掉血/寻路不可用中止整个计划',
+  );
+  assert.match(building, /不推进检查点/, 'BUILDING 应写明施工中止不推进检查点');
+  assert.match(building, /剩余快照保留/, 'BUILDING 应写明撤销中止保留快照');
+  const readmeText = readme('README.md');
+  assert.match(readmeText, /掉血中止、取消\/Stop 或寻路不可用立即停止整轮/, 'README 应写明拾取中止传播');
+  assert.match(readmeText, /掉血中止按终态 aborted\/health-drop/, 'README 应写明撤退掉血终态');
+  assert.match(readmeText, /掉血 ≥3 立即中止攻击并触发撤退/, 'README 应写明自动战斗掉血中止');
+  assert.match(readmeText, /掉血 ≥3 立即中止攻击并放弃当前目标/, 'README 应写明狩猎掉血中止');
+  const runscript = doc('RUNSCRIPT.md');
+  assert.match(runscript, /遇掉血中止、取消\/Stop 或寻路不可用立即停止整轮/, 'RUNSCRIPT 应写明拾取中止传播');
+  assert.match(runscript, /掉血 ≥3 立即中止并放弃当前目标/, 'RUNSCRIPT 应写明狩猎掉血中止');
+  assert.match(runscript, /掉血 ≥3 立即中止攻击并转撤退/, 'RUNSCRIPT 应写明自动战斗掉血中止');
+});
+
+test('当前行为文档同步：拾取失败记忆、丢弃物身份与未知战力文案', () => {
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(text, /失败掉落物[^\n]{0,80}实体身份/, `${label} 应写明失败掉落物按实体身份记忆`);
+    assert.match(text, /(消失|换对象)[^\n]{0,80}(清|清理)/, `${label} 应写明失败记忆的清理条件`);
+    assert.match(text, /无时间\/次数上限/, `${label} 应写明失败记忆不设时间/次数上限`);
+  }
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(text, /单活动批次/, `${label} 应写明丢弃物免疫是单活动批次`);
+    assert.match(text, /元数据[^\n]{0,40}(匹配|一致)/, `${label} 应写明丢弃物元数据可读时匹配物品`);
+    assert.match(text, /物理 tick/, `${label} 应写明丢弃物观察在下个物理 tick 收口`);
+    assert.doesNotMatch(text, /丢弃物免疫按新生成/, `${label} 不应保留按新生成对象观察的旧表述`);
+    assert.doesNotMatch(text, /不按位置\/时间窗/, `${label} 不应保留不按位置/时间窗的旧表述`);
+  }
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+  ] as const) {
+    assert.match(text, /战力未知/, `${label} 应写明战力未知文案`);
+    assert.match(text, /(未知|未知战力)[^\n]{0,80}(置前|之前|排序前)/, `${label} 应写明未知战力排序置前`);
+    assert.match(text, /名字\(战力未知\)/, `${label} 应写明未知战力的显示格式`);
+    assert.match(text, /战力降序/, `${label} 应写明已知战力排序`);
+  }
+});
+
+test('当前行为文档同步：Navigator 搜索超时预算、异常/致命错误与参数校验', () => {
+  const architecture = doc('ARCHITECTURE.md');
+  assert.match(architecture, /搜索超时[^\n]{0,80}(翻倍|双倍)/, 'ARCHITECTURE 应写明搜索超时翻倍预算');
+  assert.match(architecture, /primaryTimeoutMS[^\n]{0,40}failureTimeoutMS/, 'ARCHITECTURE 应写明翻倍两项搜索预算');
+  assert.match(architecture, /陈旧[^\n]{0,20}CALC_FAILED/, 'ARCHITECTURE 应写明陈旧 CALC_FAILED 不误判新 goto');
+  assert.match(
+    architecture,
+    /NavigationError[^\n]{0,80}getLastCalcError/,
+    'ARCHITECTURE 应写明异常映射并保留 getLastCalcError',
+  );
+  assert.match(architecture, /getFatalError\(\)/, 'ARCHITECTURE 应写明 worker 致命错误入口');
+  assert.match(architecture, /粘滞不可用/, 'ARCHITECTURE 应写明致命错误进入粘滞不可用');
+  assert.match(
+    architecture,
+    /timeoutMs[^\n]{0,40}正有限数[^\n]{0,40}Infinity/,
+    'ARCHITECTURE 应写明 timeoutMs 参数范围',
+  );
+  assert.match(architecture, /NaN\/≤0\/非数字/, 'ARCHITECTURE 应写明非法 timeoutMs 拒绝');
+  assert.match(architecture, /2\^31-1[^\n]{0,80}分段/, 'ARCHITECTURE 应写明大值分段计时');
+  assert.match(architecture, /没有 baritone[^\n]{0,60}stopDigging/, 'ARCHITECTURE 应写明无引擎时 stop 仍清输入');
+  assert.match(architecture, /无路径\/目标\/进程且输入已清/, 'ARCHITECTURE 应写明 settle 口径');
+  assert.match(
+    architecture,
+    /settle\(timeoutMs\)[^\n]{0,120}正有限数[^\n]{0,40}Infinity/,
+    'ARCHITECTURE 应写明 settle 参数规则',
+  );
+  assert.doesNotMatch(architecture, /不传[^\n]{0,20}timeoutMs[^\n]{0,40}只靠/, 'ARCHITECTURE 不应保留旧超时收口描述');
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/TOOLS.md', doc('TOOLS.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(text, /搜索超时[^\n]{0,80}(翻倍|双倍)/, `${label} 应写明搜索超时自动翻倍续搜`);
+  }
+  assert.match(doc('NETHER.md'), /搜索超时自动翻倍/, 'NETHER 应写明 FindFortress 搜索超时自动翻倍续搜');
+});
+
+test('当前行为文档同步：液体破坏守卫 revision 缓存、液体风险上限现状与 place 豁免', () => {
+  const architecture = doc('ARCHITECTURE.md');
+  const readmeText = readme('README.md');
+  const tools = doc('TOOLS.md');
+  for (const [label, text] of [
+    ['README.md', readmeText],
+    ['docs/ARCHITECTURE.md', architecture],
+    ['docs/TOOLS.md', tools],
+  ] as const) {
+    assert.match(text, /revision/, `${label} 应写明守卫按世界版本缓存`);
+    assert.match(text, /方块更新[^\n]{0,80}(失效|丢弃|重建)/, `${label} 应写明版本变化使守卫缓存失效`);
+    assert.match(text, /7 格[^\n]{0,80}(共用|水和岩浆|水与岩浆)/, `${label} 应写明水平 7 格水/岩浆共用现状`);
+    assert.match(text, /4[–-]7/, `${label} 应写明岩浆 4–7 格保守拒绝`);
+    assert.match(text, /maxVisited/, `${label} 应写明 maxVisited 默认变化`);
+    assert.match(text, /不设访问格数上限|不限制/, `${label} 应写明默认不限制访问格数`);
+    assert.match(text, /24 格[^\n]{0,60}待/, `${label} 应写明向上 24 格上限待裁决`);
+    assert.match(text, /place[^\n]{0,60}(不受此限|不拦截|允许)/, `${label} 应写明 place 目标不受液体守卫拦截`);
+  }
+  for (const [label, text] of [
+    ['README.md', readmeText],
+    ['docs/ARCHITECTURE.md', architecture],
+    ['docs/TOOLS.md', tools],
+    ['docs/CONVENTIONS.md', doc('CONVENTIONS.md')],
+  ] as const) {
+    assert.match(text, /place[^\n]{0,60}(不受此限|不拦截|允许)/, `${label} 应写明 place 目标允许在液体`);
+  }
+  assert.match(architecture, /3738/, 'ARCHITECTURE 应写明守卫冷启动实测读取数');
+  assert.match(architecture, /0\.001ms|0 次读取/, 'ARCHITECTURE 应写明守卫热命中约 0 次读取');
+  assert.match(architecture, /0\.72ms|440/, 'ARCHITECTURE 应写明相邻目标实测读取数');
+  assert.match(architecture, /100\+ 格[^\n]{0,40}回归/, 'ARCHITECTURE 应写明 100+ 格平地 A* 回归');
+  assert.match(architecture, /先于引擎就绪检查/, 'ARCHITECTURE 应写明液体守卫先于引擎就绪检查');
+  assert.match(
+    architecture,
+    /4[–-]7 格[^\n]{0,60}拒绝|岩浆[^\n]{0,60}4[–-]7/,
+    'ARCHITECTURE 应写明岩浆 4–7 格保守拒绝',
+  );
+});
+
+test('当前行为文档同步：狩猎 timeout 不缓存与路线终点复核', () => {
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/ARCHITECTURE.md', doc('ARCHITECTURE.md')],
+    ['docs/RUNSCRIPT.md', doc('RUNSCRIPT.md')],
+  ] as const) {
+    assert.match(text, /timeout[^\n]{0,30}不缓存/, `${label} 应写明狩猎预检 timeout 不缓存`);
+    assert.match(text, /success[^\n]{0,20}noPath[^\n]{0,30}缓存/, `${label} 应写明 success/noPath 才缓存`);
+    assert.match(text, /自身或目标位置读不到[^\n]{0,40}拒绝/, `${label} 应写明自身/目标位置读不到拒绝`);
+    assert.match(
+      text,
+      /所有非空路线终点[^\n]{0,60}近战 3 格内[^\n]{0,100}(终点站位|从终点)/,
+      `${label} 应写明所有非空路线终点复核`,
+    );
+    assert.match(
+      text,
+      /起点已在近战 3 格内[^\n]{0,120}(近身可达性检查|复核)/,
+      `${label} 应写明起点已在近战范围内仍做当前站位复核`,
+    );
+  }
+  const architecture = doc('ARCHITECTURE.md');
+  assert.match(architecture, /withGoalSettings/, 'ARCHITECTURE 应写明到达判定经 withGoalSettings');
+  assert.match(architecture, /playerFeet[^\n]{0,80}0\.1251/, 'ARCHITECTURE 应写明 playerFeet 回退口径');
+  assert.match(architecture, /0\.1251[^\n]{0,40}台阶/, 'ARCHITECTURE 应写明台阶脚格修正');
+  assert.match(architecture, /无预检能力|配置构造失败/, 'ARCHITECTURE 应写明无预检能力/配置失败按作废');
+  assert.match(architecture, /不冒充[^\n]{0,20}noPath/, 'ARCHITECTURE 应写明作废不冒充 noPath');
 });

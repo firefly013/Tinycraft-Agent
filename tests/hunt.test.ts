@@ -1,7 +1,6 @@
 /** 狩猎准入：食物/干燥目标、受限路线规则与 hunt 寻路配置。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import {
   evaluateHuntTarget,
   evaluateHuntTargetVerdict,
@@ -13,6 +12,7 @@ import {
 } from '../src/body/hunt.ts';
 import { navigatorFor } from '../src/body/navigator.ts';
 import type { MobSighting, ThreatBlockLike, ThreatBotLike } from '../src/body/threat.ts';
+import { createFakeNavigatorFixture } from './navigator_fake.ts';
 
 function sighting(name: string, over: Partial<MobSighting> = {}): MobSighting {
   const base = {
@@ -69,6 +69,7 @@ test('路线规则：挖/放节点、经过水或含水方块、未知方块一�
     '4,64,0': { name: 'stone_slab', properties: { waterlogged: 'true' } },
   };
   const bot: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     blockAt: (rawPos) => {
       const pos = rawPos as { x: number; y: number; z: number };
       if (pos.x === 8) return null;
@@ -76,7 +77,7 @@ test('路线规则：挖/放节点、经过水或含水方块、未知方块一�
       return blocks[`${pos.x},${pos.y},${pos.z}`] ?? { name: 'air', boundingBox: 'empty' };
     },
   };
-  assert.equal(pathMeetsHuntRules(bot, [{ x: 0, y: 64, z: 0, toBreak: [], toPlace: [] }], routeTarget), true);
+  assert.equal(pathMeetsHuntRules(bot, [{ x: 5, y: 64, z: 0, toBreak: [], toPlace: [] }], routeTarget), true);
   assert.equal(
     pathMeetsHuntRules(bot, [{ x: 0, y: 64, z: 0, toBreak: [{ x: 0, y: 64, z: 0 }] }], routeTarget),
     false,
@@ -101,9 +102,50 @@ test('路线规则：挖/放节点、经过水或含水方块、未知方块一�
   assert.equal(pathMeetsHuntRules(bot, mixed, routeTarget), false, '任一节点不合格整条路线不合格');
 });
 
+test('路线规则：自身或目标位置读不到一律不合格，不能跳过检查放行', () => {
+  const airBlockAt = () => ({ name: 'air', boundingBox: 'empty' });
+  const target = sighting('cow', { position: { x: 6, y: 64, z: 0 } });
+  const noSelf: ThreatBotLike = { blockAt: airBlockAt };
+  assert.equal(pathMeetsHuntRules(noSelf, [], target), false, '自身位置读不到（空路径）拒绝');
+  assert.equal(pathMeetsHuntRules(noSelf, [{ x: 5, y: 64, z: 0 }], target), false, '自身位置读不到（非空路线）拒绝');
+  const withSelf: ThreatBotLike = {
+    entity: { position: { x: 2, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: airBlockAt,
+  };
+  const noTargetPosition = { ...target, position: undefined as never };
+  assert.equal(pathMeetsHuntRules(withSelf, [], noTargetPosition), false, '目标位置读不到（空路径）拒绝');
+  assert.equal(
+    pathMeetsHuntRules(withSelf, [{ x: 5, y: 64, z: 0 }], noTargetPosition),
+    false,
+    '目标位置读不到（非空路线）拒绝',
+  );
+});
+
+test('路线规则：非空路线终点在近战距离内，但从终点站位被围栏隔开时拒绝', () => {
+  const target = sighting('cow', { distance: 8, position: { x: 8, y: 64, z: 0 } });
+  const path: HuntPathNode[] = [{ x: 5, y: 64, z: 0, toBreak: [], toPlace: [] }];
+  const openBot: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
+  assert.equal(pathMeetsHuntRules(openBot, path, target), true, '终点在 3 格内且无阻挡放行');
+  const fencedBot: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: (rawPos) => {
+      const pos = rawPos as { x: number; y: number; z: number };
+      if (pos.x === 6 && pos.y === 64) return { name: 'oak_fence', boundingBox: 'block' };
+      return { name: 'air', boundingBox: 'empty' };
+    },
+  };
+  assert.equal(pathMeetsHuntRules(fencedBot, path, target), false, '终点到目标之间被围栏挡住仍拒绝');
+});
+
 test('路线预检：候选层不合格的目标不探测路线', async () => {
   let probed = 0;
-  const dryBot = { blockAt: () => ({ name: 'air', boundingBox: 'empty' }) };
+  const dryBot = {
+    entity: { position: { x: 2, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
   const dryPath: HuntPathResult = { status: 'success', path: [{ x: 5, y: 64, z: 0, toBreak: [], toPlace: [] }] };
   const probe = (): HuntPathResult => {
     probed += 1;
@@ -116,7 +158,10 @@ test('路线预检：候选层不合格的目标不探测路线', async () => {
 });
 
 test('狩猎过滤：候选层与路线预检走同一个入口，不合格目标跳过', async () => {
-  const dryBot = { blockAt: () => ({ name: 'air', boundingBox: 'empty' }) };
+  const dryBot = {
+    entity: { position: { x: 2, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
   const good = sighting('cow', { id: 21 });
   const wet = sighting('pig', { id: 22, inWater: true });
   const unknownWater = sighting('sheep', { id: 23, inWater: null });
@@ -173,8 +218,8 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
     '取整后超出近战距离（7→11 相距 4 格）的空路径仍拒绝',
   );
 
-  // 站在半高方块上（y 小数部分 >0.001、onGround=true、脚格非空）：pathfinder 起点节点 y+1；
-  // 目标 (0,65,3) 从 floor 起点 (0,64,0) 算 3.16 格超范围，按真实起点 (0,65,0) 正好 3 格。
+  // 空路径近身判断按双方脚格 floor 坐标：不保留 pathfinder 时代对半高方块起点猜 y+1 的偏移。
+  // 目标 (0,65,3) 与起点脚格 (0,64,0) 取整后相距 sqrt(0+1+9)≈3.16 > 3，空路径拒绝。
   const slabBot: ThreatBotLike = {
     entity: { position: { x: 0.2, y: 64.5, z: 0.2 }, onGround: true, eyeHeight: 1.62 },
     blockAt: (rawPos) => {
@@ -184,19 +229,18 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
     },
   };
   const elevatedCow = sighting('cow', { distance: 3, position: { x: 0.2, y: 65, z: 3.2 } });
-  assert.equal(pathMeetsHuntRules(slabBot, [], elevatedCow), true, '部分高度起点按 GoalNear 起点 y+1 语义放行');
   assert.equal(
-    pathMeetsHuntRules({ ...slabBot, entity: { ...slabBot.entity, onGround: false } }, [], elevatedCow),
+    pathMeetsHuntRules(slabBot, [], elevatedCow),
     false,
-    '未着地不应用起点 y+1',
+    '空路径近身按双方脚格 floor 距离，不对半高起点加偏移',
   );
-  const airFeetBot: ThreatBotLike = {
-    entity: { position: { x: 0.2, y: 64.5, z: 0.2 }, onGround: true, eyeHeight: 1.62 },
-    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
-  };
-  assert.equal(pathMeetsHuntRules(airFeetBot, [], elevatedCow), false, '脚格为空方块时不应用起点 y+1');
+  const elevatedNearCow = sighting('cow', { distance: 2.3, position: { x: 0.2, y: 65, z: 2.2 } });
+  assert.equal(
+    pathMeetsHuntRules(slabBot, [], elevatedNearCow),
+    true,
+    '取整脚格距离 3 格内且双方干燥、视线无阻的空路径放行',
+  );
 
-  // 近战距离（GoalNear 半径 3）内但被围栏隔开：空路径不能当作“已到达”。
   // 近战距离（GoalNear 半径 3）内但被围栏隔开：空路径不能当作“已到达”。
   const fencedBot: ThreatBotLike = {
     entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
@@ -233,7 +277,10 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
     '视线/方块读不到不当近身可达',
   );
 
-  const dryBot = { blockAt: () => ({ name: 'air', boundingBox: 'empty' }) };
+  const dryBot = {
+    entity: { position: { x: 2, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
   assert.equal(
     await evaluateHuntTarget(dryBot, nearCow, () => ({
       status: 'success',
@@ -241,6 +288,50 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
     })),
     true,
     '有真实路线节点且干燥不挖不放的目标仍合格',
+  );
+});
+
+test('狩猎路线：起点已在近战范围时，单节点/零移动成功路径仍复核围栏视线与终点距离', () => {
+  const nearCow = sighting('cow', { distance: 2, position: { x: 2, y: 64, z: 0 } });
+  const openBot: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
+  assert.equal(
+    pathMeetsHuntRules(openBot, [{ x: 0, y: 64, z: 0, toBreak: [], toPlace: [] }], nearCow),
+    true,
+    '起点已在 GoalNear 内的单节点成功路径，无遮挡时放行',
+  );
+  const fencedBot: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: (rawPos) => {
+      const pos = rawPos as { x: number; y: number; z: number };
+      if (pos.x === 1 && pos.y === 64) return { name: 'oak_fence', boundingBox: 'block' };
+      return { name: 'air', boundingBox: 'empty' };
+    },
+  };
+  assert.equal(
+    pathMeetsHuntRules(fencedBot, [{ x: 0, y: 64, z: 0, toBreak: [], toPlace: [] }], nearCow),
+    false,
+    '单节点零移动路径不能跳过围栏视线复核',
+  );
+  const farCow = sighting('cow', { distance: 5, position: { x: 5, y: 64, z: 0 } });
+  assert.equal(
+    pathMeetsHuntRules(
+      openBot,
+      [
+        { x: 1, y: 64, z: 0, toBreak: [], toPlace: [] },
+        { x: 2, y: 64, z: 0, toBreak: [], toPlace: [] },
+      ],
+      farCow,
+    ),
+    true,
+    '终点进入近战距离的干燥路线合格',
+  );
+  assert.equal(
+    pathMeetsHuntRules(openBot, [{ x: 1, y: 64, z: 0, toBreak: [], toPlace: [] }], farCow),
+    false,
+    '终点仍在近战距离外时路线不合格',
   );
 });
 
@@ -301,7 +392,10 @@ test('路线预检：预检作废（取消/世界变化）与真实不可达可�
 });
 
 test('路线预检：noPath/timeout/partial 放弃目标，成功且干燥不挖不放才合格', async () => {
-  const dryBot = { blockAt: () => ({ name: 'air', boundingBox: 'empty' }) };
+  const dryBot = {
+    entity: { position: { x: 2, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
   const target = sighting('cow');
   const dryPath: HuntPathResult = {
     status: 'success',
@@ -350,7 +444,10 @@ test('路线预检：noPath/timeout/partial 放弃目标，成功且干燥不挖
 });
 
 test('路线预检：异步 probe 的结果会被等待，signal 透传，已中止时不探测', async () => {
-  const dryBot = { blockAt: () => ({ name: 'air', boundingBox: 'empty' }) };
+  const dryBot = {
+    entity: { position: { x: 2, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
+  };
   const target = sighting('cow');
   const dryPath: HuntPathResult = {
     status: 'success',
@@ -390,42 +487,28 @@ test('路线预检：异步 probe 的结果会被等待，signal 透传，已中
 });
 
 test('寻路配置：hunt 模式关闭挖掘/垫脚/放方块，恢复 full 后恢复完整自由度', () => {
-  const require = createRequire(import.meta.url);
-  const mcData = require('minecraft-data')('1.21.4');
-  const installed: any[] = [];
-  const bot = {
-    version: '1.21.4',
-    registry: mcData,
-    entity: { position: { x: 0, y: 64, z: 0 } },
-    inventory: { items: () => [] },
-    blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
-    pathfinder: {
-      thinkTimeout: 0,
-      searchRadius: 0,
-      setMovements: (movements: unknown) => installed.push(movements),
-      goto: async () => {},
-      stop: () => {},
-    },
-    collectBlock: {},
-  };
-  const nav = navigatorFor(bot as any);
-  assert.equal(nav.ensureMovements('hunt'), true);
+  const f = createFakeNavigatorFixture();
+  const nav = navigatorFor(f.bot);
+  assert.equal(nav.ensureReady('hunt'), true);
   assert.equal(nav.movementMode(), 'hunt');
-  const hunt = installed.at(-1) as any;
-  assert.equal(hunt.canDig, false, 'hunt 不挖方块');
-  assert.equal(hunt.allow1by1towers, false, 'hunt 不垫脚上柱');
-  assert.deepEqual(hunt.scafoldingBlocks, [], 'hunt 没有垫脚方块');
-  for (const name of ['water', 'lava', 'fire', 'magma_block', 'cactus']) {
-    assert.equal(hunt.blocksToAvoid.has(mcData.blocksByName[name].id), true, `hunt 仍避 ${name}`);
+  assert.equal(f.settings.allowBreak.value, false, 'hunt 不挖方块');
+  assert.equal(f.settings.allowPlace.value, false, 'hunt 不放方块');
+  assert.equal(f.settings.allowInventory.value, false, 'hunt 不取背包垫脚方块');
+  assert.deepEqual(f.settings.acceptableThrowawayItems.value, [], 'hunt 没有垫脚方块');
+  assert.equal(f.settings.allowSwimming.value, false, 'hunt 不游泳');
+  assert.equal(f.settings.waterPathCost.value, 0, 'hunt 靠 blocksToAvoid 禁水');
+  for (const name of ['water', 'flowing_water', 'lava', 'fire', 'magma_block', 'cactus']) {
+    assert.ok(f.settings.blocksToAvoid.value.includes(name), `hunt 仍避 ${name}`);
   }
-  assert.equal((bot.collectBlock as any).movements, hunt, 'collectblock 同步 hunt 配置');
 
-  assert.equal(nav.ensureMovements('full'), true);
+  assert.equal(nav.ensureReady('full'), true);
   assert.equal(nav.movementMode(), 'full');
-  const full = installed.at(-1) as any;
-  assert.equal(full.canDig, true, 'full 恢复挖掘');
-  assert.equal(full.allow1by1towers, true, 'full 恢复垫脚上柱');
-  assert.ok(full.scafoldingBlocks.length > 0, 'full 恢复垫脚方块');
-  assert.equal(full.blocksToAvoid.has(mcData.blocksByName.water.id), true, 'full 仍避水');
-  assert.equal((bot.collectBlock as any).movements, full, 'collectblock 同步回 full 配置');
+  assert.equal(f.settings.allowBreak.value, true, 'full 恢复挖掘');
+  assert.equal(f.settings.allowPlace.value, true, 'full 恢复放方块');
+  assert.equal(f.settings.allowInventory.value, true, 'full 恢复背包垫脚方块');
+  assert.ok(f.settings.acceptableThrowawayItems.value.length > 0, 'full 恢复垫脚方块');
+  assert.equal(f.settings.allowSwimming.value, true, 'full 开启游泳过河');
+  assert.equal(f.settings.waterPathCost.value, 1_000_000, 'full 水域按极高代价回避（无干路仍可过河）');
+  assert.ok(!f.settings.blocksToAvoid.value.includes('water'), 'full 不把水放入绝对回避表');
+  assert.ok(f.settings.blocksToAvoid.value.includes('lava'), 'full 仍绝对避开岩浆');
 });

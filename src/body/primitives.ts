@@ -1,7 +1,7 @@
 /**
  * 原语实现：一次只做一件事，做完报事实。
  *
- * 这里只碰 mineflayer；`any` 是刻意的——插件（pathfinder / collectblock）的
+ * 这里只碰 mineflayer 与 Navigator 接口；`any` 是刻意的——mineflayer/baritone 的
  * 类型是运行时挂载的，这层只用到很薄的一个切面。业务判断一律不写在这。
  *
  * 取消与续做都走 `ActionContext`：signal 一 abort 就停；能数得清的活
@@ -9,22 +9,32 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
-import { bounded, isBoundedTimeout, withAbort, type ActionContext, type GuardNote } from '../shared/body.ts';
-import { finitePosition, formatItemIdentity, readHealth, str, type ItemIdentity } from '../shared/live_state.ts';
+import {
+  bounded,
+  isAbortedError,
+  isBoundedTimeout,
+  isHealthDrop,
+  isNavigationUnavailable,
+  isNoPathError,
+  withAbort,
+  type ActionContext,
+  type GuardNote,
+} from '../shared/body.ts';
+import { finitePosition, formatItemIdentity, str, type ItemIdentity } from '../shared/live_state.ts';
 import { effectiveAttackDamage, readWeaponProfile } from './combat_math.ts';
-import { clearStuckPathfinderMining } from './dig_guard.ts';
 import { closeContainer, findCraftingTable } from './crafting.ts';
 import { isFood } from './food.ts';
 import { findFortress, stopFindFortress, type FortressCheckpoint } from './fortress.ts';
 import { liquidKind } from './hazards.ts';
 import { digLiquidRisk, liquidRiskLabels } from './liquid_risk.ts';
-import { goals, navigatorFor, type Navigator } from './navigator.ts';
+import { navTargets, navigatorFor, type Navigator } from './navigator.ts';
 import { readVelocityY } from './mlg.ts';
 import {
   countInventoryByName,
   findInventoryItemByName,
   inventoryItems,
   normalizeItemName,
+  readItemComponent,
   readItemDetails,
   readItemIdentity,
   resolveItem,
@@ -111,6 +121,16 @@ function abortable<T>(work: Promise<T>, context: ActionContext, onAbort?: () => 
   return withAbort(work, context.signal, onAbort);
 }
 
+/** 整数/连续坐标参数：接受有限 number 或数值字符串，其余（含缺失/NaN/Infinity/布尔/对象）一律 null。 */
+function finiteCoordinateArg(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  }
+  return null;
+}
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -125,18 +145,38 @@ function craftFailureText(error: string): string {
 type GotoFailure = 'unavailable' | 'unreachable' | 'failed';
 
 /**
- * 寻路失败分类：Navigator 不可用（没有 pathfinder 插件 / Movements 初始化失败）
- * 不等于目标不可达；超时与 pathfinder 的 NoPath/Timeout 记为目标走不过去；
- * 其余真实错误（如液体守卫拒绝）单独保留原因，不混成不可达。
+ * 寻路失败分类：Navigator 不可用（baritone 未就绪/配置应用失败）不等于目标不可达；
+ * 新引擎的证明无路（NoPath）与调用方显式超时（bounded-timeout）记为目标走不过去；
+ * 其余真实错误（液体守卫拒绝、引擎异常等）单独保留原因，不混成不可达。
  */
 function classifyGotoFailure(nav: Navigator, error: unknown): GotoFailure {
+  if (isNavigationUnavailable(error)) return 'unavailable';
   if (!nav.available) return 'unavailable';
   if (isBoundedTimeout(error)) return 'unreachable';
-  if (error instanceof Error) {
-    if (error.name === 'NoPath' || error.name === 'Timeout') return 'unreachable';
-    if (/NoPath|No path/i.test(error.message)) return 'unreachable';
-  }
+  if (isNoPathError(error)) return 'unreachable';
   return 'failed';
+}
+
+/** 寻路不可用回执：优先带上 Navigator 暴露的真实原因（若接口提供），否则按就绪状态如实说明。 */
+function navigationUnavailableReceipt(nav: Navigator, bot: any, suffix: string): string {
+  const candidate = nav as unknown as { failureReason?: unknown; getFailureReason?: unknown };
+  let reason: unknown = null;
+  try {
+    if (typeof candidate.failureReason === 'function') reason = candidate.failureReason();
+    else if (typeof candidate.getFailureReason === 'function') reason = candidate.getFailureReason();
+    else reason = candidate.failureReason;
+  } catch {
+    reason = null;
+  }
+  if (typeof reason === 'string' && reason.trim() !== '') {
+    return `寻路不可用：${reason.replace(/^寻路不可用：/, '')}，${suffix}`;
+  }
+  const plugin = bot?.baritone;
+  const dimension = typeof bot?.game?.dimension === 'string' && bot.game.dimension !== '';
+  if (plugin == null || plugin.pathWorker == null || !dimension) {
+    return `寻路不可用：baritone 插件或世界尚未就绪，${suffix}`;
+  }
+  return `寻路不可用：baritone 配置未能应用，${suffix}`;
 }
 
 function pathUnavailableNote(message: string | null): string | null {
@@ -170,17 +210,73 @@ export function pickWeapon(items: readonly unknown[], registry?: unknown): strin
   return best;
 }
 
+/** 近战行为对照被替代插件的可观察值：跟随/攻击/视野距离与观察节拍（不是业务限额）。 */
+const MELEE_FOLLOW_RANGE = 2;
+const MELEE_ATTACK_RANGE = 3.5;
+const MELEE_VIEW_DISTANCE = 128;
 /**
- * 停掉 mineflayer-pvp 的追击与自动攻击。
- * 用同步的 forceStop()：插件的 stop() 在 pathfinder.stop() 之后才注册 path_stop 监听，
- * 而 path_stop 是同步发出的 → 必定等满 5 秒并 removeAllListeners('path_stop')。
+ * 停步原地近战的距离：原版 1.21.4 服务端实体攻击距离约 3.0 格（含眼高/碰撞箱误差），
+ * 跟随到 2.5 格（GoalNear 2 的正常落点附近）再停移动，3.0–3.5 之间不再提前停步导致打不到；
+ * 挥击判定仍保留 3.5 格的可观察契约。
  */
-function stopPvp(bot: any): void {
+const MELEE_STOP_DISTANCE = 2.5;
+/** 攻击循环观察节拍（50ms，对齐 mineflayer physicsTick）；不是动作超时或次数上限。 */
+const MELEE_POLL_MS = 50;
+
+/** 原版玩家基础攻击速度：主手无武器/读不到攻速数据时的显式回退（与 vanilla 玩家属性一致）。 */
+const PLAYER_BASE_ATTACK_SPEED = 4;
+
+/** 目标是否处于苦力怕引爆状态（原版 metadata[16] === 1）。读不到/形状不对都按未引爆。 */
+function creeperIgnited(entity: any): boolean {
+  if (str(entity?.name)?.toLowerCase() !== 'creeper') return false;
+  const metadata = entity?.metadata;
+  if (metadata == null || typeof metadata !== 'object') return false;
+  return (metadata as Record<number, unknown>)[16] === 1;
+}
+
+/** 副手是否拿着盾（mineflayer 的副手装备槽；支持特性和 API 都按真实接口读，读不到不猜有）。 */
+function hasOffhandShield(bot: any): boolean {
   try {
-    bot?.pvp?.forceStop?.();
+    if (typeof bot?.supportFeature === 'function' && bot.supportFeature('doesntHaveOffHandSlot')) return false;
+    let slot: unknown = null;
+    if (typeof bot?.getEquipmentDestSlot === 'function') {
+      slot = bot.getEquipmentDestSlot('off-hand');
+    } else {
+      const slots: unknown = bot?.inventory?.slots;
+      if (Array.isArray(slots) && slots.length > 45) slot = 45; // 原版玩家背包副手槽位号
+    }
+    if (typeof slot !== 'number' || !Number.isInteger(slot)) return false;
+    const held: unknown = bot?.inventory?.slots?.[slot];
+    return (
+      typeof (held as { name?: unknown } | null | undefined)?.name === 'string' &&
+      String((held as { name: string }).name).includes('shield')
+    );
   } catch {
-    // best-effort
+    return false; // 读不到副手/盾状态时不把不确定当有盾
   }
+}
+
+/** 按当前主手武器的真实攻速算一次完整充能间隔（秒 = 1 / attackSpeed）；缺数据用原版基础 4.0。 */
+function meleeCooldownMs(bot: any): number {
+  const profile = readWeaponProfile(bot?.heldItem, bot?.registry);
+  const speed = profile?.attackSpeed;
+  const attackSpeed =
+    typeof speed === 'number' && Number.isFinite(speed) && speed > 0 ? speed : PLAYER_BASE_ATTACK_SPEED;
+  return Math.max(1, Math.ceil(1000 / attackSpeed));
+}
+
+/** 可被 abort 立即唤醒的等待（攻击循环的观察节拍；signal 取消后立刻返回）。 */
+function sleepOrAbort(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const done = (): void => {
+      clearTimeout(timer);
+      signal.removeEventListener('abort', done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener('abort', done, { once: true });
+  });
 }
 
 /* ── 挖矿/采集的公共内部逻辑（旧项目真机事故换来的，不是装饰） ── */
@@ -321,59 +417,6 @@ function ingredientPotential(bot: any, name: string, need: number, table: any, d
   return 0;
 }
 
-/**
- * 竖直挖下去（深目标专用）：只在自己这一柱往下，逐格用共享液体判定检查。
- *
- * pathfinder 的"斜着挖"会撞进局部水层（实测掉进密封水洞后出不来），
- * 所以深目标改成先走到一个干柱子，再竖着往下挖。
- */
-export async function descendShaft(
-  bot: any,
-  context: any,
-  targetY: number,
-  timeoutMs: number,
-): Promise<{ ok: boolean; message: string }> {
-  const deadline = Date.now() + timeoutMs;
-  let steps = 0;
-  while (Date.now() < deadline && !context.signal.aborted) {
-    const here = bot.entity.position;
-    const feetY = Math.floor(here.y);
-    if (feetY <= targetY) return { ok: true, message: `已经到 y=${feetY}` };
-    const colX = Math.floor(here.x);
-    const colZ = Math.floor(here.z);
-    const below = bot.blockAt(new Vec3(colX, feetY - 1, colZ));
-    if (below == null) return { ok: false, message: `(${colX},${feetY - 1},${colZ}) 没加载` };
-    if (liquidKind(below) != null) {
-      return { ok: false, message: `脚下是 ${below.name}（y=${feetY - 1}）` };
-    }
-    const risk = digLiquidRisk(bot, { x: colX, y: feetY - 1, z: colZ });
-    if (risk != null) {
-      const { what, target } = liquidRiskLabels(risk);
-      return { ok: false, message: `往下挖会让${what}流到${target}（y=${feetY - 1}）` };
-    }
-    if (below.name !== 'air' && below.name !== 'cave_air') {
-      await ensureHarvestTool(bot, below);
-      clearStuckPathfinderMining(bot);
-      await bounded(
-        bot.dig(below),
-        context,
-        () => bot.stopDigging?.(),
-        10_000,
-        `挖 (${colX},${feetY - 1},${colZ}) 超时`,
-      );
-      steps += 1;
-    }
-    for (let i = 0; i < 15; i += 1) {
-      await sleep(100);
-      if (Math.floor(bot.entity.position.y) < feetY) break;
-      if (context.signal.aborted) break;
-    }
-    if (steps > 500) return { ok: false, message: `挖了 500 层还没到 y=${targetY}` };
-  }
-  if (context.signal.aborted) return { ok: false, message: '被打断了' };
-  return { ok: false, message: `挖到 y=${Math.floor(bot.entity.position.y)}，还没到 ${targetY}` };
-}
-
 /** 这个方块挖不动的原因；null = 可以挖。液体在数据里 diggable 是错的，单独判。 */
 function digRefusal(block: any): string | null {
   const liquid = liquidKind(block);
@@ -399,39 +442,6 @@ function digRefusal(block: any): string | null {
   const hardness = Number(block?.hardness);
   if (!Number.isFinite(hardness)) return `${name} 读不到硬度数据，无法确认能否挖`;
   if (hardness < 0) return `${name} 不可破坏`;
-  return null;
-}
-
-/** 找附近"往下这段没有水"的柱子（只看脚下 24 格，扫太深会拖垮 blockAt）。 */
-function findDryColumn(
-  bot: any,
-  origin: { x: number; y: number; z: number },
-  maxRadius = 16,
-): { x: number; z: number } | null {
-  const ox = Math.floor(origin.x);
-  const oz = Math.floor(origin.z);
-  const yTop = Math.floor(origin.y) - 2;
-  const yBottom = yTop - 24;
-  const dryColumn = (x: number, z: number): boolean => {
-    for (let y = yTop; y >= yBottom; y -= 1) {
-      const block = bot.blockAt(new Vec3(x, y, z));
-      if (block == null) return false;
-      if (liquidKind(block) != null) return false;
-    }
-    return true;
-  };
-  if (dryColumn(ox, oz)) return { x: ox, z: oz };
-  for (let radius = 8; radius <= maxRadius; radius += 8) {
-    const candidates: Array<{ x: number; z: number }> = [];
-    for (let dx = -radius; dx <= radius; dx += 8) {
-      for (let dz = -radius; dz <= radius; dz += 8) {
-        if (Math.max(Math.abs(dx), Math.abs(dz)) !== radius) continue;
-        candidates.push({ x: ox + dx, z: oz + dz });
-      }
-    }
-    candidates.sort((a, b) => Math.hypot(a.x - ox, a.z - oz) - Math.hypot(b.x - ox, b.z - oz));
-    for (const candidate of candidates) if (dryColumn(candidate.x, candidate.z)) return candidate;
-  }
   return null;
 }
 
@@ -679,19 +689,24 @@ type HarvestVerdict = 'yes' | 'no' | 'unknown';
  * - 两样数据都读不到 = unknown，由调用方如实拒绝，不默认放行。
  */
 function harvestVerdict(bot: any, block: any): HarvestVerdict {
-  const held = bot?.heldItem;
+  return harvestVerdictForItem(block, bot?.heldItem ?? null);
+}
+
+/** 某个物品（或空手 null）能否收获这个方块；判定规则与 harvestVerdict 同一口径。 */
+function harvestVerdictForItem(block: any, item: any): HarvestVerdict {
   if (typeof block?.canHarvest === 'function') {
     try {
-      return block.canHarvest(held == null ? 0 : held.type) === true ? 'yes' : 'no';
+      const type = item == null ? 0 : item.type;
+      return block.canHarvest(type) === true ? 'yes' : 'no';
     } catch {
       // canHarvest 抛错：不当作可收获，继续用 harvestTools 数据判定。
     }
   }
   const harvestTools = block?.harvestTools;
   if (harvestTools != null && typeof harvestTools === 'object') {
-    if (held == null) return 'no';
-    if (held.type == null) return 'unknown';
-    const id = Number(held.type);
+    if (item == null) return 'no';
+    if (item.type == null) return 'unknown';
+    const id = Number(item.type);
     if (!Number.isFinite(id)) return 'unknown';
     const allowed = harvestTools[id] ?? harvestTools[String(id)];
     return allowed ? 'yes' : 'no';
@@ -700,30 +715,238 @@ function harvestVerdict(bot: any, block: any): HarvestVerdict {
 }
 
 /**
- * 先换上能收获它的工具。
- *
- * 旧项目里 `mineBlock` 最致命的坑就是裸 `bot.dig`：手上拿着剑/泥土挖铁矿，
- * 服务器不给掉落，模型却以为挖到了。这里优先用 mineflayer-tool 的
- * `equipForBlock`（collectBlock 插件会加载它），再自己按 harvestTools 兜底。
+ * 从物品读出供采掘速度计算用的附魔 `{ name, lvl }`：
+ * 1.21.4 组件形态 `{ enchantments: [{ id, level }] }` 经注册表解析名称，旧 `{ name, lvl }`
+ * 数组形态回退；物品没有附魔数据时返回空数组（读不到不猜）。名称解析不到跳过该条。
  */
-async function ensureHarvestTool(bot: any, block: any): Promise<void> {
-  if (bot?.game?.gameMode === 'creative') return;
+function itemDigEnchantments(bot: any, item: any): Array<{ name: string; lvl: number }> {
+  if (item == null) return [];
+  const registry = bot?.registry;
+  const out: Array<{ name: string; lvl: number }> = [];
+  const push = (rawName: unknown, rawLevel: unknown): void => {
+    const name = normalizeItemName(rawName);
+    const level = Number(rawLevel);
+    if (name === '' || !Number.isFinite(level) || level <= 0) return;
+    out.push({ name, lvl: level });
+  };
+  const resolveId = (rawId: unknown): string | null => {
+    const id = Number(rawId);
+    if (!Number.isFinite(id)) return null;
+    const byKey = registry?.enchantments?.[String(id)]?.name ?? registry?.enchantments?.[id]?.name;
+    const byArray = registry?.enchantmentsArray?.[id]?.name;
+    const name = normalizeItemName(byKey ?? byArray);
+    return name === '' ? null : name;
+  };
+  const collect = (data: unknown): boolean => {
+    if (Array.isArray(data)) {
+      for (const entry of data) {
+        push(entry?.name ?? resolveId(entry?.id), entry?.lvl ?? entry?.level);
+      }
+      return true;
+    }
+    if (data != null && typeof data === 'object' && Array.isArray((data as { enchantments?: unknown }).enchantments)) {
+      for (const entry of (data as { enchantments: any[] }).enchantments) {
+        push(resolveId(entry?.id) ?? entry?.name, entry?.level ?? entry?.lvl);
+      }
+      return true;
+    }
+    return false;
+  };
+  const component = readItemComponent(item, 'enchantments');
+  if (collect(component)) return out;
   try {
-    if (bot?.tool?.equipForBlock != null) {
-      await bot.tool.equipForBlock(block, { requireHarvest: true });
-      if (harvestVerdict(bot, block) === 'yes') return;
+    collect(item?.enchants);
+  } catch {
+    // 旧 getter 在未知注册表下会抛：按读不到处理，不猜附魔。
+  }
+  return out;
+}
+
+/** 主手附魔 + 头盔附魔（水下速掘 aqua_affinity 影响采掘速度，mineflayer 同口径）。 */
+function digEnchantments(bot: any, item: any): Array<{ name: string; lvl: number }> {
+  const out = itemDigEnchantments(bot, item);
+  try {
+    const slot = typeof bot?.getEquipmentDestSlot === 'function' ? bot.getEquipmentDestSlot('head') : undefined;
+    if (typeof slot === 'number' && Number.isInteger(slot)) {
+      const head = bot?.inventory?.slots?.[slot] ?? null;
+      if (head != null && head !== item) out.push(...itemDigEnchantments(bot, head));
     }
   } catch {
-    // 换不上继续走下面的手工兜底。
+    // 读不到头盔不影响主手附魔。
   }
+  return out;
+}
+
+/**
+ * 方块真实的工具材质表名。
+ *
+ * 1.21.4 的 minecraft-data 对需要工具等级的方块（铁矿、黑曜石等）把 material 记成
+ * `incorrect_for_*`——它只表达“这些等级的工具不正确”，表里倍率恒为 1，并不告诉
+ * 我们方块属于哪类工具（镐/斧/铲）。真实工具类别可以从方块自带的 harvestTools 与
+ * 注册表的 `mineable/<类别>` 倍率表推导：能收获它的工具共同落在哪张 mineable 表，
+ * 哪张就是它的类别。无 harvestTools 或无法唯一确定时不猜，保留原材质名。
+ */
+function blockToolMaterial(block: any, registry: any): string | null {
+  const raw = typeof block?.material === 'string' && block.material !== '' ? block.material : null;
+  if (raw == null) return null;
+  if (!raw.startsWith('incorrect_for_')) return raw;
+  const materials = registry?.materials;
+  if (materials == null || typeof materials !== 'object') return raw;
+  const harvestTools = block?.harvestTools;
+  if (harvestTools == null || typeof harvestTools !== 'object') return raw;
+  const ids = Object.keys(harvestTools).filter((id) => Boolean(harvestTools[id]));
+  if (ids.length === 0) return raw;
+  let best: string | null = null;
+  let bestHits = 0;
+  let tied = false;
+  for (const [key, table] of Object.entries(materials as Record<string, unknown>)) {
+    if (!key.startsWith('mineable/') || table == null || typeof table !== 'object') continue;
+    const record = table as Record<string, unknown>;
+    const hits = ids.filter((id) => {
+      const value = Number(record[id] ?? record[String(id)]);
+      return Number.isFinite(value) && value > 1;
+    }).length;
+    if (hits > bestHits) {
+      best = key;
+      bestHits = hits;
+      tied = false;
+    } else if (hits > 0 && hits === bestHits) {
+      tied = true;
+    }
+  }
+  return best != null && !tied ? best : raw;
+}
+
+/** 采掘时刻的真实环境状态：眼睛是否在水里、是否离地、药水效果（mineflayer 同口径）。 */
+function digEnvironment(bot: any): {
+  inWater: boolean;
+  notOnGround: boolean;
+  effects: Record<string, unknown>;
+} {
+  let inWater = false;
   try {
-    const harvest = block?.harvestTools;
-    if (harvest == null || typeof harvest !== 'object') return;
-    const ids = new Set<number>(Object.keys(harvest).map(Number));
-    const item = inventoryItems(bot).find((entry: any) => ids.has(Number(entry.type)));
-    if (item != null && bot.heldItem?.name !== item.name) await bot.equip(item, 'hand');
+    let eyeBlock: any = null;
+    if (typeof bot?._getBlockAtEyeLevel === 'function') {
+      eyeBlock = bot._getBlockAtEyeLevel();
+    } else {
+      const pos = bot?.entity?.position;
+      const eyeHeight = Number(bot?.entity?.eyeHeight);
+      if (pos != null && Number.isFinite(eyeHeight) && typeof bot.blockAt === 'function') {
+        eyeBlock = bot.blockAt(new Vec3(pos.x, pos.y + eyeHeight, pos.z));
+      }
+    }
+    const eyeName = stripNamespace(eyeBlock?.name);
+    inWater = eyeName === 'water' || eyeName === 'flowing_water';
   } catch {
-    // 没工具就交给调用方按 planDig 报错。
+    inWater = false;
+  }
+  const notOnGround = bot?.entity?.onGround === false;
+  const rawEffects = bot?.entity?.effects;
+  const effects = rawEffects != null && typeof rawEffects === 'object' ? (rawEffects as Record<string, unknown>) : {};
+  return { inWater, notOnGround, effects };
+}
+
+/**
+ * 工具对这块方块的采掘速度分（越高越快）：优先方块真实 digTime——把真实附魔（效率/
+ * 水下速掘）、药水效果、水下与落地状态一起传入，并用推导出的真实工具类别修正
+ * `incorrect_for_*` 材质；没有 digTime 时才查注册表材料倍率。读不到返回 null。
+ */
+function toolMiningSpeed(bot: any, block: any, item: any): number | null {
+  const registry = bot?.registry;
+  const material = blockToolMaterial(block, registry);
+  if (typeof block?.digTime === 'function') {
+    try {
+      const view =
+        material != null && material !== block.material ? Object.assign(Object.create(block), { material }) : block;
+      const env = digEnvironment(bot);
+      const enchants = digEnchantments(bot, item);
+      const ms = Number(view.digTime(item?.type ?? null, false, env.inWater, env.notOnGround, enchants, env.effects));
+      if (Number.isFinite(ms)) return -ms; // 耗时越短效率越高
+      if (ms === Infinity) return null; // 无法破坏：不拿来比较
+    } catch {
+      // digTime 抛错：继续查注册表材料倍率。
+    }
+  }
+  const table = material == null ? null : registry?.materials?.[material];
+  if (table != null && typeof table === 'object') {
+    const id = Number(item?.type);
+    if (Number.isFinite(id)) {
+      const multiplier = Number(
+        (table as Record<string, unknown>)[id] ?? (table as Record<string, unknown>)[String(id)],
+      );
+      if (Number.isFinite(multiplier) && multiplier > 0) return multiplier;
+    }
+    return 1; // 倍率表存在但该物品没有加成：真实倍率为 1，不是未知
+  }
+  return null;
+}
+
+/** 候选是否就是当前手里的那件（同一引用/槽位；槽位都读不到时才按同名同类型视为同一件）。 */
+function isHeldItem(bot: any, item: any): boolean {
+  const held = bot?.heldItem;
+  if (held == null || item == null) return false;
+  if (held === item) return true;
+  if (held.slot != null || item.slot != null) {
+    return held.slot != null && item.slot != null && held.slot === item.slot;
+  }
+  return normalizeItemName(held.name) === normalizeItemName(item.name) && held.type === item.type;
+}
+
+interface HarvestToolResult {
+  /** 尝试装备的物品名（失败时用于回执）。 */
+  attempted?: string;
+  /** 装备失败的真实原因；调用方必须如实报告，不得吞掉。 */
+  equipError?: string;
+}
+
+/**
+ * 先换上能收获它的工具（自写工具选择，不依赖第三方工具/采集插件）。
+ *
+ * 旧项目里 `mineBlock` 最致命的坑就是裸 `bot.dig`：手上拿着剑/泥土挖铁矿，
+ * 服务器不给掉落，模型却以为挖到了。这里以“当前手持（或空手）能否收获 + 真实
+ * 挖掘速度”为基线，从背包筛出 canHarvest 确认能收获的候选，只在以下情况切换：
+ * - 当前已能收获：候选速度必须严格更快（速度读不到不换，同速也不按剩余耐久乱换）；
+ * - 当前不能收获：候选必须能收获，速度已知者优先（读不到数据时不换）。
+ * 速度来自方块真实 digTime（含附魔/药水/水下/落地状态与修正后的真实工具类别）；
+ * 装备失败把原因带回给调用方，由 planDig 如实报告，不再吞掉。
+ */
+async function ensureHarvestTool(bot: any, block: any): Promise<HarvestToolResult> {
+  if (bot?.game?.gameMode === 'creative') return {};
+  let bestItem: any = null;
+  let bestName = '';
+  let bestSpeed: number | null = null;
+  try {
+    const held = bot?.heldItem ?? null;
+    const currentVerdict = harvestVerdictForItem(block, held);
+    const currentSpeed = toolMiningSpeed(bot, block, held);
+    for (const item of inventoryItems(bot)) {
+      if (item == null || isHeldItem(bot, item)) continue;
+      if (harvestVerdictForItem(block, item) !== 'yes') continue;
+      const speed = toolMiningSpeed(bot, block, item);
+      if (currentVerdict === 'yes') {
+        if (currentSpeed == null || speed == null || speed <= currentSpeed) continue;
+      } else if (speed == null && bestSpeed != null) {
+        continue;
+      }
+      if (bestItem == null || (speed != null && (bestSpeed == null || speed > bestSpeed))) {
+        bestItem = item;
+        bestName = normalizeItemName(item?.name);
+        bestSpeed = speed;
+      }
+    }
+  } catch {
+    // 读取候选/速度数据失败：不乱换，交给 planDig 按当前真实数据判定。
+    return {};
+  }
+  if (bestItem == null) return {};
+  try {
+    await bot.equip(bestItem, 'hand');
+    return { attempted: bestName === '' ? undefined : bestName };
+  } catch (error: unknown) {
+    return {
+      attempted: bestName === '' ? undefined : bestName,
+      equipError: errorText(error),
+    };
   }
 }
 
@@ -819,9 +1042,24 @@ function nearbyPlaceableSpots(bot: any, center: { x: number; y: number; z: numbe
 }
 
 /** 挖之前裁决：force=false 时必须能拿到掉落；force=true 只求挖开。 */
-function planDig(bot: any, block: any, force: boolean): { ok: boolean; note: string } {
+function planDig(bot: any, block: any, force: boolean, tool?: HarvestToolResult): { ok: boolean; note: string } {
   if (force || bot?.game?.gameMode === 'creative') return { ok: true, note: '' };
   const verdict = harvestVerdict(bot, block);
+  const heldName = bot?.heldItem?.name ?? '空手';
+  if (tool?.equipError != null) {
+    const attempted = tool.attempted ?? '收获工具';
+    const heldText = heldName === '空手' ? '空手' : ` ${heldName}`;
+    const why =
+      verdict === 'yes'
+        ? `当前${heldText}也能收获 ${block.name}，但未换上更快的工具`
+        : verdict === 'unknown'
+          ? `当前${heldText}的收获判定数据也不足`
+          : `当前${heldText}不能收获 ${block.name}`;
+    return {
+      ok: false,
+      note: `尝试装备 ${attempted} 失败：${tool.equipError}；${why}，未挖掘。用 force:true 只求挖开（无掉落），或排查装备失败原因后再试。`,
+    };
+  }
   if (verdict === 'yes') return { ok: true, note: '' };
   if (verdict === 'unknown') {
     return {
@@ -831,7 +1069,7 @@ function planDig(bot: any, block: any, force: boolean): { ok: boolean; note: str
   }
   return {
     ok: false,
-    note: `手上没有能收获 ${block.name} 的工具（当前是 ${bot?.heldItem?.name ?? '空手'}；背包已自动搜索并尝试装备，没有可用的收获工具）；用 force:true 只求挖开（无掉落），或先合成能收获的工具。`,
+    note: `手上没有能收获 ${block.name} 的工具（当前是 ${heldName}；背包已自动搜索并尝试装备，没有可用的收获工具）；用 force:true 只求挖开（无掉落），或先合成能收获的工具。`,
   };
 }
 
@@ -1028,10 +1266,7 @@ async function walkBackToFurnace(bot: any, at: BlockPos, context: ActionContext)
   const nav = navigatorFor(bot);
   if (!nav.available) return '回不到熔炉：没有寻路';
   try {
-    await nav.goto(new goals.GoalNear(at.x, at.y, at.z, 2), context, {
-      timeoutMs: 15_000,
-      timeoutText: '走回熔炉超时',
-    });
+    await nav.goto(navTargets.near(at.x, at.y, at.z, 2), context, {});
   } catch (error: unknown) {
     if (context.signal.aborted) return '回熔炉被中断了';
     return `回不到熔炉：${errorText(error)}`;
@@ -1174,7 +1409,7 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
   const observations = deps.observations ?? new ObservationStore();
   const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const timeoutSeconds = Math.round(timeoutMs / 1000);
-  /** 寻路收口：所有 goto/stop/Movements 都走它，不直接碰 bot.pathfinder。 */
+  /** 寻路收口：所有 goto/stop 都走 Navigator，不直接碰底层寻路库。 */
   const nav = navigatorFor(bot);
   const trackerOptions = deps.threatTracker == null ? {} : { threatTracker: deps.threatTracker };
   /**
@@ -1224,15 +1459,16 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     const remaining = Math.max(0, want - prior);
     if (remaining === 0) return `收集 ${name}：已经够了（${prior}/${want}）`;
     let loadedScanComplete = true;
-    let targets: any[];
-    if (loadedScope) {
-      const scan = scanLoadedBlocks(bot, name, remaining);
-      loadedScanComplete = scan.known;
-      targets = scan.blocks;
-    } else {
-      targets = nearestBlocks(bot, name, remaining, radius);
-    }
-    const scanIncompleteNote = loadedScope && !loadedScanComplete ? '；已加载区块扫描不完整，结果可能不全' : '';
+    const scanTargets = (count: number): any[] => {
+      if (loadedScope) {
+        const scan = scanLoadedBlocks(bot, name, count);
+        if (!scan.known) loadedScanComplete = false;
+        return scan.blocks;
+      }
+      return nearestBlocks(bot, name, count, radius);
+    };
+    const scanNote = (): string => (loadedScope && !loadedScanComplete ? '；已加载区块扫描不完整，结果可能不全' : '');
+    const targets = scanTargets(remaining);
     if (targets.length === 0) {
       if (loadedScope && !loadedScanComplete) {
         return prior > 0
@@ -1246,25 +1482,79 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
           : `附近 ${radius} 格内没找到 ${name}（只扫描已加载区块）`;
     }
 
-    // **不把寻路+挖矿+捡起全交给 collectblock 插件**：真机上插件对“石头”
-    // 目标会把 pathfinder 拖成内存炸弹（1GB/20 秒，进程 OOM 退出）。这里
-    // 自己走：通常步行靠近 → 换收获工具 → dig → 捡；每一步都有超时/取消。
+    // 收集自己走每一步：通常步行靠近 → 换收获工具 → dig → 捡；
+    // 不把寻路+挖矿+捡起交给不透明的第三方采集流程，每一步都有取消与如实失败。
 
     // 挖不动的（液体/基岩等）直接跳过——这是方块自身的事实，与位置无关。
     // 液体风险不在扫描时判：那时人还没就位，远处判水流会漏放危险目标；
     // 全拒又把“先挪走”抛给模型。判定放在循环内挖前一刻（见下）。
-    const diggableTargets = targets.filter((target: any) => {
-      const block = bot.blockAt(target.position);
-      return block != null && digRefusal(block) == null;
-    });
-    if (diggableTargets.length < targets.length) {
+    const targetPosKey = (pos: any): string | null => {
+      const x = Number(pos?.x);
+      const y = Number(pos?.y);
+      const z = Number(pos?.z);
+      if (![x, y, z].every(Number.isFinite)) return null;
+      return `${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+    };
+    const seenTargets = new Set<string>();
+    const classifyTargets = (raw: readonly any[]): { diggable: any[]; refused: number; total: number } => {
+      const diggable: any[] = [];
+      let refused = 0;
+      let total = 0;
+      for (const target of raw) {
+        total += 1;
+        const key = targetPosKey(target?.position);
+        if (key != null) seenTargets.add(key);
+        const block = target?.position == null ? null : bot.blockAt(target.position);
+        if (block != null && digRefusal(block) == null) diggable.push(target);
+        else refused += 1;
+      }
+      return { diggable, refused, total };
+    };
+    const initial = classifyTargets(targets);
+    if (initial.refused > 0) {
       noteGuard(
         'dig-refusal',
-        `collectBlock ${name}：${targets.length - diggableTargets.length}/${targets.length} 个目标挖不动（液体/不可破坏）`,
+        `collectBlock ${name}：${initial.refused}/${initial.total} 个目标挖不动（液体/不可破坏）`,
       );
     }
-    if (diggableTargets.length === 0) {
-      return `收集 ${name}：找到的 ${targets.length} 个目标都挖不动（液体/不可破坏）${scanIncompleteNote}`;
+    const queue: any[] = [...initial.diggable];
+    let totalFound = initial.total;
+    let foundAnyDiggable = queue.length > 0;
+    // 候选耗尽且仍 want 未满时继续往外补扫同类方块：按已看过的位置去重，
+    // 每次只取比上次更远的未看过目标；扫描无新目标即停止，不会无限重扫同一批。
+    const rescan = (needNew: number): number => {
+      let raw: any[];
+      if (loadedScope) {
+        const scan = scanLoadedBlocks(bot, name, seenTargets.size + Math.max(1, needNew));
+        if (!scan.known) loadedScanComplete = false;
+        raw = scan.blocks;
+      } else {
+        raw = nearestBlocks(bot, name, seenTargets.size + Math.max(1, needNew), radius);
+      }
+      const fresh: any[] = [];
+      for (const target of raw) {
+        const key = targetPosKey(target?.position);
+        if (key == null || seenTargets.has(key)) continue;
+        seenTargets.add(key);
+        fresh.push(target);
+      }
+      if (fresh.length === 0) return 0;
+      const batch = classifyTargets(fresh);
+      totalFound += batch.total;
+      if (batch.refused > 0) {
+        noteGuard('dig-refusal', `collectBlock ${name}：${batch.refused}/${batch.total} 个目标挖不动（液体/不可破坏）`);
+      }
+      if (batch.diggable.length > 0) foundAnyDiggable = true;
+      queue.push(...batch.diggable);
+      return fresh.length;
+    };
+    if (!foundAnyDiggable) {
+      while (queue.length === 0 && !context.signal.aborted && rescan(Math.max(1, want - prior)) > 0) {
+        // 近处目标都挖不动时继续补扫更远的目标，直到找到可挖目标或没有新目标。
+      }
+      if (queue.length === 0) {
+        return `收集 ${name}：找到的 ${totalFound} 个目标都挖不动（液体/不可破坏）${scanNote()}`;
+      }
     }
     let skipped = 0;
     let unreachable = 0;
@@ -1272,89 +1562,89 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
     let pathUnavailable: string | null = null;
     const dropNames = blockDropNames(bot, name);
     if (dropNames == null) {
-      return `收集 ${name}：读不到或无法确认 ${name} 的掉落物数据，无法按实际掉落计数；未开始收集${prior > 0 ? `（已有进度 ${prior}/${want}）` : ''}${scanIncompleteNote}。`;
+      return `收集 ${name}：读不到或无法确认 ${name} 的掉落物数据，无法按实际掉落计数；未开始收集${prior > 0 ? `（已有进度 ${prior}/${want}）` : ''}${scanNote()}。`;
     }
     const countDrops = (): number => dropNames.reduce((sum, drop) => sum + countInventory(bot, drop), 0);
     const before = countDrops();
     let got = prior;
-    nav.ensureMovements();
     try {
-      await bounded(
-        (async () => {
-          for (const target of diggableTargets) {
-            if (context.signal.aborted || got >= want) break;
-            const block = bot.blockAt(target.position);
-            if (block == null || block.name === 'air') continue;
-            try {
-              await nav.goto(
-                new goals.GoalNear(target.position.x, target.position.y, target.position.z, 1.5),
-                context,
-                { timeoutMs: 30_000, timeoutText: `走向 ${name} 超过 30 秒` },
-              );
-            } catch (error: unknown) {
-              if (context.signal.aborted) throw new Error('aborted');
-              const failure = classifyGotoFailure(nav, error);
-              if (failure === 'unavailable') {
-                pathUnavailable = errorText(error);
-                break;
-              }
-              if (failure === 'unreachable') unreachable += 1;
-              else gotoFailures.push(errorText(error));
-              continue; // 够不着/失败就换下一个目标
-            }
-            // 挖前一刻、人已就位：按当前真实位置判液体。会流到身上就当场
-            // 避开这个目标换下一个——工具自己消化，不把“先挪走”抛给模型。
-            const risk = digLiquidRisk(bot, target.position);
-            if (risk != null) {
-              skipped += 1;
-              const { what, target: where } = liquidRiskLabels(risk);
-              noteGuard(
-                'dig-liquid',
-                `collectBlock ${name} 目标 (${target.position.x},${target.position.y},${target.position.z})：挖开之后${what}会流到${where}`,
-              );
-              continue;
-            }
-            await ensureHarvestTool(bot, block);
-            const plan = planDig(bot, block, false);
-            if (!plan.ok) throw new Error(plan.note);
-            try {
-              clearStuckPathfinderMining(bot);
-              await bounded(
-                bot.dig(block),
-                context,
-                () => bot.stopDigging?.(),
-                timeoutMs,
-                `挖 ${name} 超过 ${timeoutSeconds} 秒`,
-              );
-            } catch {
-              if (context.signal.aborted) throw new Error('aborted');
-              continue;
-            }
-            // 每挖一块后局部拾取：调用方显式策略（原局部拾取既有行为，不依赖 pickupDrops 核心默认值）。
-            await pickup(context, {
-              radius: 6,
-              budgetMs: 2_000,
-              maxItems: 8,
-              range: 0.8,
-              waitMs: 800,
-              gotoTimeoutMs: 8_000,
-            });
-            got = Math.max(got, prior + (countDrops() - before));
-            context.checkpoint({ got });
+      for (;;) {
+        if (context.signal.aborted || got >= want) break;
+        if (queue.length === 0) {
+          if (pathUnavailable != null) break;
+          const added = rescan(Math.max(1, want - got));
+          if (added === 0) break;
+          if (queue.length === 0) continue; // 新扫到的也都挖不动，继续往外补扫
+        }
+        const target = queue.shift();
+        if (target == null) break;
+        const block = bot.blockAt(target.position);
+        if (block == null || block.name === 'air') continue;
+        if (digRefusal(block) != null) continue;
+        try {
+          await nav.goto(navTargets.near(target.position.x, target.position.y, target.position.z, 1.5), context, {});
+        } catch (error: unknown) {
+          if (context.signal.aborted || isAbortedError(error)) {
+            throw new Error('aborted');
           }
-        })(),
-        context,
-        () => {
-          bot.collectBlock?.cancelTask?.();
-          nav.stop();
-          bot.stopDigging?.();
-        },
-        6 * 60_000,
-        `收集 ${name} 超过 6 分钟`,
-      );
+          if (isHealthDrop(error)) throw error;
+          const failure = classifyGotoFailure(nav, error);
+          if (failure === 'unavailable') {
+            pathUnavailable = errorText(error);
+            break;
+          }
+          if (failure === 'unreachable') unreachable += 1;
+          else gotoFailures.push(errorText(error));
+          continue; // 够不着/失败就换下一个目标
+        }
+        if (context.signal.aborted) throw new Error('aborted');
+        // 挖前一刻、人已就位：按当前真实位置判液体。会流到身上就当场
+        // 避开这个目标换下一个——工具自己消化，不把“先挪走”抛给模型。
+        const risk = digLiquidRisk(bot, target.position);
+        if (risk != null) {
+          skipped += 1;
+          const { what, target: where } = liquidRiskLabels(risk);
+          noteGuard(
+            'dig-liquid',
+            `collectBlock ${name} 目标 (${target.position.x},${target.position.y},${target.position.z})：挖开之后${what}会流到${where}`,
+          );
+          continue;
+        }
+        const tool = await ensureHarvestTool(bot, block);
+        const plan = planDig(bot, block, false, tool);
+        if (!plan.ok) throw new Error(plan.note);
+        try {
+          await bounded(
+            bot.dig(block),
+            context,
+            () => bot.stopDigging?.(),
+            timeoutMs,
+            `挖 ${name} 超过 ${timeoutSeconds} 秒`,
+          );
+        } catch {
+          if (context.signal.aborted) throw new Error('aborted');
+          continue;
+        }
+        // 每挖一块后局部拾取：调用方显式策略（原局部拾取既有行为，不依赖 pickupDrops 核心默认值）。
+        await pickup(context, {
+          radius: 6,
+          budgetMs: 2_000,
+          maxItems: 8,
+          range: 0.8,
+          waitMs: 800,
+          gotoTimeoutMs: 8_000,
+        });
+        got = Math.max(got, prior + (countDrops() - before));
+        context.checkpoint({ got });
+      }
     } catch (error: unknown) {
-      if (context.signal.aborted) return `收集 ${name} 被打断（进度 ${got}/${want} 已上报）${scanIncompleteNote}`;
-      return `收集 ${name} 失败：${errorText(error)}（进度 ${got}/${want}）${scanIncompleteNote}`;
+      if (context.signal.aborted || isAbortedError(error)) {
+        return `收集 ${name} 被打断（进度 ${got}/${want} 已上报）${scanNote()}`;
+      }
+      return `收集 ${name} 失败：${errorText(error)}（进度 ${got}/${want}）${scanNote()}`;
+    }
+    if (context.signal.aborted) {
+      return `收集 ${name} 被打断（进度 ${got}/${want} 已上报）${scanNote()}`;
     }
     const finalGot = Math.max(got, prior + (countDrops() - before));
     if (finalGot !== got) context.checkpoint({ got: finalGot });
@@ -1367,6 +1657,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       waitMs: 800,
       gotoTimeoutMs: 8_000,
     });
+    if (context.signal.aborted) {
+      return `收集 ${name} 被打断（进度 ${got}/${want} 已上报）${scanNote()}`;
+    }
     const gained = Math.max(0, finalGot - prior);
     const unavailableText = pathUnavailableNote(pathUnavailable);
     const notes = [
@@ -2115,190 +2408,71 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
   }
   const prims: Record<string, Primitive> = {
     goTo: async (args, context) => {
-      const x = Number(args.x);
-      const y = Number(args.y);
-      const z = Number(args.z);
-      // 最终目的地永远不能在液体里（不管人现在是否在水里）。分段/下潜的内部中转点
-      // 走显式 allowLiquidWaypoint 放行，不把这个判定作用到中转点上。
-      if (typeof bot.blockAt === 'function' && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(z)) {
-        for (const yy of [Math.floor(y), Math.floor(y) + 1]) {
-          const block = bot.blockAt(new Vec3(x, yy, z), false);
-          if (liquidKind(block) != null) {
-            noteGuard('goto-liquid', `寻路目标 (${x}, ${yy}, ${z}) 是液体，不主动进水/岩浆`);
-            return `没走到 (${x},${y},${z})：拒绝寻路：目标 (${x}, ${yy}, ${z}) 是液体，不主动进水/岩浆`;
-          }
-        }
+      const x = finiteCoordinateArg(args.x);
+      const y = finiteCoordinateArg(args.y);
+      const z = finiteCoordinateArg(args.z);
+      if (x == null || y == null || z == null) {
+        return `没走到 (${String(args.x)},${String(args.y)},${String(args.z)})：目标坐标必须是有限数字`;
       }
-      nav.ensureMovements();
-      const start = bot.entity.position;
-      const startText = `(${Math.floor(start.x)},${Math.floor(start.y)},${Math.floor(start.z)})`;
-      let targetX = x;
-      let targetZ = z;
-      // 地下/洞穴里挖出来可能比普通走路慢很多；GoTo 是核心工具，给足预算。
-      const goToTimeoutMs = Math.max(timeoutMs, 240_000);
-      // 深目标（比如从地表下到 y=-59）A* 搜索量很大：20 秒 thinkTimeout 会超时，
-      // 而 mineflayer-pathfinder 的 goto() 在"空路径"时是**静默 resolve**（不报错），
-      // 表现为"走两步就说到不了"。深目标的每次 goto 都把搜索预算抬到 60 秒
-      // （nav.goto 的 thinkTimeoutMs，结束自动还原）。
-      // 只有"向下很远"才套用下潜逻辑（找干柱子、竖直下挖、放大 A* 预算）；
-      // 向上很远是爬升，复用普通分段推进即可，否则 1e9 的单段搜索会静默 NoPath。
-      const dy = y - start.y;
-      const deepTarget = dy < -24;
-      // 深目标：下潜前先确认"往下这段"没有地下水，有就换到附近的干柱子再挖。
-      // 等真挖到水里再换就晚了（会被淹进洞穴里出不来）。
-      if (deepTarget) {
-        const dry = findDryColumn(bot, bot.entity.position, y);
-        if (dry != null) {
-          targetX = dry.x;
-          targetZ = dry.z;
-        }
-      }
-      const deadline = Date.now() + goToTimeoutMs;
-      // 长距离分段，避免一次 A* 搜索超时（类似 Baritone 的分段推进）。
-      // 深目标不分段：分段目标会落在实心岩层里，A* 经常直接判"无路"（静默 resolve），
-      // 反而不如一次搜到最终点；代价是预算要给足。
-      let segment = deepTarget ? 1e9 : 24;
-      let lastError = '';
-      let stalls = 0;
-      let startHealth = readHealth(bot);
-      let healthDropped = false;
-      const healthTimer = setInterval(() => {
-        const health = readHealth(bot);
-        if (health == null) return;
-        if (startHealth == null) {
-          // 起始血量读不到：等第一次读到再作为基线，不拿满血 20 当起点。
-          startHealth = health;
-          return;
-        }
-        // 单次小磕碰（≤2 点）不中止：深目标要挖很久，血量包偶尔也会抖一下；
-        // 累计掉 3 点以上才认为危险，避免"20 → 20"这种假中止。
-        if (health <= startHealth - 3) {
-          healthDropped = true;
-          try {
-            nav.stop();
-            bot.stopDigging?.();
-          } catch {
-            // 停手失败也继续退出，不能继续掉血。
-          }
-        }
-      }, 100);
-      const stopForHealth = (): boolean => healthDropped;
-
-      const cleanupDeep = (): void => {
-        clearInterval(healthTimer);
-      };
-
-      // 深目标：先走到目标 x/z（当前高度），再竖直逐格下挖；遇水/岩浆就横挪再试。
-      if (deepTarget && !context.signal.aborted) {
-        let lastFailure = '';
-        for (let attempt = 0; attempt < 4; attempt += 1) {
-          if (context.signal.aborted) break;
-          const here = bot.entity.position;
-          if (Math.hypot(here.x - targetX, here.z - targetZ) > 3) {
-            try {
-              await nav.goto(new goals.GoalNear(targetX, Math.round(here.y), targetZ, 2), context, {
-                timeoutMs: 45_000,
-                timeoutText: '走到目标上方超时',
-                thinkTimeoutMs: 60_000,
-                allowLiquidWaypoint: true,
-              });
-            } catch (error: unknown) {
-              if (context.signal.aborted) throw error;
-              lastFailure = errorText(error);
-            }
-            continue;
-          }
-          const result = await descendShaft(bot, context, y, Math.min(goToTimeoutMs, 420_000));
-          const now = bot.entity.position;
-          if (result.ok || now.y <= y + 1.5) {
-            cleanupDeep();
-            return `从 ${startText} 到了 (${Math.floor(now.x)},${Math.floor(now.y)},${Math.floor(now.z)})，目标是 (${Math.floor(now.x)},${y},${Math.floor(now.z)})`;
-          }
-          if (context.signal.aborted) break;
-          lastFailure = result.message;
-          targetX = Math.floor(now.x) + (attempt % 2 === 0 ? 8 : -8);
-          targetZ = Math.floor(now.z) + (attempt % 2 === 0 ? 8 : -8);
-        }
-        cleanupDeep();
-        return `没走到 (${x},${y},${z})：${lastFailure === '' ? '往下挖没有成功' : `往下挖遇到 ${lastFailure}`}；换了 4 处位置都不行。`;
-      }
-
-      const distTo = (position: { x: number; y: number; z: number }): number =>
-        Math.hypot(position.x - targetX, position.y - y, position.z - targetZ);
-
+      const targetText = `(${x},${y},${z})`;
+      const startPos = finitePosition(bot.entity?.position);
+      const startText =
+        startPos == null ? null : `(${Math.floor(startPos.x)},${Math.floor(startPos.y)},${Math.floor(startPos.z)})`;
+      let failure: unknown = null;
       try {
-        while (!context.signal.aborted && Date.now() < deadline) {
-          const current = bot.entity.position;
-          const remaining = distTo(current);
-          if (remaining <= 1.5) break;
-          if (segment < 2) break;
-          if (stopForHealth()) break;
-
-          const step = Math.min(segment, remaining);
-          const fraction = step / remaining;
-          const finalSegment = remaining <= segment;
-          const target = finalSegment
-            ? { x: targetX, y, z: targetZ }
-            : {
-                x: Math.floor(current.x + (targetX - current.x) * fraction),
-                y: Math.floor(current.y + (y - current.y) * fraction),
-                z: Math.floor(current.z + (targetZ - current.z) * fraction),
-              };
-          const budget = Math.max(500, Math.min(deepTarget ? 420_000 : 60_000, deadline - Date.now()));
-          try {
-            await nav.goto(new goals.GoalNear(target.x, target.y, target.z, 1), context, {
-              timeoutMs: budget,
-              timeoutText: `分段寻路 ${Math.round(budget / 1000)} 秒还没到`,
-              allowLiquidWaypoint: !finalSegment,
-            });
-            // 分段成功但实际没靠近（卡住/被挡）：缩小分段再试。
-            if (distTo(bot.entity.position) >= remaining - 0.5) {
-              stalls += 1;
-              segment = Math.max(2, Math.floor(segment / 2));
-              if (stalls >= 4) break;
-            } else {
-              stalls = 0;
-            }
-          } catch (error: unknown) {
-            if (context.signal.aborted) throw error;
-            if (healthDropped) break;
-            lastError = errorText(error);
-            // 目标本身就是最终点且失败：没有更多分段可试。
-            if (remaining <= segment) break;
-            // 长距离分段失败：缩小段长再试。
-            stalls += 1;
-            segment = Math.max(2, Math.floor(segment / 2));
-            if (stalls >= 4) break;
-          }
-        }
+        // 万能可达交给 Navigator/baritone 统一负责（挖/垫/搭桥/过河与持续重规划）；
+        // 不传 timeoutMs：不设业务超时，只靠 context.signal、NoPath、掉血中止收口。
+        // 液体目标守卫在 Navigator 入口统一执行（goto-liquid 观测也由它记录）。
+        await nav.goto(navTargets.near(x, y, z, 1), context, {});
       } catch (error: unknown) {
-        return context.signal.aborted
-          ? `去 (${targetX},${y},${targetZ}) 的路上被打断了`
-          : `没走到 (${targetX},${y},${targetZ})：${errorText(error)}`;
-      } finally {
-        clearInterval(healthTimer);
+        if (context.signal.aborted || isAbortedError(error)) {
+          return `去 ${targetText} 的路上被打断了`;
+        }
+        if (isHealthDrop(error)) {
+          const startHealth = (error as Error & { start?: unknown }).start;
+          const nowHealth = (error as Error & { now?: unknown }).now;
+          const healthValue = (value: unknown): string => {
+            if (typeof value !== 'number' || !Number.isFinite(value)) return '?';
+            return Number.isInteger(value) ? String(value) : String(Math.round(value * 10) / 10);
+          };
+          return `中止 goTo：去 ${targetText} 的路上掉血了（${healthValue(startHealth)} → ${healthValue(nowHealth)}），已停手，不再继续走。`;
+        }
+        failure = error;
       }
 
-      const currentHealth = readHealth(bot);
-      if (healthDropped || (startHealth != null && currentHealth != null && currentHealth < startHealth - 1)) {
-        const nowText = currentHealth == null ? '?' : String(Math.round(currentHealth));
-        return `中止 goTo：去 (${targetX},${y},${targetZ}) 的路上掉血了（${startHealth ?? '?'} → ${nowText}），已停手，不再继续走。`;
+      const nowPos = finitePosition(bot.entity?.position);
+      // Navigator 的 goto 成功 resolve 就是到达的权威判定（GoalNear 按脚格整数距离判定，
+      // 不能用玩家连续坐标到目标方块角 (x,y,z) 的原始欧氏距离二次否定成功）。
+      if (failure == null) {
+        if (nowPos == null) {
+          return `寻路已成功到达 ${targetText} 附近，但读不到当前位置，无法确认所在格`;
+        }
+        const nowText = `(${Math.floor(nowPos.x)},${Math.floor(nowPos.y)},${Math.floor(nowPos.z)})`;
+        if (startText == null) return `到了 ${nowText}，目标是 ${targetText}`;
+        if (startText === nowText) return `已在目标附近：当前 ${nowText}，目标是 ${targetText}`;
+        return `从 ${startText} 到了 ${nowText}，目标是 ${targetText}`;
       }
 
-      const now = bot.entity.position;
-      const nowText = `(${Math.floor(now.x)},${Math.floor(now.y)},${Math.floor(now.z)})`;
-      const left = distTo(now);
-      const moved = Math.hypot(now.x - start.x, now.y - start.y, now.z - start.z);
-      if (left > 1.5) {
-        if (moved < 0.5) {
-          return `没走到 (${targetX},${y},${targetZ})：原地没动（位置仍是 ${nowText}），距目标还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
-        }
-        if (startText === nowText) {
-          return `没走到 (${targetX},${y},${targetZ})：仍在 ${nowText} 附近（位移 ${moved.toFixed(1)} 格），距目标还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
-        }
-        return `没走到 (${targetX},${y},${targetZ})：从 ${startText} 到 ${nowText}，还差 ${left.toFixed(1)} 格${lastError === '' ? '' : `（${lastError}）`}`;
+      if (nowPos == null) {
+        return `没走到 ${targetText}：读不到当前位置，无法确认是否到达（${errorText(failure)}）`;
       }
-      return `从 ${startText} 到了 ${nowText}，目标是 (${targetX},${y},${targetZ})`;
+      const nowText = `(${Math.floor(nowPos.x)},${Math.floor(nowPos.y)},${Math.floor(nowPos.z)})`;
+      const left = Math.hypot(nowPos.x - x, nowPos.y - y, nowPos.z - z);
+      const reason = `（${errorText(failure)}）`;
+      if (left <= 1.5) {
+        return `没走到 ${targetText}：已经到 ${nowText} 附近，但寻路没有正常完成${reason}`;
+      }
+      if (startPos == null || startText == null) {
+        return `没走到 ${targetText}：当前位置 ${nowText}，距目标还差 ${left.toFixed(1)} 格${reason}（起始位置读不到）`;
+      }
+      const moved = Math.hypot(nowPos.x - startPos.x, nowPos.y - startPos.y, nowPos.z - startPos.z);
+      if (moved < 0.5) {
+        return `没走到 ${targetText}：原地没动（位置仍是 ${nowText}），距目标还差 ${left.toFixed(1)} 格${reason}`;
+      }
+      if (startText === nowText) {
+        return `没走到 ${targetText}：仍在 ${nowText} 附近（位移 ${moved.toFixed(1)} 格），距目标还差 ${left.toFixed(1)} 格${reason}`;
+      }
+      return `没走到 ${targetText}：从 ${startText} 到 ${nowText}，还差 ${left.toFixed(1)} 格${reason}`;
     },
 
     mineBlock: async (args, context) => {
@@ -2366,13 +2540,12 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
       const force = args.force === true;
       // **先换上能收获它的工具**：裸 dig 用错工具会"挖掉但没掉落"。
-      await ensureHarvestTool(bot, block);
-      const plan = planDig(bot, block, force);
+      const tool = await ensureHarvestTool(bot, block);
+      const plan = planDig(bot, block, force, tool);
       if (!plan.ok) return plan.note;
 
       try {
         await bot.lookAt(position.offset(0.5, 0.5, 0.5), true);
-        clearStuckPathfinderMining(bot);
         await bounded(bot.dig(block), context, () => bot.stopDigging?.(), timeoutMs, `挖 ${timeoutSeconds} 秒还没挖开`);
       } catch (error: unknown) {
         if (context.signal.aborted) return `挖 ${block.name} 被中断了`;
@@ -2593,12 +2766,16 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
         const nearby = tableId == null ? null : bot.findBlock({ matching: tableId, maxDistance: 16 });
         if (nearby != null) {
           try {
-            await nav.goto(new goals.GoalNear(nearby.position.x, nearby.position.y, nearby.position.z, 2), context, {
-              timeoutMs: 20_000,
-              timeoutText: '走向工作台超时',
-            });
-          } catch {
-            // 走不到就按"没有工作台"处理。
+            await nav.goto(navTargets.near(nearby.position.x, nearby.position.y, nearby.position.z, 2), context, {});
+          } catch (error: unknown) {
+            if (context.signal.aborted || isAbortedError(error)) return `合成 ${name} 被中断了`;
+            if (isHealthDrop(error)) {
+              return `中止合成 ${name}：${errorText(error)}，已停手，不再继续合成。`;
+            }
+            if (isNavigationUnavailable(error)) {
+              return `做不出 ${name}：${pathUnavailableNote(errorText(error)) ?? errorText(error)}（附近有工作台，但走不过去）`;
+            }
+            // 其余（含 NoPath）：走不到就按"没有工作台"处理。
           }
           if (!context.signal.aborted) table = await findCraftingTable(bot, placeTable);
         }
@@ -2731,10 +2908,9 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
 
       const targetKey = String(target.id ?? '');
       const name = target.name ?? targetKey;
-      // 寻路不可用（ensureMovements 失败且插件未就绪）：明确拒绝攻击，
-      // 不退回 pathfinder 默认自由度配置（会乱挖乱放）。
-      if (!nav.ensureMovements() && !nav.available) {
-        return `${lockedText}；寻路不可用：Movements 初始化失败，不能使用默认寻路配置`;
+      // 寻路未就绪/粘滞失败：明确拒绝攻击，不退回宽松默认配置。
+      if (!nav.ensureReady()) {
+        return `${lockedText}；${navigationUnavailableReceipt(nav, bot, '不能使用默认寻路配置')}`;
       }
       if (context.signal.aborted) return `打 ${name}#${targetKey} 被打断`;
 
@@ -2753,129 +2929,294 @@ export function makePrimitives(bot: any, deps: PrimitiveDeps = {}): Record<strin
       if (context.signal.aborted) return `打 ${name}#${targetKey} 被打断`;
       combatDebug('weapon', best ?? '空手', 'held', bot.heldItem?.name ?? '空手');
 
-      // 战斗只走 mineflayer-pvp：不另造近战路径。插件不可用就如实报错。
-      const pvp = (bot as any).pvp;
       let hits = 0;
       let killed = false;
-      const onHurt = (entity: any): void => {
-        if (entity?.id === target.id) hits += 1;
+      const onHurt = (entity: any, source?: any): void => {
+        if (entity?.id !== target.id) return;
+        // mineflayer 1.20+ 的 entityHurt(entity, source) 附带伤害来源实体：有来源且不是
+        // 自己时不计入我方命中（旧/假事件不带 source 时无法区分，保留计数以免丢命中）。
+        if (source != null && source !== bot.entity && (bot.entity?.id == null || source.id !== bot.entity.id)) {
+          return;
+        }
+        hits += 1;
+        combatDebug('attack hit', 'target', `${name}#${targetKey}`, 'hits', hits);
       };
       const onDead = (entity: any): void => {
         if (entity?.id === target.id) killed = true;
       };
-      const onStarted = (): void => combatDebug('pvp startedAttacking');
-      const onAttacked = (): void => {
-        hits += 1;
-        combatDebug('pvp attackedTarget', 'tick', bot.time?.age ?? '?');
-      };
-      if (typeof (bot as any).on === 'function') {
+      const listenersAttached = typeof (bot as any).on === 'function';
+      if (listenersAttached) {
         (bot as any).on('entityHurt', onHurt);
         (bot as any).on('entityDead', onDead);
-        (bot as any).on('startedAttacking', onStarted);
-        (bot as any).on('attackedTarget', onAttacked);
       }
-      try {
-        if (pvp?.attack == null) return `${lockedText}；mineflayer-pvp 不可用，没有其他战斗路径`;
-        if (context.signal.aborted) return `打 ${name}#${targetKey} 被打断`;
-        combatDebug('pvp.attack start');
-        // pvp.attack 是异步的（会先 await 停掉上一目标）：接到 context.signal 上，
-        // 子控制器 abort 时立刻停插件并返回，而不是卡在插件启动上。
-        let pvpAttack: Promise<unknown> | null = null;
-        try {
-          pvpAttack = Promise.resolve(pvp.attack(target));
-          await abortable(pvpAttack, context, () => stopPvp(bot));
-          combatDebug('pvp.attack ok');
-        } catch (error: unknown) {
-          if (context.signal.aborted) {
-            // abort 之后插件启动若才落定，再停一次，防止它把 target/追击重新挂回。
-            if (pvpAttack != null) {
-              void pvpAttack.then(
-                () => stopPvp(bot),
-                () => stopPvp(bot),
-              );
-            }
-            return `打 ${name}#${targetKey} 被打断`;
-          }
-          combatDebug('pvp.attack threw:', errorText(error));
-          return `${lockedText}；mineflayer-pvp 启动失败：${errorText(error)}`;
-        }
 
-        const startedAt = Date.now();
-        const deadline = startedAt + 90_000;
-        let goneStreak = 0;
-        let teleports = 0;
-        let lost = false;
-        let lastTickLog = 0;
-        while (Date.now() < deadline && !context.signal.aborted) {
-          const current = (bot.entities as any)[targetKey];
-          const health = Number(current?.health);
-          if (killed || (Number.isFinite(health) && health <= 0)) {
+      let followController: AbortController | null = null;
+      let followGoalKey: string | null = null;
+      let followState: 'idle' | 'moving' | 'arrived' = 'idle';
+      let followFailure: unknown = null;
+      let blockingExplosion = false;
+      let lastTickLog = 0;
+      let nextAttackAt = 0;
+      const goalKey = (pos: { x: number; y: number; z: number }): string =>
+        `${Math.floor(pos.x)},${Math.floor(pos.y)},${Math.floor(pos.z)}`;
+
+      const cancelFollow = (): void => {
+        if (followController != null) {
+          followController.abort();
+          followController = null;
+        }
+        followGoalKey = null;
+        followState = 'idle';
+      };
+
+      const startFollow = (current: any): void => {
+        cancelFollow();
+        followFailure = null;
+        const controller = new AbortController();
+        const moveSignal = AbortSignal.any([context.signal, controller.signal]);
+        followController = controller;
+        followState = 'moving';
+        followGoalKey = goalKey(current.position);
+        const moveContext: ActionContext = { ...context, signal: moveSignal };
+        const position = current.position;
+        void nav.goto(navTargets.near(position.x, position.y, position.z, MELEE_FOLLOW_RANGE), moveContext, {}).then(
+          () => {
+            if (followController === controller) {
+              followController = null;
+              followState = 'arrived';
+              // 保留 followGoalKey：同一格到达后不重复下发目标，等目标跨格或拉远再重设。
+            }
+          },
+          (error: unknown) => {
+            if (followController === controller) {
+              followController = null;
+              followGoalKey = null;
+              followState = 'idle';
+            }
+            if (controller.signal.aborted || context.signal.aborted) return;
+            followFailure = error;
+          },
+        );
+      };
+
+      let lost = false;
+      let lostReason = '';
+      let failure: unknown = null;
+      // 攻击循环的收口：目标死亡（entityDead 或 health≤0）、目标丢失/超出视野、取消/Stop、
+      // 掉血中止（HealthDrop）、寻路失败/寻路不可用、客户端错误。目标无敌或服务端持续拒绝
+      // 伤害属于“无进展”，只由外部 Stop/取消收口——不发明隐藏时长或挥击次数上限（AGENTS.md）。
+      try {
+        while (!context.signal.aborted) {
+          if (killed) break;
+          const current = (bot.entities as any)?.[targetKey] ?? null;
+          if (current == null || current.isValid === false) {
+            lost = true;
+            lostReason = '目标已丢失（不在实体表或已失效）';
+            break;
+          }
+          const health = Number(current.health);
+          if (Number.isFinite(health) && health <= 0) {
             killed = true;
             break;
           }
-          if (current == null || current.isValid === false) {
-            goneStreak += 1;
-            // 看不到只说明目标丢出了视野/实体表，不是死亡证据：连续两轮看不到就如实报丢失。
-            // 真机击杀确认依赖 entityDead 事件；health<=0 分支只对测试桩写入的实体生命值有效。
-            if (goneStreak >= 2) {
-              lost = true;
-              break;
+          const targetPos = finitePosition(current.position);
+          const selfPos = finitePosition(bot.entity?.position);
+          if (targetPos == null || selfPos == null) {
+            lost = true;
+            lostReason = '读不到自己或目标的位置，无法确认距离';
+            break;
+          }
+          const dist = Math.hypot(selfPos.x - targetPos.x, selfPos.y - targetPos.y, selfPos.z - targetPos.z);
+          if (dist > MELEE_VIEW_DISTANCE) {
+            lost = true;
+            lostReason = `目标已丢失（跑出 ${MELEE_VIEW_DISTANCE} 格视野，距离 ${dist.toFixed(1)} 格）`;
+            break;
+          }
+
+          // 苦力怕引爆：副手有盾就停移动、看向它、举盾；metadata[16] 不再是 1 或目标消失即恢复（状态驱动）。
+          if (creeperIgnited(current) && hasOffhandShield(bot)) {
+            if (!blockingExplosion) {
+              blockingExplosion = true;
+              combatDebug('creeper ignite: blocking with shield');
+              cancelFollow();
+              nav.stop();
+              try {
+                if (typeof bot.lookAt === 'function') {
+                  await abortable(
+                    Promise.resolve(bot.lookAt(new Vec3(targetPos.x, targetPos.y + 1, targetPos.z), true)),
+                    context,
+                  );
+                }
+                bot.activateItem?.(true);
+              } catch {
+                // 举盾/看向失败不掩盖状态：下一轮仍按引爆状态等待。
+              }
             }
-          } else {
-            if (goneStreak > 0) teleports += 1;
-            goneStreak = 0;
-            const now = Date.now();
-            if (now - lastTickLog >= 1_000) {
-              lastTickLog = now;
-              const self = bot.entity.position;
-              const dist = Math.hypot(
-                self.x - current.position.x,
-                self.y - current.position.y,
-                self.z - current.position.z,
-              );
-              combatDebug(
-                'pvp tick',
-                'health',
-                Number.isFinite(health) ? health : '?',
-                'hits',
-                hits,
-                'dist',
-                dist.toFixed(2),
-                'inRange',
-                pvp.wasInRange,
-                'next',
-                pvp.timeToNextAttack,
-              );
+            await sleepOrAbort(MELEE_POLL_MS, context.signal);
+            continue;
+          }
+          if (blockingExplosion) {
+            blockingExplosion = false;
+            combatDebug('creeper ignite ended: lowering shield');
+            try {
+              bot.deactivateItem?.();
+            } catch {
+              // 放下盾失败不影响继续战斗。
             }
           }
-          await sleep(100);
+
+          // 持续跟随到实际可达的站位（≤2.5 格）再停移动原地攻击；进入 3.5 格攻击边界时
+          // 不提前停步（服务端实际攻击距离约 3.0 格，停在 3.0–3.5 会打不到）。目标跨格或
+          // 被击退变远时按真实状态重设目标；同一格移动中不每 tick 重发目标。
+          const currentKey = goalKey(targetPos);
+          if (dist <= MELEE_STOP_DISTANCE) {
+            if (followState !== 'idle' || followController != null) {
+              cancelFollow();
+              nav.stop();
+            }
+          } else {
+            const keyChanged = followGoalKey != null && followGoalKey !== currentKey;
+            const needFollow =
+              followFailure == null &&
+              (followState === 'idle' ||
+                (followState === 'moving' && keyChanged) ||
+                (followState === 'arrived' && (keyChanged || dist > MELEE_ATTACK_RANGE)));
+            if (needFollow) startFollow(current);
+          }
+          if (followFailure != null) {
+            failure = followFailure;
+            followFailure = null;
+            break;
+          }
+
+          const now = Date.now();
+          if (now - lastTickLog >= 1_000) {
+            lastTickLog = now;
+            combatDebug(
+              'attack tick',
+              'health',
+              Number.isFinite(health) ? health : '?',
+              'hits',
+              hits,
+              'dist',
+              dist.toFixed(2),
+              'nextInMs',
+              Math.max(0, nextAttackAt - now),
+            );
+          }
+
+          if (dist <= MELEE_ATTACK_RANGE && now >= nextAttackAt) {
+            // 判定在动作时刻：看向/挥击前再核对实体仍在、仍有生命、仍在攻击距离内。
+            const latest = (bot.entities as any)?.[targetKey] ?? null;
+            if (killed) break;
+            if (latest == null || latest.isValid === false) {
+              lost = true;
+              lostReason = '目标已丢失（不在实体表或已失效）';
+              break;
+            }
+            const latestHealth = Number(latest.health);
+            if (Number.isFinite(latestHealth) && latestHealth <= 0) {
+              killed = true;
+              break;
+            }
+            const latestTargetPos = finitePosition(latest.position);
+            const latestSelfPos = finitePosition(bot.entity?.position);
+            if (latestTargetPos == null || latestSelfPos == null) {
+              lost = true;
+              lostReason = '读不到自己或目标的位置，无法确认距离';
+              break;
+            }
+            const latestDist = Math.hypot(
+              latestSelfPos.x - latestTargetPos.x,
+              latestSelfPos.y - latestTargetPos.y,
+              latestSelfPos.z - latestTargetPos.z,
+            );
+            if (latestDist <= MELEE_ATTACK_RANGE) {
+              if (typeof bot.attack !== 'function') {
+                failure = new Error('客户端没有 attack 方法');
+                break;
+              }
+              const heightRaw = Number(latest.height);
+              const height = Number.isFinite(heightRaw) ? heightRaw : 0;
+              try {
+                if (typeof bot.lookAt === 'function') {
+                  await abortable(
+                    Promise.resolve(
+                      bot.lookAt(new Vec3(latestTargetPos.x, latestTargetPos.y + height, latestTargetPos.z), true),
+                    ),
+                    context,
+                  );
+                }
+                if (!context.signal.aborted) {
+                  // 正常 bot.attack 返回同步 undefined；假/真 bot 若返回永不 settle 的 Promise，
+                  // abortable 会在 Stop 时立即收口，避免攻击循环卡死。
+                  await abortable(Promise.resolve(bot.attack(latest)), context);
+                  combatDebug(
+                    'attack swing',
+                    'target',
+                    `${name}#${targetKey}`,
+                    'dist',
+                    latestDist.toFixed(2),
+                    'hits',
+                    hits,
+                  );
+                  nextAttackAt = Date.now() + meleeCooldownMs(bot);
+                }
+              } catch (error: unknown) {
+                if (context.signal.aborted || isAbortedError(error)) break;
+                failure = error;
+                break;
+              }
+            }
+          }
+          await sleepOrAbort(MELEE_POLL_MS, context.signal);
         }
-        if (context.signal.aborted) return `打 ${name}#${targetKey} 被打断`;
-        if (lost) {
-          return `${lockedText}；打 ${name}#${targetKey} 期间目标暂时看不到/已丢失，无法确认是否死亡（mineflayer-pvp，命中 ${hits} 次）。`;
-        }
-        if (!killed) return `打了 ${name}#${targetKey} 90 秒，它还活着（mineflayer-pvp，命中 ${hits} 次）`;
-        // 击杀后局部拾取：调用方显式策略（原局部拾取既有行为，不依赖 pickupDrops 核心默认值）。
-        const picked = await pickup(context, {
-          radius: 8,
-          budgetMs: 5_000,
-          maxItems: 8,
-          range: 0.8,
-          waitMs: 800,
-          gotoTimeoutMs: 8_000,
-        });
-        const teleportNote = teleports > 0 ? `（它中途瞬移了 ${teleports} 次）` : '';
-        return `${lockedText}；用 mineflayer-pvp 打死了 ${name}#${targetKey}（命中 ${hits} 次）${teleportNote}${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
       } finally {
-        if (typeof (bot as any).removeListener === 'function') {
+        cancelFollow();
+        if (blockingExplosion) {
+          blockingExplosion = false;
+          try {
+            bot.deactivateItem?.();
+          } catch {
+            // 清理阶段放下盾失败不抛出。
+          }
+        }
+        // 无论完成、失败、取消还是被抢占，先停掉追击移动再返回。
+        nav.stop();
+        if (listenersAttached && typeof (bot as any).removeListener === 'function') {
           (bot as any).removeListener('entityHurt', onHurt);
           (bot as any).removeListener('entityDead', onDead);
-          (bot as any).removeListener('startedAttacking', onStarted);
-          (bot as any).removeListener('attackedTarget', onAttacked);
         }
-        // 无论完成、超时还是被抢占，都要把 pvp 的追击/自动攻击停掉。
-        stopPvp(bot);
       }
+
+      if (context.signal.aborted) return `打 ${name}#${targetKey} 被打断`;
+      if (failure != null) {
+        if (isHealthDrop(failure)) {
+          return `${lockedText}；中止攻击：${errorText(failure)}，已停手。`;
+        }
+        const failureText = errorText(failure);
+        if (isNavigationUnavailable(failure)) {
+          return `${lockedText}；寻路不可用：${failureText.replace(/^寻路不可用：/, '')}`;
+        }
+        return `${lockedText}；打 ${name}#${targetKey} 失败：${failureText}（命中 ${hits} 次）`;
+      }
+      if (lost) {
+        return `${lockedText}；打 ${name}#${targetKey} 期间${lostReason}，无法确认是否死亡（命中 ${hits} 次）。`;
+      }
+      if (!killed) {
+        // 循环只会在取消/丢失/失败/死亡时退出；走到这里说明状态异常，如实报告不冒充击杀。
+        return `${lockedText}；打 ${name}#${targetKey} 的循环意外结束，无法确认是否死亡（命中 ${hits} 次）。`;
+      }
+      // 击杀后局部拾取：调用方显式策略（原局部拾取既有行为，不依赖 pickupDrops 核心默认值）。
+      const picked = await pickup(context, {
+        radius: 8,
+        budgetMs: 5_000,
+        maxItems: 8,
+        range: 0.8,
+        waitMs: 800,
+        gotoTimeoutMs: 8_000,
+      });
+      return `${lockedText}；打死了 ${name}#${targetKey}（命中 ${hits} 次）${picked > 0 ? `，捡了 ${picked} 处掉落物` : ''}`;
     },
 
     useEntity: async (args, context) => {

@@ -11,7 +11,7 @@ import { stripNamespace } from './items.ts';
 export type LiquidKind = 'water' | 'lava';
 
 export interface HazardSpec {
-  /** 进入 pathfinder.blocksToAvoid。 */
+  /** 进入寻路引擎（baritone）blocksToAvoid 回避名单。 */
   readonly avoidPath: boolean;
   /** 会流动、参与 digLiquidRisk 的液体。 */
   readonly liquid?: LiquidKind;
@@ -56,13 +56,6 @@ export function liquidKind(value: unknown): LiquidKind | null {
 
 export function isLiquidBlock(value: unknown): boolean {
   return liquidKind(value) != null;
-}
-
-/** pathfinder 要回避的方块名。 */
-export function pathfinderAvoidNames(): readonly string[] {
-  return Object.entries(HAZARDS)
-    .filter(([, spec]) => spec.avoidPath)
-    .map(([name]) => name);
 }
 
 /**

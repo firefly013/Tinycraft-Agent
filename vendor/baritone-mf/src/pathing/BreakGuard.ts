@@ -13,6 +13,13 @@ import type { BlockPos } from '../api/utils/BlockPos'
 import type { BlockState } from '../utils/BlockState'
 
 export interface BreakGuardWorld {
+  /**
+   * Monotonically increasing revision of this world view's block contents. It increments whenever
+   * block states visible through the view may have changed: chunk load/unload, block update,
+   * cached-chunk update/eviction or dimension reset. Within one revision getBlockState/isLoaded
+   * answers are stable, so a guard may cache world reads/results keyed by this revision.
+   */
+  readonly revision: number
   /** Block state at world coordinates in this guard's view, or null when the chunk is not loaded. */
   getBlockState(x: number, y: number, z: number): BlockState | null
   isLoaded(x: number, z: number): boolean

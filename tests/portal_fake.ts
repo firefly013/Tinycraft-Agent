@@ -7,12 +7,16 @@
  * - activateBlock(block, direction, cursorPos) 根据参考方块 + 面方向算出目标格，
  *   只有目标格是空气/可替换、参考块是 obsidian、主手真是打火石时才会生成火/portal；
  * - activateItem 记录发包，由测试钩子模拟倒岩浆/倒水/舀水或静默拒绝；
+ * - 寻路走 vendored baritone 假装置（复用 navigator_fake 的 Settings/进程/事件）：
+ *   默认 goto 立即把 bot 移到目标中心并触发 AT_GOAL；测试可用 hooks.goto 模拟失败/挂起/记录目标；
  * - 动作钩子可把状态变化延后若干游戏刻、抛错、挂起 Promise，用来验证状态驱动等待与取消语义。
  *
  * 每个动作发出的包都记入 bot.packets，便于断言“取消后不再发新包/不产生状态”。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import { PathEvent } from 'baritone-mf';
 import { FRAME_CELLS, OPENING_CELLS } from '../src/body/portal.ts';
+import { createFakeNavigatorFixture } from './navigator_fake.ts';
 
 export interface FakePos {
   x: number;
@@ -60,7 +64,7 @@ export interface FakePortalHooks {
   activateBlock?: (block: any, direction: any, cursor: any, bot: any, apply: () => Promise<void>) => any;
   activateItem?: (offhand: boolean, bot: any) => void;
   lookAt?: (point: any, bot: any, apply: () => void) => any;
-  goto?: (goal: any, bot: any, apply: () => Promise<void>) => any;
+  goto?: (goal: any, bot: any, apply: () => void) => any;
   waitForTicks?: (ticks: number, bot: any) => any;
   setControlState?: (state: string, on: boolean, bot: any, apply: () => void) => void;
   canSeeBlock?: (block: any, bot: any) => boolean;
@@ -209,7 +213,9 @@ export function createPortalBot(options: PortalBotOptions = {}): any {
   bot.quickBarSlotCalls = [] as number[];
   bot.lookCalls = 0;
   bot.navStopCalls = 0;
+  bot.navGoals = [] as any[];
   bot.stopDigCalls = 0;
+  bot.clearControlCalls = 0;
   bot.deactivateCalls = 0;
   bot.usingHeldItem = false;
   bot.packets = [] as Array<Record<string, unknown>>;
@@ -523,23 +529,105 @@ export function createPortalBot(options: PortalBotOptions = {}): any {
     if (hooks.setControlState) hooks.setControlState(state, on, bot, apply);
     else apply();
   };
-  bot.pathfinder = {
-    stop: (): void => {
-      bot.navStopCalls += 1;
-    },
-    goto: async (goal: any): Promise<void> => {
-      const apply = async (): Promise<void> => {
-        const x = Number(goal?.x);
-        const y = Number(goal?.y);
-        const z = Number(goal?.z);
-        if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
-          throw new Error('fake pathfinder：目标坐标无效');
-        }
-        bot.entity.position = fakePos(x + 0.5, y, z + 0.5);
-      };
-      if (hooks.goto) await hooks.goto(goal, bot, apply);
-      else await apply();
-    },
+  bot.getControlState = (state: string): boolean => bot.controls[state] === true;
+  bot.clearControlStates = (): void => {
+    bot.clearControlCalls += 1;
+    bot.controls.forward = false;
+    bot.controls.jump = false;
   };
+
+  const fixture = createFakeNavigatorFixture({ position: initialPos, health: bot.health });
+  const baritone = fixture.baritone;
+  // navigator 用 baritone 的 playerFeet 判断是否到达；这里是 portal 自己的假 bot，
+  // 所以玩家上下文必须读 portal bot 的位置，而不是 fixture 自带 bot。
+  baritone.getPlayerContext = () => ({
+    playerFeet() {
+      const pos = bot.entity?.position;
+      if (pos == null) return { x: Number.NaN, y: Number.NaN, z: Number.NaN };
+      return {
+        x: Math.floor(Number(pos.x)),
+        y: Math.floor(Number(pos.y) + 0.1251),
+        z: Math.floor(Number(pos.z)),
+      };
+    },
+    world: () => ({
+      getState: () => ({ isAir: () => true, getShapes: () => [] }),
+      clip: () => ({ getType: () => 'MISS' }),
+    }),
+  });
+  const originalForceCancel = fixture.pathingBehavior.forceCancel;
+  fixture.pathingBehavior.forceCancel = (): void => {
+    bot.navStopCalls += 1;
+    originalForceCancel.call(fixture.pathingBehavior);
+  };
+  const goalJson = (goal: any): { x: number; y: number; z: number } | null => {
+    const raw = typeof goal?.toJSON === 'function' ? goal.toJSON() : goal;
+    const x = Number(raw?.x);
+    const y = Number(raw?.y);
+    const z = Number(raw?.z);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return null;
+    return { x, y, z };
+  };
+  const customGoalProcess = fixture.customGoalProcess;
+  customGoalProcess.setGoalAndPath = (goal: any): void => {
+    customGoalProcess.setGoalAndPathCalls.push(goal);
+    if (goal == null) {
+      customGoalProcess.onLostControl();
+      return;
+    }
+    customGoalProcess.goal = goal;
+    customGoalProcess.active = true;
+    fixture.pathingBehavior.goal = goal;
+    bot.navGoals.push(goal);
+    let settled = false;
+    const arrive = (): void => {
+      if (settled) return;
+      const pos = goalJson(goal);
+      if (pos == null) {
+        failNoPath();
+        return;
+      }
+      settled = true;
+      bot.entity.position = fakePos(pos.x + 0.5, pos.y, pos.z + 0.5);
+      fixture.gameEventHandler.emitPathEvent(PathEvent.AT_GOAL);
+    };
+    const failNoPath = (): void => {
+      if (settled) return;
+      settled = true;
+      fixture.pathingBehavior.lastFailureReason = 'exhausted';
+      fixture.pathingBehavior.calcFailed = true;
+      fixture.pathingBehavior.goal = null;
+      customGoalProcess.onLostControl();
+      fixture.gameEventHandler.emitPathEvent(PathEvent.CALC_FAILED);
+    };
+    // 延迟到微任务再跑钩子/到达，保证 navigator.goto 已挂上 signal 监听（abort 测试）。
+    queueMicrotask(() => {
+      if (settled) return;
+      if (typeof hooks.goto !== 'function') {
+        arrive();
+        return;
+      }
+      let result: any;
+      try {
+        result = hooks.goto(goal, bot, arrive);
+      } catch {
+        failNoPath();
+        return;
+      }
+      if (result != null && typeof result.then === 'function') {
+        Promise.resolve(result).then(
+          () => {
+            if (!settled) arrive();
+          },
+          () => failNoPath(),
+        );
+      } else if (!settled) {
+        arrive();
+      }
+    });
+  };
+
+  bot.baritone = baritone;
+  bot.fixture = fixture;
   return bot;
 }

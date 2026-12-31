@@ -42,6 +42,8 @@ export interface IBaritone {
   settings(): Settings
   /** Optional pre-break guard for this instance (falls back to registerBreakGuard on main thread). */
   getBreakGuard?(): BreakGuard | null
+  /** Fatal path-worker initialization/startup error, or null when the worker is healthy. */
+  getFatalError?(): string | null
   /** Optional read-only route preflight (concrete Baritone exposes this). */
   preflightPath?(goal: Goal, options?: PreflightPathOptions): Promise<PreflightPathResult>
   /** Logging hooks replacing upstream Helper's static chat/console logging. */

@@ -180,7 +180,14 @@ export class CalculationContext {
     this.waterWalkSpeed = waterSpeed
     this.waterPathCost = settings.waterPathCost.value
     this.breakGuard = baritone.getBreakGuard?.() ?? getRegisteredBreakGuard()
+    const worldRevision = (): number => {
+      const revision = world.revision
+      return typeof revision === 'number' ? revision : 0
+    }
     this.breakGuardWorld = {
+      get revision (): number {
+        return worldRevision()
+      },
       getBlockState: (x, y, z) => world.getState(x, y, z),
       isLoaded: (x, z) => world.isLoaded(x, z)
     }

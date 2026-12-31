@@ -1342,6 +1342,11 @@ interface ChunkSnapshot {
 interface LoadedChunkSource {
     readonly minY: number;
     readonly height: number;
+    /**
+     * Optional monotonic revision of the block contents visible through this source (incremented
+     * on chunk load/unload and block updates). Used as BreakGuardWorld.revision when present.
+     */
+    readonly revision?: number;
     /** Block state at world coordinates, or null when the chunk is not loaded / out of range. */
     getState(x: number, y: number, z: number): BlockState | null;
     hasChunk(chunkX: number, chunkZ: number): boolean;
@@ -2281,11 +2286,15 @@ declare enum PathCalculationResultType {
     EXCEPTION = "EXCEPTION"
 }
 /**
- * Why a FAILURE result happened:
+ * Why a search did not produce a path:
  * - exhausted: the search space was exhausted (proven no path under the current world view)
- * - timeout: the search stopped on its primary/failure timeout without exhausting the graph
+ * - timeout: the search stopped on its primary/failure timeout without exhausting the graph;
+ *   non-terminal and retryable
+ * - exception: the search/worker failed with an error (engine exception, malformed result,
+ *   worker promise rejection / worker error / exit). The error text is exposed through
+ *   PathingBehavior#getLastCalcError().
  */
-type PathFailureReason = 'exhausted' | 'timeout';
+type PathFailureReason = 'exhausted' | 'timeout' | 'exception';
 declare class PathCalculationResult {
     static readonly Type: typeof PathCalculationResultType;
     private readonly path;
@@ -2331,8 +2340,30 @@ declare abstract class IPathingBehavior extends AbstractGameEventListener implem
      * IBaritone#getPathingBehavior().
      */
     abstract pathStart(): BetterBlockPos;
-    /** Last failed search reason (proven exhausted vs timeout); null when unavailable/success. */
+    /**
+     * Last failed search reason (proven exhausted, non-terminal timeout, or engine exception);
+     * null when unavailable / after a successful search or a new session reset.
+     */
     getLastCalcFailureReason(): PathFailureReason | null;
+    /** Error text for a search failure with reason 'exception'; null otherwise. */
+    getLastCalcError(): string | null;
+    /**
+     * Monotonic goal-session epoch. Incremented whenever a new goal/search session begins (new
+     * goal request, direct search request for a new goal) and on explicit cancellation;
+     * continuation/plan-ahead searches and automatic timeout retries of an in-flight goal keep
+     * the same epoch. Failures record the epoch at which they happened (see
+     * getLastCalcFailureEpoch): listeners or pollers can compare that with the current epoch (or
+     * with the epoch captured right after starting their goto) to ignore stale failures.
+     */
+    getGoalEpoch(): number;
+    /** Epoch in which the last recorded calc failure happened; 0 when no failure is recorded. */
+    getLastCalcFailureEpoch(): number;
+    /**
+     * Start a new goal/search session: advances getGoalEpoch() and clears stale failure/timeout
+     * state and queued failure events. Concrete PathingBehavior implements; default no-op for
+     * minimal test doubles.
+     */
+    beginGoalSession(): number;
     /** Whether the latest search tick ended in a retryable timeout. */
     calcTimedOutLastTick(): boolean;
 }
@@ -3045,6 +3076,13 @@ declare class InventoryBehavior extends Behavior {
 }
 
 interface BreakGuardWorld {
+    /**
+     * Monotonically increasing revision of this world view's block contents. It increments whenever
+     * block states visible through the view may have changed: chunk load/unload, block update,
+     * cached-chunk update/eviction or dimension reset. Within one revision getBlockState/isLoaded
+     * answers are stable, so a guard may cache world reads/results keyed by this revision.
+     */
+    readonly revision: number;
     /** Block state at world coordinates in this guard's view, or null when the chunk is not loaded. */
     getBlockState(x: number, y: number, z: number): BlockState | null;
     isLoaded(x: number, z: number): boolean;
@@ -3340,6 +3378,18 @@ declare class PathWorkerClient {
     private readonly createScanWorker;
     private readonly createPreflightWorker;
     private worker;
+    private workerReady;
+    /**
+     * Fatal worker startup/initialization failure (create threw, worker errored/exited before its
+     * ready handshake, setup module import failed). Latched: no automatic respawn loop; only a new
+     * PathWorkerClient (e.g. dimension switch) resets it.
+     */
+    private fatalError;
+    /**
+     * Last recoverable worker error (error/exit after the worker had reported ready). Cleared when
+     * the next worker reaches ready; a fresh worker is created on the next search.
+     */
+    private lastWorkerError;
     private scanWorker;
     private scanReady;
     private scanStarting;
@@ -3365,6 +3415,18 @@ declare class PathWorkerClient {
     constructor(init: PathWorkerClientInit);
     private initData;
     private ensureWorker;
+    /**
+     * Handle a worker thread error/exit. Before the worker's ready handshake this is a fatal
+     * initialization failure (latched so searches fail fast instead of respawning forever);
+     * after ready it is recoverable — the worker is discarded and the next search creates a fresh
+     * one, whose ready handshake clears lastWorkerError.
+     */
+    private onWorkerFailure;
+    /** Fatal worker initialization error, or null when healthy (latches until client replaced). */
+    getFatalError(): string | null;
+    /** Last recoverable post-ready worker error, or null (cleared once a new worker reports ready). */
+    getLastWorkerError(): string | null;
+    private markWorkerReady;
     private handleMessage;
     private handleScanMessage;
     private failPendingScans;
@@ -3387,6 +3449,7 @@ declare class PathWorkerClient {
     private startPreflightTask;
     private handlePreflightMessage;
     private failActive;
+    private postToPathWorker;
     chunkLoad(snapshot: ChunkSnapshot): void;
     chunkUnload(chunkX: number, chunkZ: number): void;
     blockUpdate(x: number, y: number, z: number, stateId: number): void;
@@ -3459,6 +3522,8 @@ interface IBaritone {
     settings(): Settings;
     /** Optional pre-break guard for this instance (falls back to registerBreakGuard on main thread). */
     getBreakGuard?(): BreakGuard | null;
+    /** Fatal path-worker initialization/startup error, or null when the worker is healthy. */
+    getFatalError?(): string | null;
     /** Optional read-only route preflight (concrete Baritone exposes this). */
     preflightPath?(goal: Goal, options?: PreflightPathOptions): Promise<PreflightPathResult>;
     /** Logging hooks replacing upstream Helper's static chat/console logging. */
@@ -4004,9 +4069,25 @@ declare class PathingBehavior extends Behavior implements IPathingBehavior, Path
     private calcTimedOutLastTickValue;
     private pendingCalcTimeout;
     private lastCalcFailureReasonValue;
+    private lastCalcErrorValue;
+    private lastCalcFailureEpochValue;
+    /**
+     * Monotonic goal-session epoch. Advances whenever a new goal/search session begins
+     * (CustomGoalProcess#setGoal/setGoalAndPath/path, direct search requests for a new goal) and
+     * on explicit cancellation. Continuation/plan-ahead searches and automatic timeout retries of
+     * an in-flight goal reuse the current epoch. Outcomes from searches whose epoch no longer
+     * matches are dropped; failures record this epoch so old queued CALC_FAILED events and
+     * residual failure state can never be attributed to a newer goal/search.
+     */
+    private goalEpochValue;
+    /**
+     * True after CustomGoalProcess synchronously began a session (beginGoalSession): the next
+     * actual search start belongs to that epoch instead of starting yet another one.
+     */
+    private goalEpochPrepared;
     private inProgress;
     private expectedSegmentStart;
-    private readonly toDispatch;
+    private toDispatch;
     private readonly injectedWorker;
     constructor(baritone: IBaritone, options?: PathingBehaviorOptions);
     private controlManager;
@@ -4015,6 +4096,20 @@ declare class PathingBehavior extends Behavior implements IPathingBehavior, Path
     private resolveWorker;
     private queuePathEvent;
     private dispatchEvents;
+    /**
+     * Advance the goal/search session epoch and clear all failure/timeout/error state from the
+     * previous session, including queued failure events that have not been dispatched yet.
+     */
+    private resetGoalSessionState;
+    /**
+     * Begin a new goal/path session on behalf of CustomGoalProcess (synchronous with the caller's
+     * setGoal/setGoalAndPath/path call). The next search started for this goal reuses this epoch
+     * instead of bumping it again. Any in-flight search from the previous session is cancelled and
+     * dropped so its late outcome cannot be mistaken for the new session.
+     */
+    beginGoalSession(): number;
+    private clearCalcFailureState;
+    private purgeStaleFailureEvents;
     onTick(event: TickEvent): void;
     onPlayerSprintState(event: SprintStateEvent): void;
     /**
@@ -4039,10 +4134,21 @@ declare class PathingBehavior extends Behavior implements IPathingBehavior, Path
     cancelEverything(): boolean;
     calcFailedLastTick(): boolean;
     /**
-     * Why the last failed search stopped: 'exhausted' (proven no path) or 'timeout' (search
-     * deadline; non-terminal and retryable). Null after a successful search or before any failure.
+     * Why the last failed search stopped: 'exhausted' (proven no path), 'timeout' (search
+     * deadline; non-terminal and retryable) or 'exception' (engine/worker error or malformed
+     * result). Null after a successful search, before any failure, or after a new session reset.
      */
     getLastCalcFailureReason(): PathFailureReason | null;
+    /** Error text for a search failure with reason 'exception'; null otherwise / after reset. */
+    getLastCalcError(): string | null;
+    /** Current monotonic goal/search session epoch (starts at 0; first session is 1). */
+    getGoalEpoch(): number;
+    /**
+     * Epoch of the last recorded calc failure (exhausted/timeout/exception); 0 when no failure is
+     * recorded. A failure is attributed only to the search that ran in that epoch; starting a new
+     * goal/search or cancelling clears it to 0.
+     */
+    getLastCalcFailureEpoch(): number;
     /** True after a search timed out, until the next tick's event dispatch consumes it. */
     calcTimedOutLastTick(): boolean;
     softCancelIfSafe(): void;
@@ -4068,6 +4174,8 @@ declare class PathingBehavior extends Behavior implements IPathingBehavior, Path
      * This must be called when inProgress is null.
      */
     private findPathInNewThread;
+    private recordCalcSuccess;
+    private recordCalcFailure;
     private handleSearchOutcome;
 }
 
@@ -4240,6 +4348,13 @@ declare class CustomGoalProcess extends BaritoneProcessHelper implements ICustom
     setGoal(goal: Goal | null): void;
     path(): void;
     setGoalAndPath(goal: Goal | null): void;
+    /**
+     * Notify PathingBehavior that a new goal/path session starts now (synchronously, before any
+     * later tick): advances the goal epoch and clears failure/timeout/error state left over from
+     * the previous session. A later automatic retry of the same goal is a new search epoch too.
+     */
+    private beginGoalSession;
+    private applyGoal;
     getGoal(): Goal | null;
     mostRecentGoal(): Goal | null;
     isActive(): boolean;
@@ -5215,6 +5330,14 @@ declare class Baritone extends EventEmitter implements IBaritone, IBaritoneComma
     settings(): Settings;
     /** Pre-break guard configured for this instance, falling back to the registered guard. */
     getBreakGuard(): BreakGuard | null;
+    /**
+     * Fatal path-worker initialization error (worker failed before ready / setup module failed),
+     * or null when healthy. Delegates to the current per-dimension worker client; a dimension
+     * switch replaces the client and thereby resets the state.
+     */
+    getFatalError(): string | null;
+    /** Bump the main-thread world view revision (chunk/block/cache changes invalidate guard caches). */
+    private bumpWorldRevision;
     /**
      * Read-only route preflight using the path worker/A* without touching the live goal, path,
      * process or inputs. Defaults to the current settings snapshot; see PreflightPathOptions.

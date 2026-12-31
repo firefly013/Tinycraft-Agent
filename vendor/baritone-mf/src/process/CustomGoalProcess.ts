@@ -23,6 +23,36 @@ export class CustomGoalProcess extends BaritoneProcessHelper implements ICustomG
   }
 
   setGoal (goal: Goal | null): void {
+    this.beginGoalSession()
+    this.applyGoal(goal)
+  }
+
+  path (): void {
+    this.beginGoalSession()
+    this.state = CustomGoalProcessState.PATH_REQUESTED
+  }
+
+  setGoalAndPath (goal: Goal | null): void {
+    this.beginGoalSession()
+    this.applyGoal(goal)
+    this.state = CustomGoalProcessState.PATH_REQUESTED
+  }
+
+  /**
+   * Notify PathingBehavior that a new goal/path session starts now (synchronously, before any
+   * later tick): advances the goal epoch and clears failure/timeout/error state left over from
+   * the previous session. A later automatic retry of the same goal is a new search epoch too.
+   */
+  private beginGoalSession (): void {
+    const behavior = this.baritone.getPathingBehavior?.() as
+      | { beginGoalSession?: () => number }
+      | undefined
+    if (typeof behavior?.beginGoalSession === 'function') {
+      behavior.beginGoalSession()
+    }
+  }
+
+  private applyGoal (goal: Goal | null): void {
     this.goal = goal
     this.mostRecent = goal
     const elytra = this.baritone.getElytraProcess?.()
@@ -39,15 +69,6 @@ export class CustomGoalProcess extends BaritoneProcessHelper implements ICustomG
     if (this.state === CustomGoalProcessState.EXECUTING) {
       this.state = CustomGoalProcessState.PATH_REQUESTED
     }
-  }
-
-  path (): void {
-    this.state = CustomGoalProcessState.PATH_REQUESTED
-  }
-
-  setGoalAndPath (goal: Goal | null): void {
-    this.setGoal(goal)
-    this.path()
   }
 
   getGoal (): Goal | null {

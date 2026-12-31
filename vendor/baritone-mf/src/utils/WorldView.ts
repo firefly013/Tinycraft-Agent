@@ -14,6 +14,11 @@ export interface ChunkSnapshot {
 export interface LoadedChunkSource {
   readonly minY: number
   readonly height: number
+  /**
+   * Optional monotonic revision of the block contents visible through this source (incremented
+   * on chunk load/unload and block updates). Used as BreakGuardWorld.revision when present.
+   */
+  readonly revision?: number
   /** Block state at world coordinates, or null when the chunk is not loaded / out of range. */
   getState(x: number, y: number, z: number): BlockState | null
   hasChunk(chunkX: number, chunkZ: number): boolean

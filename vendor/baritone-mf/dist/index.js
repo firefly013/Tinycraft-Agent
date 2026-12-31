@@ -25484,7 +25484,14 @@ var CalculationContext = class _CalculationContext {
     this.waterWalkSpeed = waterSpeed;
     this.waterPathCost = settings.waterPathCost.value;
     this.breakGuard = baritone2.getBreakGuard?.() ?? getRegisteredBreakGuard();
+    const worldRevision = () => {
+      const revision = world.revision;
+      return typeof revision === "number" ? revision : 0;
+    };
     this.breakGuardWorld = {
+      get revision() {
+        return worldRevision();
+      },
       getBlockState: (x, y, z) => world.getState(x, y, z),
       isLoaded: (x, z) => world.isLoaded(x, z)
     };
@@ -29532,14 +29539,16 @@ var RemotePath = class extends PathBase {
   }
 };
 var WorkerSearch = class {
-  constructor(worker, goal, start) {
+  constructor(worker, goal, start, epoch) {
     this.worker = worker;
     this.goal = goal;
     this.start = start;
+    this.epoch = epoch;
   }
   worker;
   goal;
   start;
+  epoch;
   progressPath = null;
   finished = false;
   cancelled = false;
@@ -29596,6 +29605,22 @@ var PathingBehavior = class extends Behavior {
   calcTimedOutLastTickValue = false;
   pendingCalcTimeout = false;
   lastCalcFailureReasonValue = null;
+  lastCalcErrorValue = null;
+  lastCalcFailureEpochValue = 0;
+  /**
+   * Monotonic goal-session epoch. Advances whenever a new goal/search session begins
+   * (CustomGoalProcess#setGoal/setGoalAndPath/path, direct search requests for a new goal) and
+   * on explicit cancellation. Continuation/plan-ahead searches and automatic timeout retries of
+   * an in-flight goal reuse the current epoch. Outcomes from searches whose epoch no longer
+   * matches are dropped; failures record this epoch so old queued CALC_FAILED events and
+   * residual failure state can never be attributed to a newer goal/search.
+   */
+  goalEpochValue = 0;
+  /**
+   * True after CustomGoalProcess synchronously began a session (beginGoalSession): the next
+   * actual search start belongs to that epoch instead of starting yet another one.
+   */
+  goalEpochPrepared = false;
   inProgress = null;
   expectedSegmentStart = null;
   toDispatch = [];
@@ -29631,21 +29656,71 @@ var PathingBehavior = class extends Behavior {
     return worker;
   }
   queuePathEvent(event) {
-    this.toDispatch.push(event);
+    this.toDispatch.push({ event, epoch: this.goalEpochValue });
   }
   dispatchEvents() {
     const curr = this.toDispatch.splice(0, this.toDispatch.length);
-    this.calcFailedLastTickValue = curr.includes("CALC_FAILED" /* CALC_FAILED */);
-    this.calcTimedOutLastTickValue = this.pendingCalcTimeout;
-    this.pendingCalcTimeout = false;
-    for (const event of curr) {
+    const epochAtDispatch = this.goalEpochValue;
+    let calcFailed = false;
+    for (const { event, epoch } of curr) {
+      if ((event === "CALC_FAILED" /* CALC_FAILED */ || event === "NEXT_CALC_FAILED" /* NEXT_CALC_FAILED */) && epoch !== this.goalEpochValue) {
+        continue;
+      }
+      if (event === "CALC_FAILED" /* CALC_FAILED */) {
+        calcFailed = true;
+      }
       this.baritone.getGameEventHandler().onPathEvent?.(event);
     }
+    if (this.goalEpochValue === epochAtDispatch) {
+      this.calcFailedLastTickValue = calcFailed;
+      this.calcTimedOutLastTickValue = this.pendingCalcTimeout;
+      this.pendingCalcTimeout = false;
+    }
+  }
+  /**
+   * Advance the goal/search session epoch and clear all failure/timeout/error state from the
+   * previous session, including queued failure events that have not been dispatched yet.
+   */
+  resetGoalSessionState() {
+    this.goalEpochValue++;
+    this.goalEpochPrepared = false;
+    this.clearCalcFailureState();
+    this.purgeStaleFailureEvents();
+    return this.goalEpochValue;
+  }
+  /**
+   * Begin a new goal/path session on behalf of CustomGoalProcess (synchronous with the caller's
+   * setGoal/setGoalAndPath/path call). The next search started for this goal reuses this epoch
+   * instead of bumping it again. Any in-flight search from the previous session is cancelled and
+   * dropped so its late outcome cannot be mistaken for the new session.
+   */
+  beginGoalSession() {
+    const epoch = this.resetGoalSessionState();
+    this.goalEpochPrepared = true;
+    if (this.inProgress !== null) {
+      this.inProgress.cancel();
+      this.inProgress = null;
+    }
+    return epoch;
+  }
+  clearCalcFailureState() {
+    this.lastCalcFailureReasonValue = null;
+    this.lastCalcErrorValue = null;
+    this.lastCalcFailureEpochValue = 0;
+    this.calcFailedLastTickValue = false;
+    this.calcTimedOutLastTickValue = false;
+    this.pendingCalcTimeout = false;
+  }
+  purgeStaleFailureEvents() {
+    this.toDispatch = this.toDispatch.filter(
+      ({ event, epoch }) => event !== "CALC_FAILED" /* CALC_FAILED */ && event !== "NEXT_CALC_FAILED" /* NEXT_CALC_FAILED */ || epoch === this.goalEpochValue
+    );
   }
   onTick(event) {
     setGoalSettings(this.baritone.settings());
     this.dispatchEvents();
     if (event.getType() === "OUT" /* OUT */) {
+      this.resetGoalSessionState();
       this.secretInternalSegmentCancel();
       this.controlManager().cancelEverything();
       return;
@@ -29727,7 +29802,7 @@ var PathingBehavior = class extends Behavior {
         return;
       }
       this.queuePathEvent("CALC_STARTED" /* CALC_STARTED */);
-      this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.requireContext());
+      this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.requireContext(), false);
       return;
     }
     if (this.safeToCancel && this.next !== null && this.next.snipsnapifpossible()) {
@@ -29759,13 +29834,14 @@ var PathingBehavior = class extends Behavior {
     if (ticksRemaining !== null && ticksRemaining < this.baritone.settings().planningTickLookahead.value) {
       this.baritone.logDebug("Path almost over. Planning ahead...");
       this.queuePathEvent("NEXT_SEGMENT_CALC_STARTED" /* NEXT_SEGMENT_CALC_STARTED */);
-      this.findPathInNewThread(dest, false, this.requireContext());
+      this.findPathInNewThread(dest, false, this.requireContext(), false);
     }
   }
   secretInternalSetGoal(goal) {
     this.goal = goal;
   }
   secretInternalSetGoalAndPath(command) {
+    const isTimeoutRetry = !this.goalEpochPrepared && this.goal !== null && this.goal === command.goal && this.lastCalcFailureReasonValue === "timeout";
     this.secretInternalSetGoal(command.goal);
     if (command instanceof PathingCommandContext) {
       this.context = command.desiredCalcContext;
@@ -29773,10 +29849,12 @@ var PathingBehavior = class extends Behavior {
       this.context = new CalculationContext(this.baritone, true);
     }
     if (this.goal === null) {
+      this.goalEpochPrepared = false;
       return false;
     }
     const feet = this.ctx.playerFeet();
     if (goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world())) {
+      this.goalEpochPrepared = false;
       return false;
     }
     if (this.current !== null) {
@@ -29786,7 +29864,7 @@ var PathingBehavior = class extends Behavior {
       return false;
     }
     this.queuePathEvent("CALC_STARTED" /* CALC_STARTED */);
-    this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.context);
+    this.findPathInNewThread(this.requireExpectedSegmentStart(), true, this.context, !isTimeoutRetry);
     return true;
   }
   getGoal() {
@@ -29838,6 +29916,7 @@ var PathingBehavior = class extends Behavior {
     return false;
   }
   cancelEverything() {
+    this.resetGoalSessionState();
     const doIt = this.isSafeToCancel();
     if (doIt) {
       this.secretInternalSegmentCancel();
@@ -29849,11 +29928,28 @@ var PathingBehavior = class extends Behavior {
     return this.calcFailedLastTickValue;
   }
   /**
-   * Why the last failed search stopped: 'exhausted' (proven no path) or 'timeout' (search
-   * deadline; non-terminal and retryable). Null after a successful search or before any failure.
+   * Why the last failed search stopped: 'exhausted' (proven no path), 'timeout' (search
+   * deadline; non-terminal and retryable) or 'exception' (engine/worker error or malformed
+   * result). Null after a successful search, before any failure, or after a new session reset.
    */
   getLastCalcFailureReason() {
     return this.lastCalcFailureReasonValue;
+  }
+  /** Error text for a search failure with reason 'exception'; null otherwise / after reset. */
+  getLastCalcError() {
+    return this.lastCalcErrorValue;
+  }
+  /** Current monotonic goal/search session epoch (starts at 0; first session is 1). */
+  getGoalEpoch() {
+    return this.goalEpochValue;
+  }
+  /**
+   * Epoch of the last recorded calc failure (exhausted/timeout/exception); 0 when no failure is
+   * recorded. A failure is attributed only to the search that ran in that epoch; starting a new
+   * goal/search or cancelling clears it to 0.
+   */
+  getLastCalcFailureEpoch() {
+    return this.lastCalcFailureEpochValue;
   }
   /** True after a search timed out, until the next tick's event dispatch consumes it. */
   calcTimedOutLastTick() {
@@ -29976,7 +30072,7 @@ var PathingBehavior = class extends Behavior {
    * Start an asynchronous path search in the path worker to target blockpos.
    * This must be called when inProgress is null.
    */
-  findPathInNewThread(start, talkAboutIt, context) {
+  findPathInNewThread(start, talkAboutIt, context, newSession = true) {
     if (this.inProgress !== null) {
       throw new Error("Already doing it");
     }
@@ -29985,6 +30081,12 @@ var PathingBehavior = class extends Behavior {
       this.baritone.logDebug("no goal");
       return;
     }
+    if (this.goalEpochPrepared) {
+      this.goalEpochPrepared = false;
+    } else if (newSession) {
+      this.resetGoalSessionState();
+    }
+    this.clearCalcFailureState();
     const settings = this.baritone.settings();
     const primaryTimeout = this.current === null ? settings.primaryTimeoutMS.value : settings.planAheadPrimaryTimeoutMS.value;
     const failureTimeout = this.current === null ? settings.failureTimeoutMS.value : settings.planAheadFailureTimeoutMS.value;
@@ -30015,8 +30117,9 @@ var PathingBehavior = class extends Behavior {
     };
     const snapshot = buildCalculationContextSnapshot(this.baritone, borderSnapshot2, context);
     const avoidance = buildAvoidanceSnapshot(this.baritone);
+    this.goalEpochPrepared = false;
     const worker = this.resolveWorker();
-    const search = new WorkerSearch(worker, transformed, new BetterBlockPos(start));
+    const search = new WorkerSearch(worker, transformed, new BetterBlockPos(start), this.goalEpochValue);
     const request = {
       start: { x: start.x, y: start.y, z: start.z },
       realStart: { x: realStart.x, y: realStart.y, z: realStart.z },
@@ -30058,7 +30161,6 @@ var PathingBehavior = class extends Behavior {
           return;
         }
         const message = error instanceof Error ? error.message : String(error);
-        console.error("Pathing exception: " + message);
         if (error instanceof Error && error.stack !== void 0) {
           console.error(error.stack);
         }
@@ -30072,14 +30174,35 @@ var PathingBehavior = class extends Behavior {
       }
     );
   }
+  recordCalcSuccess() {
+    this.lastCalcFailureReasonValue = null;
+    this.lastCalcErrorValue = null;
+    this.lastCalcFailureEpochValue = 0;
+    this.pendingCalcTimeout = false;
+  }
+  recordCalcFailure(reason, errorText) {
+    this.lastCalcFailureReasonValue = reason;
+    this.lastCalcErrorValue = reason === "exception" ? errorText : null;
+    this.lastCalcFailureEpochValue = this.goalEpochValue;
+    if (reason === "timeout") {
+      this.pendingCalcTimeout = true;
+    } else {
+      this.pendingCalcTimeout = false;
+    }
+  }
   handleSearchOutcome(search, start, goal, talkAboutIt, context, outcome) {
     if (this.inProgress !== search) {
+      return;
+    }
+    if (search.epoch !== this.goalEpochValue) {
+      this.inProgress = null;
       return;
     }
     withGoalSettings(this.baritone.settings(), () => {
       let executor = null;
       let resultType;
       let failureReason = null;
+      let failureError = null;
       try {
         if (outcome.status === "success") {
           if (outcome.positions === null || outcome.steps === null) {
@@ -30095,15 +30218,21 @@ var PathingBehavior = class extends Behavior {
         } else if (outcome.status === "cancelled") {
           resultType = "CANCELLATION" /* CANCELLATION */;
         } else {
-          console.error("Pathing exception: " + (outcome.error ?? "unknown error"));
+          const message = outcome.error !== void 0 && outcome.error !== "" ? outcome.error : "unknown path calculation error";
+          console.error("Pathing exception: " + message);
           resultType = "EXCEPTION" /* EXCEPTION */;
+          failureReason = "exception";
+          failureError = message;
         }
       } catch (error) {
-        console.error("Pathing exception: " + String(error));
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("Pathing exception: " + message);
         if (error instanceof Error && error.stack !== void 0) {
           console.error(error.stack);
         }
         resultType = "EXCEPTION" /* EXCEPTION */;
+        failureReason = "exception";
+        failureError = message;
         executor = null;
       }
       if (this.current === null) {
@@ -30111,17 +30240,15 @@ var PathingBehavior = class extends Behavior {
           if (positionsContain(executor.getPath().positions(), this.expectedSegmentStart)) {
             this.queuePathEvent("CALC_FINISHED_NOW_EXECUTING" /* CALC_FINISHED_NOW_EXECUTING */);
             this.current = executor;
-            this.lastCalcFailureReasonValue = null;
+            this.recordCalcSuccess();
             this.resetEstimatedTicksToGoal(start);
           } else {
             this.baritone.logDebug("Warning: discarding orphan path segment with incorrect start");
           }
-        } else if (resultType !== "CANCELLATION" /* CANCELLATION */ && resultType !== "EXCEPTION" /* EXCEPTION */) {
+        } else if (resultType !== "CANCELLATION" /* CANCELLATION */) {
           const reason = failureReason ?? "exhausted";
-          this.lastCalcFailureReasonValue = reason;
-          if (reason === "timeout") {
-            this.pendingCalcTimeout = true;
-          } else {
+          this.recordCalcFailure(reason, failureError);
+          if (reason !== "timeout") {
             this.queuePathEvent("CALC_FAILED" /* CALC_FAILED */);
           }
         }
@@ -30131,11 +30258,16 @@ var PathingBehavior = class extends Behavior {
             if (executor.getPath().getSrc().equals(this.current.getPath().getDest())) {
               this.queuePathEvent("NEXT_SEGMENT_CALC_FINISHED" /* NEXT_SEGMENT_CALC_FINISHED */);
               this.next = executor;
+              this.recordCalcSuccess();
             } else {
               this.baritone.logDebug("Warning: discarding orphan next segment with incorrect start");
             }
-          } else if (failureReason !== "timeout") {
-            this.queuePathEvent("NEXT_CALC_FAILED" /* NEXT_CALC_FAILED */);
+          } else if (resultType !== "CANCELLATION" /* CANCELLATION */) {
+            const reason = failureReason ?? "exhausted";
+            this.recordCalcFailure(reason, failureError);
+            if (reason !== "timeout") {
+              this.queuePathEvent("NEXT_CALC_FAILED" /* NEXT_CALC_FAILED */);
+            }
           }
         } else {
           this.baritone.logDirect("Warning: PathingBehavior illegal state! Discarding invalid path!");
@@ -30345,6 +30477,10 @@ var BlockBreakHelper = class _BlockBreakHelper {
   guardWorld() {
     const world = this.ctx.world();
     return {
+      get revision() {
+        const revision = world.revision;
+        return typeof revision === "number" ? revision : 0;
+      },
       getBlockState: (x, y, z) => world.getState(x, y, z),
       isLoaded: (x, z) => world.isLoaded(x, z)
     };
@@ -30904,6 +31040,30 @@ var CustomGoalProcess = class extends BaritoneProcessHelper {
     super(baritone2);
   }
   setGoal(goal) {
+    this.beginGoalSession();
+    this.applyGoal(goal);
+  }
+  path() {
+    this.beginGoalSession();
+    this.state = "PATH_REQUESTED" /* PATH_REQUESTED */;
+  }
+  setGoalAndPath(goal) {
+    this.beginGoalSession();
+    this.applyGoal(goal);
+    this.state = "PATH_REQUESTED" /* PATH_REQUESTED */;
+  }
+  /**
+   * Notify PathingBehavior that a new goal/path session starts now (synchronously, before any
+   * later tick): advances the goal epoch and clears failure/timeout/error state left over from
+   * the previous session. A later automatic retry of the same goal is a new search epoch too.
+   */
+  beginGoalSession() {
+    const behavior = this.baritone.getPathingBehavior?.();
+    if (typeof behavior?.beginGoalSession === "function") {
+      behavior.beginGoalSession();
+    }
+  }
+  applyGoal(goal) {
     this.goal = goal;
     this.mostRecent = goal;
     const elytra = this.baritone.getElytraProcess?.();
@@ -30920,13 +31080,6 @@ var CustomGoalProcess = class extends BaritoneProcessHelper {
     if (this.state === "EXECUTING" /* EXECUTING */) {
       this.state = "PATH_REQUESTED" /* PATH_REQUESTED */;
     }
-  }
-  path() {
-    this.state = "PATH_REQUESTED" /* PATH_REQUESTED */;
-  }
-  setGoalAndPath(goal) {
-    this.setGoal(goal);
-    this.path();
   }
   getGoal() {
     return this.goal;
@@ -49846,8 +49999,16 @@ function captureChunkUncached(bot, chunkX, chunkZ) {
 var MineflayerLoadedChunkSource = class {
   bot;
   scratch = new Vec323(0, 0, 0);
+  revisionValue = 0;
   constructor(bot) {
     this.bot = bot;
+  }
+  /** Monotonic revision bumped by the main-thread world event hooks on chunk/block changes. */
+  get revision() {
+    return this.revisionValue;
+  }
+  bumpRevision() {
+    this.revisionValue++;
   }
   /** Dynamic so dimension changes (bot.game updated by mineflayer) apply without recreating the view. */
   get minY() {
@@ -49940,6 +50101,13 @@ var MineflayerWorldView = class {
   }
   get height() {
     return this.source.height;
+  }
+  /** Monotonic revision of the loaded world view (chunk load/unload, block updates, dimension). */
+  get revision() {
+    return this.source.revision;
+  }
+  bumpRevision() {
+    this.source.bumpRevision();
   }
   getState(x, y, z) {
     return this.source.getState(x, y, z);
@@ -50520,6 +50688,18 @@ var PathWorkerClient = class {
   createScanWorker;
   createPreflightWorker;
   worker = null;
+  workerReady = false;
+  /**
+   * Fatal worker startup/initialization failure (create threw, worker errored/exited before its
+   * ready handshake, setup module import failed). Latched: no automatic respawn loop; only a new
+   * PathWorkerClient (e.g. dimension switch) resets it.
+   */
+  fatalError = null;
+  /**
+   * Last recoverable worker error (error/exit after the worker had reported ready). Cleared when
+   * the next worker reaches ready; a fresh worker is created on the next search.
+   */
+  lastWorkerError = null;
   scanWorker = null;
   scanReady = false;
   scanStarting = null;
@@ -50560,32 +50740,78 @@ var PathWorkerClient = class {
     };
   }
   ensureWorker() {
+    if (this.fatalError !== null) {
+      throw new Error(this.fatalError);
+    }
     if (this.worker !== null) {
       return this.worker;
     }
     const data2 = this.initData();
-    const worker = this.createWorker(data2);
+    let worker;
+    try {
+      worker = this.createWorker(data2);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.fatalError = message;
+      throw new Error(message);
+    }
+    this.workerReady = false;
     worker.on("message", (raw) => {
+      if (this.worker !== worker) {
+        return;
+      }
       this.handleMessage(raw);
     });
     worker.on("error", (error) => {
-      if (this.worker === worker) {
-        this.worker = null;
-        this.failActive(error);
-      }
+      this.onWorkerFailure(worker, error);
     });
     worker.on("exit", (code) => {
-      if (this.worker === worker) {
-        this.worker = null;
-        if (this.active !== null) {
-          this.failActive(new Error(`path worker exited with code ${code}`));
-        }
+      if (this.worker !== worker) {
+        return;
       }
+      this.onWorkerFailure(worker, new Error(`path worker exited with code ${code}`));
     });
     this.worker = worker;
     return worker;
   }
+  /**
+   * Handle a worker thread error/exit. Before the worker's ready handshake this is a fatal
+   * initialization failure (latched so searches fail fast instead of respawning forever);
+   * after ready it is recoverable — the worker is discarded and the next search creates a fresh
+   * one, whose ready handshake clears lastWorkerError.
+   */
+  onWorkerFailure(worker, error) {
+    if (this.terminated || this.worker !== worker) {
+      return;
+    }
+    const message = error.message !== "" ? error.message : "path worker failed";
+    const wasReady = this.workerReady;
+    this.worker = null;
+    this.workerReady = false;
+    if (wasReady) {
+      this.lastWorkerError = message;
+    } else {
+      this.fatalError = message;
+    }
+    this.failActive(error);
+  }
+  /** Fatal worker initialization error, or null when healthy (latches until client replaced). */
+  getFatalError() {
+    return this.fatalError;
+  }
+  /** Last recoverable post-ready worker error, or null (cleared once a new worker reports ready). */
+  getLastWorkerError() {
+    return this.lastWorkerError;
+  }
+  markWorkerReady() {
+    this.workerReady = true;
+    this.lastWorkerError = null;
+  }
   handleMessage(message) {
+    if (message.type === "ready") {
+      this.markWorkerReady();
+      return;
+    }
     if (message.type !== "progress" && message.type !== "result") {
       return;
     }
@@ -50593,6 +50819,7 @@ var PathWorkerClient = class {
     if (active === null || message.id !== active.id) {
       return;
     }
+    this.markWorkerReady();
     if (message.type === "progress") {
       active.onProgress?.({ positions: message.positions, steps: message.steps });
       return;
@@ -51033,6 +51260,18 @@ var PathWorkerClient = class {
     this.active = null;
     active.reject(error);
   }
+  postToPathWorker(message) {
+    if (this.fatalError !== null) {
+      return false;
+    }
+    try {
+      const worker = this.ensureWorker();
+      worker.postMessage(message);
+      return true;
+    } catch {
+      return false;
+    }
+  }
   chunkLoad(snapshot) {
     const message = {
       type: "chunkLoad",
@@ -51042,7 +51281,9 @@ var PathWorkerClient = class {
       height: snapshot.height,
       states: snapshot.states
     };
-    this.ensureWorker().postMessage(message);
+    if (!this.postToPathWorker(message)) {
+      return;
+    }
     const key = `${snapshot.chunkX},${snapshot.chunkZ}`;
     this.replayChunks.set(key, {
       chunkX: snapshot.chunkX,
@@ -51057,14 +51298,18 @@ var PathWorkerClient = class {
   }
   chunkUnload(chunkX, chunkZ) {
     const message = { type: "chunkUnload", chunkX, chunkZ };
-    this.ensureWorker().postMessage(message);
+    if (!this.postToPathWorker(message)) {
+      return;
+    }
     this.replayChunks.delete(`${chunkX},${chunkZ}`);
     this.forwardToScanWorker(message);
     this.forwardToPreflightWorker(message);
   }
   blockUpdate(x, y, z, stateId) {
     const message = { type: "blockUpdate", x, y, z, stateId };
-    this.ensureWorker().postMessage(message);
+    if (!this.postToPathWorker(message)) {
+      return;
+    }
     const chunk = this.replayChunks.get(`${x >> 4},${z >> 4}`);
     if (chunk !== void 0) {
       const ly = y - chunk.minY;
@@ -51080,7 +51325,9 @@ var PathWorkerClient = class {
     this.forwardToPreflightWorker(message);
   }
   cacheChunk(message) {
-    this.ensureWorker().postMessage(message);
+    if (!this.postToPathWorker(message)) {
+      return;
+    }
     this.replayCacheChunks.set(`${message.x},${message.z}`, message);
     this.forwardToScanWorker(message);
     this.forwardToPreflightWorker(message);
@@ -51232,6 +51479,9 @@ var PathWorkerClient = class {
   }
   async search(request, handlers = {}) {
     const goalJSON = request.goal.toJSON();
+    if (this.fatalError !== null) {
+      throw new Error(this.fatalError);
+    }
     const worker = this.ensureWorker();
     const previous = this.active;
     if (previous !== null) {
@@ -51272,6 +51522,7 @@ var PathWorkerClient = class {
     const scanWorker = this.scanWorker;
     const preflightWorker = this.preflightWorker;
     this.worker = null;
+    this.workerReady = false;
     this.scanWorker = null;
     this.scanReady = false;
     this.scanMessageQueue = [];
@@ -51602,6 +51853,20 @@ var Baritone = class extends EventEmitter {
     return this.options.canBreak ?? getRegisteredBreakGuard();
   }
   /**
+   * Fatal path-worker initialization error (worker failed before ready / setup module failed),
+   * or null when healthy. Delegates to the current per-dimension worker client; a dimension
+   * switch replaces the client and thereby resets the state.
+   */
+  getFatalError() {
+    const worker = this.pathWorker;
+    return worker?.getFatalError?.() ?? null;
+  }
+  /** Bump the main-thread world view revision (chunk/block/cache changes invalidate guard caches). */
+  bumpWorldRevision() {
+    const world = this.playerContext.world();
+    world.bumpRevision?.();
+  }
+  /**
    * Read-only route preflight using the path worker/A* without touching the live goal, path,
    * process or inputs. Defaults to the current settings snapshot; see PreflightPathOptions.
    */
@@ -51641,6 +51906,7 @@ var Baritone = class extends EventEmitter {
    * closed the old world cache and initialized the new one.
    */
   handleWorldChanged(descriptor) {
+    this.bumpWorldRevision();
     const { name } = parseDimensionName(descriptor.dimensionName);
     const dimension = {
       name,
@@ -51672,6 +51938,7 @@ var Baritone = class extends EventEmitter {
       currentWorld.cache.setPacker(this.packerClient);
       currentWorld.cache.setChunkListener((chunk) => {
         if (this.worldProvider.getCurrentWorld() === currentWorld) {
+          this.bumpWorldRevision();
           this.pathWorker?.cacheChunk(chunkToCacheMessage(chunk));
         }
       });
@@ -51679,6 +51946,7 @@ var Baritone = class extends EventEmitter {
         if (this.worldProvider.getCurrentWorld() !== currentWorld) {
           return;
         }
+        this.bumpWorldRevision();
         if (event.type === "chunk") {
           this.pathWorker?.cacheChunkEvict(event.chunkX, event.chunkZ);
         } else {
@@ -51689,6 +51957,7 @@ var Baritone = class extends EventEmitter {
       for (const chunk of currentWorld.cache.getAllCachedChunks()) {
         this.pathWorker.cacheChunk(chunkToCacheMessage(chunk));
       }
+      this.bumpWorldRevision();
     }
     if (oldPathWorker !== null) {
       void oldPathWorker.terminate().catch((error) => {
@@ -51726,14 +51995,17 @@ var Baritone = class extends EventEmitter {
    * worker when the packer finishes (asynchronously in production).
    */
   handleChunkColumnLoad(snapshot, _chunkX, _chunkZ) {
+    this.bumpWorldRevision();
     if (snapshot !== null) {
       this.pathWorker?.chunkLoad(snapshot);
     }
   }
   handleChunkColumnUnload(chunkX, chunkZ) {
+    this.bumpWorldRevision();
     this.pathWorker?.chunkUnload(chunkX, chunkZ);
   }
   handleBlockUpdate(x, y, z, stateId) {
+    this.bumpWorldRevision();
     this.pathWorker?.blockUpdate(x, y, z, stateId);
   }
   // ---- lifecycle ----

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createRequire } from 'node:module';
 import { findLandingSurface, freezeBody, mlgWithBest, needsMlg, planMlg } from '../src/body/mlg.ts';
+import { navigatorFor } from '../src/body/navigator.ts';
+import { createFakeNavigatorFixture } from './navigator_fake.ts';
 
 const mcData = createRequire(import.meta.url)('minecraft-data')('1.21.4');
 
@@ -1715,17 +1717,27 @@ test('船：眼高读不到时不发 boat 放置包', async () => {
   assert.equal(state.activateCalls, 0);
 });
 
-test('冻结身体：清控制状态并协作停止寻路/挖掘/physics', () => {
-  const calls: string[] = [];
-  const bot: any = {
-    clearControlStates: () => calls.push('controls'),
-    stopDigging: () => calls.push('dig'),
-    physics: { clearControlStates: () => calls.push('physics') },
-    pathfinder: { stop: () => calls.push('pathfinder') },
+test('冻结身体：清控制状态并停止 baritone 导航/输入/挖掘/physics', () => {
+  const fixture = createFakeNavigatorFixture({ position: { x: 0.5, y: 65, z: 0.5 }, health: 20 });
+  const bot = fixture.bot;
+  assert.equal(navigatorFor(bot).available, true, 'fixture 满足新 navigator 就绪条件');
+  fixture.controlState.forward = true;
+  fixture.controlState.jump = true;
+  let physicsCleared = 0;
+  bot.physics = {
+    clearControlStates: () => {
+      physicsCleared += 1;
+    },
   };
   freezeBody(bot);
-  assert.ok(calls.includes('controls'));
-  assert.ok(calls.includes('dig'));
-  assert.ok(calls.includes('physics'));
-  assert.ok(calls.includes('pathfinder'), '经 navigator.stop 协作停止寻路');
+  assert.equal(fixture.controlState.forward, false, '身体控制状态被冻结');
+  assert.equal(fixture.controlState.jump, false, '跳跃输入被冻结');
+  assert.ok(fixture.clearControlStatesCalls >= 1, '清身体控制状态');
+  assert.ok(fixture.pathingBehavior.forceCancelCalls >= 1, '经 navigator.stop 触发 baritone forceCancel');
+  assert.ok(fixture.inputOverrideHandler.clearAllKeysCalls >= 1, '清 baritone 输入');
+  assert.ok(fixture.inputOverrideHandler.releaseOwnedControlsCalls >= 1, '释放 baritone 占用的控制');
+  assert.ok(fixture.inputOverrideHandler.stopBreakingCalls >= 1, '停止 baritone 挖掘');
+  assert.ok(fixture.stopDiggingCalls >= 1, '停止挖掘');
+  assert.equal(physicsCleared, 1, 'physics 控制状态也冻结');
+  assert.equal(fixture.pathingBehavior.forceCancelCalls, 1, '单次冻结只触发一次 forceCancel');
 });

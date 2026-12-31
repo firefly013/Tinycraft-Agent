@@ -7,7 +7,7 @@
  * （测试/未来 mineflayer 暴露）直接采用；着地标志缺失时只把真实下行位置差当作下落证据
  * （与 MLG 下落证据同口径）；位置完全读不到时上下文不带 fallDistance（未知，不编造 0）。
  *
- * 三叉戟投掷不是身体动作（attack 只走 mineflayer-pvp 近战，没有投掷三叉戟路径），所以运行时
+ * 三叉戟投掷不是身体动作（attack 只走近战，没有投掷三叉戟路径），所以运行时
  * 上下文不提供 thrown；WeaponAttackContext.thrown 只由显式投掷伤害计算传入。
  */
 import { finitePosition } from '../shared/live_state.ts';

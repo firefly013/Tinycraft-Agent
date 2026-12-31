@@ -13,10 +13,16 @@ export class WorldMirror implements LoadedChunkSource {
   readonly minY: number
   readonly height: number
   private readonly chunks = new Map<string, ChunkLoadMessage>()
+  private revisionValue = 0
 
   constructor (minY: number, height: number) {
     this.minY = minY
     this.height = height
+  }
+
+  /** Monotonic revision of the mirrored loaded-chunk block states (BreakGuardWorld.revision). */
+  get revision (): number {
+    return this.revisionValue
   }
 
   get loadedChunkCount (): number {
@@ -25,13 +31,16 @@ export class WorldMirror implements LoadedChunkSource {
 
   applyChunkLoad (message: ChunkLoadMessage): void {
     this.chunks.set(chunkKey(message.chunkX, message.chunkZ), message)
+    this.revisionValue++
   }
 
   applyChunkUnload (message: ChunkUnloadMessage): void {
     this.chunks.delete(chunkKey(message.chunkX, message.chunkZ))
+    this.revisionValue++
   }
 
   applyBlockUpdate (message: BlockUpdateMessage): void {
+    this.revisionValue++
     const chunk = this.chunks.get(chunkKey(message.x >> 4, message.z >> 4))
     if (chunk === undefined) {
       return

@@ -303,6 +303,9 @@ if (port !== null) {
       settings: new Settings(),
       postMessage: message => port.postMessage(message)
     }
+    // Signal successful initialization before any queued request results so the main thread can
+    // distinguish a healthy worker from a fatal startup failure (bad setup module / early crash).
+    port.postMessage({ type: 'ready' })
     handler = message => {
       const result = handleWorkerMessage(message, state)
       if (result !== null) {

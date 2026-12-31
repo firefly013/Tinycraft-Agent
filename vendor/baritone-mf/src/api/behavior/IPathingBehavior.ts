@@ -54,9 +54,43 @@ export abstract class IPathingBehavior extends AbstractGameEventListener impleme
    */
   abstract pathStart(): BetterBlockPos
 
-  /** Last failed search reason (proven exhausted vs timeout); null when unavailable/success. */
+  /**
+   * Last failed search reason (proven exhausted, non-terminal timeout, or engine exception);
+   * null when unavailable / after a successful search or a new session reset.
+   */
   getLastCalcFailureReason (): PathFailureReason | null {
     return null
+  }
+
+  /** Error text for a search failure with reason 'exception'; null otherwise. */
+  getLastCalcError (): string | null {
+    return null
+  }
+
+  /**
+   * Monotonic goal-session epoch. Incremented whenever a new goal/search session begins (new
+   * goal request, direct search request for a new goal) and on explicit cancellation;
+   * continuation/plan-ahead searches and automatic timeout retries of an in-flight goal keep
+   * the same epoch. Failures record the epoch at which they happened (see
+   * getLastCalcFailureEpoch): listeners or pollers can compare that with the current epoch (or
+   * with the epoch captured right after starting their goto) to ignore stale failures.
+   */
+  getGoalEpoch (): number {
+    return 0
+  }
+
+  /** Epoch in which the last recorded calc failure happened; 0 when no failure is recorded. */
+  getLastCalcFailureEpoch (): number {
+    return 0
+  }
+
+  /**
+   * Start a new goal/search session: advances getGoalEpoch() and clears stale failure/timeout
+   * state and queued failure events. Concrete PathingBehavior implements; default no-op for
+   * minimal test doubles.
+   */
+  beginGoalSession (): number {
+    return this.getGoalEpoch()
   }
 
   /** Whether the latest search tick ended in a retryable timeout. */

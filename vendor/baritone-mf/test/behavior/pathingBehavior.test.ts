@@ -124,6 +124,7 @@ function makeEnv (options: { worker?: PathWorkerSearchLike, settings?: Settings 
   const inputs = new RecordingInputHandler()
   const worker = new FakeWorker()
   const events: PathEvent[] = []
+  const pathEventHooks: Array<(event: PathEvent) => void> = []
   const logs = { direct: [] as string[], debug: [] as string[] }
   const calcFailedAtPreTick: boolean[] = []
   const control = {
@@ -153,7 +154,12 @@ function makeEnv (options: { worker?: PathWorkerSearchLike, settings?: Settings 
     }),
     getPathingBehavior: () => behavior,
     getPathingControlManager: () => control,
-    getGameEventHandler: () => ({ onPathEvent: (event: PathEvent) => events.push(event) }),
+    getGameEventHandler: () => ({
+      onPathEvent: (event: PathEvent) => {
+        events.push(event)
+        for (const hook of pathEventHooks) hook(event)
+      }
+    }),
     getElytraProcess: () => undefined,
     getInventoryBehavior: () => ({ hasGenericThrowaway: () => false }),
     logDirect: (message: string) => logs.direct.push(message),
@@ -164,7 +170,10 @@ function makeEnv (options: { worker?: PathWorkerSearchLike, settings?: Settings 
   behavior = new PathingBehavior(baritone, { worker: options.worker ?? worker })
   return {
     world, player, settings, ctx, inputs, worker, events, logs, control, calcFailedAtPreTick,
-    lookTargets, baritone, behavior, spawnerLocations, entities
+    lookTargets, baritone, behavior, spawnerLocations, entities,
+    onPathEvent: (hook: (event: PathEvent) => void) => {
+      pathEventHooks.push(hook)
+    }
   }
 }
 
@@ -273,15 +282,19 @@ describe('PathingBehavior', () => {
     expect(env.events).not.toContain(PathEvent.CALC_FAILED)
   })
 
-  it('dispatches CALC_FAILED on failure, but not on exception or cancellation (upstream semantics)', async () => {
+  it('dispatches CALC_FAILED on failure and exception, but not on cancellation', async () => {
     // failure
     {
       const env = makeEnv()
       tick(env)
       startGoal(env, new GoalBlock(1, 64, 0))
+      const epoch = env.behavior.getGoalEpoch()
       env.worker.resolve(0, { status: 'failure', positions: null, steps: null, numNodesConsidered: 3 })
       await flush()
       expect(env.behavior.getInProgress()).toBeNull()
+      expect(env.behavior.getLastCalcFailureReason()).toBe('exhausted')
+      expect(env.behavior.getLastCalcFailureEpoch()).toBe(epoch)
+      expect(env.behavior.getLastCalcError()).toBeNull()
       tick(env, 1)
       expect(env.events).toContain(PathEvent.CALC_FAILED)
       // Processes observe calcFailedLastTick during preTick on the tick after the event dispatch.
@@ -290,13 +303,15 @@ describe('PathingBehavior', () => {
       expect(env.behavior.calcFailedLastTick()).toBe(false)
     }
 
-    // exception outcome: logged, no CALC_FAILED (upstream PathingBehavior excludes EXCEPTION)
+    // exception outcome: recorded as 'exception' with its error text and dispatched as CALC_FAILED
+    // so the goal process can stop instead of retrying the failing worker every tick.
     {
       const env = makeEnv()
       const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
       try {
         tick(env)
         startGoal(env, new GoalBlock(1, 64, 0))
+        const epoch = env.behavior.getGoalEpoch()
         env.worker.resolve(0, {
           status: 'exception',
           positions: null,
@@ -307,8 +322,12 @@ describe('PathingBehavior', () => {
         await flush()
         expect(consoleError).toHaveBeenCalledWith('Pathing exception: worker exploded')
         expect(env.behavior.getInProgress()).toBeNull()
+        expect(env.behavior.getLastCalcFailureReason()).toBe('exception')
+        expect(env.behavior.getLastCalcError()).toBe('worker exploded')
+        expect(env.behavior.getLastCalcFailureEpoch()).toBe(epoch)
         tick(env, 1)
-        expect(env.events).not.toContain(PathEvent.CALC_FAILED)
+        expect(env.events).toContain(PathEvent.CALC_FAILED)
+        expect(env.calcFailedAtPreTick.at(-1)).toBe(true)
         expect(env.events).not.toContain(PathEvent.CALC_FINISHED_NOW_EXECUTING)
       } finally {
         consoleError.mockRestore()
@@ -329,30 +348,35 @@ describe('PathingBehavior', () => {
     }
   })
 
-  it('logs a worker promise rejection as an exception without CALC_FAILED', async () => {
+  it('records a worker promise rejection as an exception and dispatches CALC_FAILED', async () => {
     const env = makeEnv()
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       tick(env)
       startGoal(env, new GoalBlock(1, 64, 0))
+      const epoch = env.behavior.getGoalEpoch()
       env.worker.reject(0, new Error('worker crashed'))
       await flush()
       expect(consoleError).toHaveBeenCalledWith('Pathing exception: worker crashed')
       expect(env.behavior.getInProgress()).toBeNull()
       expect(env.behavior.getCurrent()).toBeNull()
+      expect(env.behavior.getLastCalcFailureReason()).toBe('exception')
+      expect(env.behavior.getLastCalcError()).toBe('worker crashed')
+      expect(env.behavior.getLastCalcFailureEpoch()).toBe(epoch)
       tick(env, 1)
-      expect(env.events).not.toContain(PathEvent.CALC_FAILED)
+      expect(env.events).toContain(PathEvent.CALC_FAILED)
     } finally {
       consoleError.mockRestore()
     }
   })
 
-  it('treats a malformed worker path descriptor as a logged exception without CALC_FAILED', async () => {
+  it('treats a malformed worker path descriptor as an exception with error text and CALC_FAILED', async () => {
     const env = makeEnv()
     const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
       tick(env)
       startGoal(env, new GoalBlock(2, 64, 0))
+      const epoch = env.behavior.getGoalEpoch()
       // TRAVERSE_EAST from (0,64,0) must end at (1,64,0), not (2,64,0).
       env.worker.resolve(0, success(
         [[0, 64, 0], [2, 64, 0]],
@@ -362,8 +386,11 @@ describe('PathingBehavior', () => {
       expect(consoleError).toHaveBeenCalled()
       expect(env.behavior.getCurrent()).toBeNull()
       expect(env.behavior.getInProgress()).toBeNull()
+      expect(env.behavior.getLastCalcFailureReason()).toBe('exception')
+      expect(env.behavior.getLastCalcError()).toMatch(/does not match/)
+      expect(env.behavior.getLastCalcFailureEpoch()).toBe(epoch)
       tick(env, 1)
-      expect(env.events).not.toContain(PathEvent.CALC_FAILED)
+      expect(env.events).toContain(PathEvent.CALC_FAILED)
     } finally {
       consoleError.mockRestore()
     }
@@ -409,7 +436,10 @@ describe('PathingBehavior', () => {
 
     // This tick runs current.onTick() and, with planningTickLookahead (default 150) above the
     // remaining estimate (0), starts the next-segment search from the current path's destination.
+    const epochBeforePlan = env.behavior.getGoalEpoch()
     tick(env, 1)
+    // Continuation/plan-ahead searches stay within the same goal-session epoch.
+    expect(env.behavior.getGoalEpoch()).toBe(epochBeforePlan)
     expect(env.events).toContain(PathEvent.CALC_FINISHED_NOW_EXECUTING)
     expect(env.events).toContain(PathEvent.NEXT_SEGMENT_CALC_STARTED)
     expect(env.worker.requests).toHaveLength(2)
@@ -795,6 +825,7 @@ describe('PathingBehavior', () => {
       const env = makeEnv()
       tick(env)
       startGoal(env, new GoalBlock(1, 64, 0))
+      const epoch = env.behavior.getGoalEpoch()
       env.worker.resolve(0, {
         status: 'failure',
         positions: null,
@@ -804,6 +835,7 @@ describe('PathingBehavior', () => {
       })
       await flush()
       expect(env.behavior.getLastCalcFailureReason()).toBe('exhausted')
+      expect(env.behavior.getLastCalcFailureEpoch()).toBe(epoch)
       tick(env, 1)
       expect(env.events).toContain(PathEvent.CALC_FAILED)
       expect(env.behavior.calcFailedLastTick()).toBe(false) // reset on end-of-tick dispatch
@@ -815,6 +847,7 @@ describe('PathingBehavior', () => {
       const env = makeEnv()
       tick(env)
       startGoal(env, new GoalBlock(1, 64, 0))
+      const epoch = env.behavior.getGoalEpoch()
       env.worker.resolve(0, {
         status: 'failure',
         positions: null,
@@ -824,13 +857,118 @@ describe('PathingBehavior', () => {
       })
       await flush()
       expect(env.behavior.getLastCalcFailureReason()).toBe('timeout')
+      expect(env.behavior.getLastCalcFailureEpoch()).toBe(epoch)
+      expect(env.behavior.getLastCalcError()).toBeNull()
       expect(env.behavior.calcFailedLastTick()).toBe(false)
       expect(env.behavior.calcTimedOutLastTick()).toBe(true)
       tick(env, 1)
       expect(env.events).not.toContain(PathEvent.CALC_FAILED)
       expect(env.behavior.calcFailedLastTick()).toBe(false)
       expect(env.behavior.calcTimedOutLastTick()).toBe(false) // reset after dispatch tick
+
+      // A new goal/search session clears the timeout state and assigns its own epoch.
+      expect(startGoal(env, new GoalBlock(2, 64, 0))).toBe(true)
+      expect(env.behavior.getGoalEpoch()).toBeGreaterThan(epoch)
+      expect(env.behavior.getLastCalcFailureReason()).toBeNull()
+      expect(env.behavior.getLastCalcFailureEpoch()).toBe(0)
+      expect(env.behavior.calcTimedOutLastTick()).toBe(false)
     }
+  })
+
+  it('clears stale failure state and drops a queued old CALC_FAILED when a new goal starts', async () => {
+    const env = makeEnv()
+    tick(env)
+    expect(startGoal(env, new GoalBlock(1, 64, 0))).toBe(true)
+    const oldEpoch = env.behavior.getGoalEpoch()
+    env.worker.resolve(0, {
+      status: 'failure',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 3,
+      failureReason: 'exhausted'
+    })
+    await flush()
+    expect(env.behavior.getLastCalcFailureReason()).toBe('exhausted')
+    expect(env.behavior.getLastCalcFailureEpoch()).toBe(oldEpoch)
+
+    // Cancel/supersede with a new goal before the old CALC_FAILED event is dispatched.
+    expect(startGoal(env, new GoalBlock(2, 64, 0))).toBe(true)
+    const newEpoch = env.behavior.getGoalEpoch()
+    expect(newEpoch).toBeGreaterThan(oldEpoch)
+    expect(env.behavior.getLastCalcFailureReason()).toBeNull()
+    expect(env.behavior.getLastCalcError()).toBeNull()
+    expect(env.behavior.getLastCalcFailureEpoch()).toBe(0)
+    expect(env.behavior.calcFailedLastTick()).toBe(false)
+    expect(env.behavior.calcTimedOutLastTick()).toBe(false)
+
+    tick(env, 1)
+    expect(env.events).not.toContain(PathEvent.CALC_FAILED)
+    expect(env.behavior.calcFailedLastTick()).toBe(false)
+
+    // The new search's own failure is attributed to its epoch, not the old one.
+    env.worker.resolve(1, {
+      status: 'failure',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 3,
+      failureReason: 'exhausted'
+    })
+    await flush()
+    expect(env.behavior.getLastCalcFailureReason()).toBe('exhausted')
+    expect(env.behavior.getLastCalcFailureEpoch()).toBe(newEpoch)
+    tick(env, 2)
+    expect(env.events).toContain(PathEvent.CALC_FAILED)
+  })
+
+  it('does not leave calcFailedLastTick set when a CALC_FAILED listener starts a new goal', async () => {
+    const env = makeEnv()
+    tick(env)
+    expect(startGoal(env, new GoalBlock(1, 64, 0))).toBe(true)
+    const oldEpoch = env.behavior.getGoalEpoch()
+    env.worker.resolve(0, {
+      status: 'failure',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 3,
+      failureReason: 'exhausted'
+    })
+    await flush()
+
+    let newEpoch = 0
+    env.onPathEvent((event) => {
+      if (event === PathEvent.CALC_FAILED) {
+        // A listener reacting to the old failure immediately starts a new goto.
+        newEpoch = env.behavior.beginGoalSession()
+        env.behavior.secretInternalSetGoalAndPath(
+          new PathingCommand(new GoalBlock(2, 64, 0), PathingCommandType.SET_GOAL_AND_PATH)
+        )
+      }
+    })
+    tick(env, 1)
+    expect(newEpoch).toBeGreaterThan(oldEpoch)
+    expect(env.behavior.getGoalEpoch()).toBe(newEpoch)
+    expect(env.behavior.calcFailedLastTick()).toBe(false)
+    expect(env.behavior.getLastCalcFailureReason()).toBeNull()
+    expect(env.behavior.getLastCalcError()).toBeNull()
+    expect(env.behavior.getLastCalcFailureEpoch()).toBe(0)
+    expect(env.worker.requests).toHaveLength(2)
+  })
+
+  it('drops a late outcome from a search superseded by a new goal session', async () => {
+    const env = makeEnv()
+    tick(env)
+    expect(startGoal(env, new GoalBlock(1, 64, 0))).toBe(true)
+    const oldEpoch = env.behavior.getGoalEpoch()
+    // New goal session begins while the old search is still in flight.
+    env.behavior.beginGoalSession()
+    const newEpoch = env.behavior.getGoalEpoch()
+    expect(newEpoch).toBeGreaterThan(oldEpoch)
+    // Old worker resolves with success: it must not become the new session's executor.
+    env.worker.resolve(0, success([[0, 64, 0], [1, 64, 0]], [eastStep(0)]))
+    await flush()
+    expect(env.behavior.getCurrent()).toBeNull()
+    expect(env.behavior.getInProgress()).toBeNull()
+    expect(env.worker.cancelCount).toBeGreaterThan(0)
   })
 
   it('cancelForBreakGuard cancels the current path and replans on the next tick', async () => {
