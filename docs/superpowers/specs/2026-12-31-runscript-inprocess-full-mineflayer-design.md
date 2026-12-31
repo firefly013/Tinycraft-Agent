@@ -1,7 +1,7 @@
 # RunScript 进程内完整 Mineflayer 暴露设计
 
 - 日期：2026-12-31
-- 状态：待用户审批（brainstorming 产出）
+- 状态：已批准（2026-12-31 用户确认采用方案 A；实施计划见 `docs/superpowers/plans/2026-12-31-runscript-inprocess-full-mineflayer.md`）
 - 关联：用户 2026-12-31 确认方向：脚本自由度太低；最初不暴露完整 Mineflayer 有安全与可控性理由，但现在应尽量提高暴露面和自由度，并选定方案 A（进程内完整暴露，见第 4 节）。此前 2026-12-29 已完成的脚本反射覆盖扩展（`mlg` 等六种反射均可 `claim`）保持有效。
 
 ## 1. 现状与动机
