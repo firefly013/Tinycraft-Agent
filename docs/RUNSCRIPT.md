@@ -1,8 +1,10 @@
 # RunScript 标准库参考与教程
 
-`RunScript` 让模型写一段 JavaScript，在身体侧的隔离沙箱里连续调用现有动作原语。整段脚本算一个占用身体的动作：调用后工具立刻返回 `Accepted` 并结束当前回合，脚本完成或失败时再用一条 Tool 事件把完整结果交回并唤醒模型。
+`RunScript` 让模型写一段 JavaScript，在机器人所在的宿主进程内运行，直接持有当前连接的真实 Mineflayer `bot` 对象，同时保留一组受控动作函数与只读观测接口。整段脚本算一个占用身体的动作：调用后工具立刻返回 `Accepted` 并结束当前回合，脚本完成或失败时再用一条 Tool 事件把完整结果交回并唤醒模型。
 
-本文档是脚本作者（模型）和人共用的参考：先讲执行模型与语言环境，再给出全部全局接口、动作函数、观测对象、错误与生命周期语义，最后是可直接照抄的教程示例和常见陷阱。
+本文档是脚本作者（模型）和人共用的参考：先讲执行模型与语言环境、原始 `bot` 与受控便利层，再给出全部动作函数、只读接口、错误与生命周期语义，最后是可直接照抄的教程示例和常见陷阱。
+
+术语：**宿主进程**是运行 Mineflayer 会话、身体原语、反射与 Runner 的主 Node 进程；**脚本会话**是一次 `RunScript` 从开始执行到成功、失败、超时、被 `Stop` 或死亡/断线终止的执行实例；**受控便利层**是动作函数、`observe()`、`locateBlock()`、`print`/`console`、`sleep`、`reflexes.claim/release`；**原始 bot 路径**是脚本直接操作真实 `bot`（含插件对象与 `bot._client`）的路径，不经过受控便利层的校验、队列与守卫；**单写者**指控制面同一时刻只允许一个执行者（模型动作或反射）持有身体锁；**挂起/恢复**指反射抢占脚本时会话不终止，反射结束后继续当前调用与后续执行。
 
 > 模型在提示词里看到的 `RunScript` 说明与本文核心契约一致；其中动作函数清单由工具声明与工具文案生成，新增动作或参数时会自动出现在模型看到的说明里。本文档需要与 `src/body/catalog.ts`、`src/prompts.ts` 保持同步；非脚本的工具调用契约与槽位/观察守卫见 [`TOOLS.md`](TOOLS.md)，建筑与下界脚本的流程见 [`BUILDING.md`](BUILDING.md) / [`NETHER.md`](NETHER.md)。
 
@@ -13,43 +15,79 @@
 - 需要循环或条件判断的多步任务：收集 N 个木头、挖到目标数量、反复尝试直到满足条件。
 - 连续调用多个动作，中间不需要模型逐步决策：走过去 → 挖 → 捡 → 返回摘要。
 - 需要把多步操作作为一个不可分割的身体动作执行，并希望中途被反射打断时能自动挂起/继续。
-- 想在代码里显式接管战斗、逃跑或进食反射，避免自动层打断自己的节奏。
+- 要在代码里显式接管战斗、逃跑或进食反射，避免自动层打断自己的节奏。
+- 需要直接使用 Mineflayer 能力：同步查询方块/实体/背包、监听世界事件、调用未封装进工具的方法、使用插件对象或 `bot._client`，以及用 `importModule` 构造生态对象。
 
 不适合：
 
 - 单个动作就能完成的事：直接调用对应工具更短、更清楚。
 - 需要模型在看到每一步结果后重新规划的任务：拆成多轮工具调用更合适。
-- 需要访问 Mineflayer 原始对象或文件系统的任务：沙箱不提供这些能力。
+- 需要执行不可信代码或来源不可靠的文本：脚本按可信代码在机器人进程内运行，不是安全沙箱（见 3.6）。
+- 需要长时间同步 CPU 计算或同步死循环的任务：会阻塞整个机器人进程，超时与 `Stop` 都无法打断（见第 9 节）。
 
 ## 2. 一次脚本的完整生命周期
 
 1. 模型调用 `RunScript({ code, timeoutSeconds, descriptions })`。
-2. 工具立刻返回 `Accepted` 并结束本轮；脚本开始在身体侧执行，占用身体。
-3. 脚本内部可以 `await` 任意多个动作函数、观测接口、`print`、`sleep`、反射声明。内部调用不会逐条产生模型可见事件或唤醒。
+2. 工具立刻返回 `Accepted` 并结束本轮；脚本开始在宿主进程内执行，占用身体。
+3. 脚本内部可以 `await` 任意多个动作函数、观测接口、`print`、`sleep`、反射声明，也可以直接操作真实 `bot`、使用 `setTimeout` 等定时器、用 `importModule(specifier)` 加载已安装包、响应 `signal`。内部受控调用不会逐条产生模型可见事件或唤醒。
 4. 脚本结束（`return` 或运行到底）或失败（异常/超时/停止）：
    - 正常结束或可报告失败：发一条 Tool 完成事件，唤醒模型；事件文本包含完整返回值、输出、错误和出错行。
-   - `Stop`、死亡、断线：终止子进程，不补发完成事件；按这些路径原本的规则处理。
-5. 脚本运行期间，世界事件按现有规则记录：直接玩家消息仍可立即叫醒模型回话（脚本转后台继续），其他事件等脚本结束一起可见；静默反射记录照常写入上下文。
+   - `Stop`、死亡、断线：终止脚本会话，不补发完成事件；按这些路径原本的规则处理（`Stop` 会执行当前受控动作的清理钩子；终止会话时中止当前受控动作、清理脚本计时器、abort `signal`）。
+5. 脚本运行期间，世界事件按现有规则记录：直接玩家消息仍可立即叫醒模型回话（脚本继续在后台运行），其他事件等脚本结束一起可见；静默反射记录照常写入上下文。
 6. 同一时刻只有一份脚本占身体；重复调用 `RunScript` 会回「已在跑」，其他动作调用会撞「身体正忙」。
+7. 每次连接/重连产生新的 `bot` 与新的身体实例；旧身体关闭时终止旧脚本会话，新脚本拿到当前连接的真实 `bot`，新连接不自动重跑旧脚本。
 
 脚本内部的动作调用**不**产生逐条 `tool.done` 事件，也不会每步唤醒模型。
 
 ## 3. 语言与执行环境
 
+### 3.1 语言与执行模型
+
 - `code` 是一个 **async 函数体**：可以直接写顶层 `await`，用 `return` 交出脚本返回值。
-- 支持标准 JavaScript（ES）语法与内置对象：`Object`、`Array`、`JSON`、`Math`、`Date`、`Promise`、`Map`、`Set` 等。
-- 可用全局接口（完整列表）：
-  - 动作函数：与当前工具表里占身体的动作工具同名（不含 `RunScript`；配置建筑时另有 `BuildAt` / `UndoBuild`）。
-  - 只读：`observe()`、`locateBlock(name, radius)`。
-  - 输出：`print(...)`；`console.log` / `console.info` / `console.warn` / `console.error` 等价于 `print`。
-  - 等待：`sleep(ms)`。
-  - 反射：`reflexes.claim(...names)`、`reflexes.release(...names)`。
-- **没有**的东西：Mineflayer 的 `bot` 对象、`require` / `import`、`process`、环境变量、`fetch` / 网络、文件系统、Node 定时器（用 `sleep` 代替）。`eval` / `Function` / `WebAssembly` 在上下文里存在但被沙箱禁用，调用会抛错（不是 `undefined`）。
-- 不能递归调用 `RunScript`；不能调用本地工具 `Stop`、`Finish`、`UpdateGoal`、`findBlock` 或建筑设计类工具（找方块用 `locateBlock`）。
+- 脚本在宿主进程内独立的 `vm` 上下文中运行，与宿主共享事件循环：脚本异步等待期间，物理 tick、网络、反射与模型循环照常运行；同步 CPU 计算会阻塞整个宿主进程（超时定时器、`Stop` 与网络也都无法处理）。
+- 支持标准 JavaScript（ES）语法、内置对象（`Object`、`Array`、`JSON`、`Math`、`Date`、`Promise`、`Map`、`Set` 等）与代码生成能力，`eval`、`Function` 等均可用。
+- 不能递归调用 `RunScript`；不能调用本地工具 `Stop`、`Finish`、`UpdateGoal`、`findBlock` 或建筑设计类工具（找方块用 `locateBlock` 或 `bot` 自己的查询方法）。
+
+### 3.2 原始 bot：完整 Mineflayer 对象
+
+全局 `bot` 是当前连接的真实 Mineflayer `bot` 对象，不序列化、不代理。脚本可以直接访问：
+
+- 同步查询与状态：`bot.blockAt`、`bot.findBlock`、`bot.findBlocks`、`bot.nearestEntity`、`bot.entities`、`bot.players`、`bot.inventory`、`bot.heldItem`、`bot.currentWindow`、`bot.game`、`bot.time`、`bot.registry`、`bot.entity`、`bot.world` 等属性与同步方法。
+- 异步动作与等待：`bot.dig`、`bot.placeBlock`、`bot.equip`、`bot.craft`、`bot.openContainer`、`bot.openFurnace`、`bot.clickWindow`、`bot.look`、`bot.lookAt`、`bot.waitForTicks`、`bot.sleep`、`bot.chat` 等全部 Mineflayer 方法。
+- 事件：`bot.on` / `bot.once` / `bot.off` / `bot.removeListener` 等 EventEmitter 接口；事件参数是真实对象（`Entity`、`Block`、`Window`、`ChatMessage` 等）。
+- 插件与底层：已加载插件对象（当前为 `bot.pathfinder`、`bot.pvp`、`bot.collectBlock`、`bot.tool` 等，随身体装配变化）、`bot._client` 协议客户端及其事件与发包方法。
+
+`bot` 是活引用：脚本修改的状态、添加的监听、发出的操作直接作用于当前会话；重连后旧引用随会话结束失效。原始 `bot` 路径不经过受控便利层的参数校验、串行队列、观察/挖掘/液体守卫、检查点、挂起与 `Stop` 清理，也不会被挂起暂停或撤销；需要这些保障时改用同名动作函数，需要独占身体时显式 `reflexes.claim(...)`（见 7.3）。
+
+### 3.3 受控便利层
+
+行为与既有脚本接口一致：
+
+- 动作函数：与当前工具表里占身体的动作工具同名（不含 `RunScript`；配置建筑时另有 `BuildAt` / `UndoBuild`），调用形式 `await 名字({...}) → Promise<string>`；参数校验、身体原语、观察/液体/挖掘守卫、检查点续做、串行队列与 `origin: 'model'` 全部沿用（详见第 4 节）。
+- 只读：`await observe()`（返回调用时刻的 `LiveState` 结构对象，与快照同源，不写观察记录）、`await locateBlock(name, radius=64)`（详见第 5 节）。
+- 输出：`print(...)`；`console.log` / `console.info` / `console.warn` / `console.error` 等价于 `print`。
+- 等待：`await sleep(ms)`（等待非负毫秒；会话结束时未决的 `sleep` 会以 `failed` 拒绝）。
+- 反射：`await reflexes.claim(...names)`、`await reflexes.release(...names)`；六个反射（`mlg`、`flee`、`combat`、`eat`、`hunt`、`pickup`）均可声明，语义与作用域自动释放不变（详见第 7 节）。
+
+### 3.4 动作函数调用约定
+
 - 动作函数接收一个参数对象（无参数时可写 `await 动作名()`），参数与同名工具完全一致；`descriptions` 可省略（自动填「脚本内调用 动作名」）；在脚本里传非字符串或空白的 `descriptions` 也会被自动替换成默认值，不会因此报 `bad_argument`。其余参数的校验会以 `bad_argument` 拒绝：未知参数、类型错误、缺少必填、声明中带范围/枚举的约束越界或枚举外（例如 `collectBlock` 的 `count`/`radius`/`scope`）。没有在声明里设约束的参数由动作原语处理，非法值通常以回执文字 resolve，不一定是 `bad_argument`。
 - 脚本里不存在的函数名是普通 JavaScript 错误（`ReferenceError`，未捕获时脚本失败类型为 `runtime`），不是 `bad_argument`；可用 `try/catch` 捕获。
-- 所有动作与观测调用**按发出顺序串行执行**：即使写成 `Promise.all`，底层也不会并行动身体；调用按到达顺序排队。反射声明调用是即时控制，不进动作队列。动作原语自身仍保留与直接调用时相同的执行逻辑与内部等待边界（`attack` 最长约 90 秒、`furnace smelt` 等待有上限等）；Runner 不设通用动作硬超时，脚本总墙钟由 `timeoutSeconds` 单独控制。
-- 脚本在独立子进程中运行，文件、网络、子进程权限都被关闭，且不继承父进程环境变量；脚本里只有本文列出的受控接口。
+- 所有动作与观测调用**按发出顺序串行执行**：即使写成 `Promise.all`，底层也不会并行动身体；调用按到达顺序排队。反射声明调用是即时控制，不进动作队列。动作原语自身仍保留与直接调用时相同的执行逻辑与内部等待边界（`attack` 最长约 90 秒、`furnace smelt` 等待有上限等）；Runner 不设通用动作硬超时，脚本总墙钟由 `timeoutSeconds` 单独控制。直接操作 `bot` 的原始路径不经过这个队列，脚本需自行协调它和受控调用的顺序。
+
+### 3.5 运行支持接口
+
+- **定时器与微任务**：`setTimeout`、`clearTimeout`、`setInterval`、`clearInterval`、`queueMicrotask`。注入的 `setTimeout` / `setInterval` 由脚本会话跟踪，在会话结束时（正常结束、失败、超时、`Stop`、死亡/断线）统一清理，回调不再触发；它们不返回 Promise，脚本自己用 `setTimeout` 构造的 Promise 在会话结束时不会被拒绝，`finally` 也不保证执行，需要可取消等待或清理时用 `sleep` 或 `signal`。与 `setTimeout` / `setInterval` 不同，未决的 `sleep` 会在会话结束时以 `kind="failed"` 被拒绝。`queueMicrotask` 不可取消；会话结束后才排入的微任务被忽略，已排入或正在执行的微任务同步抛错也不再归属脚本会话（错误回调被忽略）。仅注入的 `setTimeout` / `setInterval` / `queueMicrotask` 回调的**同步**异常由运行时捕获并以 `runtime` 终止脚本会话（`sleep` 没有回调，不是回调异常来源，见 8.2、8.3）。
+- **`await importModule(specifier)`**：按 ESM 动态导入已安装的包，供脚本使用生态对象，例如 `const { Vec3 } = await importModule('vec3')`、`const { goals } = await importModule('mineflayer-pathfinder')`。只接受裸包名：相对路径、绝对路径、`node:`/`file:` 等内置或 URL 形式说明符以 `kind="bad_argument"` 拒绝，导入失败以 `kind="failed"` 拒绝。返回**归一化模块对象**：ESM 命名导出与 `default` 保留，同时把 CommonJS `module.exports` 的自有可枚举属性提升到顶层，避免生态里大量 CJS 包只能经 `.default` 访问（`vec3`、`mineflayer-pathfinder`、`prismarine-block` 等均可直接解构）。不提供通用 `require`/`import` 语法或 Node 内置模块。
+- **`signal`**：一个 `AbortSignal`，在脚本会话结束时 abort（含正常完成、报错、超时、`Stop`、死亡/断线），供脚本清理自己挂在 `bot` 上的监听、外部定时器或后台循环；挂起/恢复不会 abort 它。可用 `signal.aborted` 与 `signal.addEventListener('abort', ...)` 感知。`abort` 监听器抛错不被捕获，会按宿主 `uncaughtException` 传播，监听器内部需自行 `try/catch`。
+- **通用运行时对象**：`Buffer`、`URL`、`TextEncoder`、`TextDecoder`、`AbortController`、`queueMicrotask`。
+
+### 3.6 不主动注入的宿主能力与安全边界
+
+- 上下文不主动提供 `process`、`require`、`import` 语法、`fetch`、Node 内置模块（`node:fs`、`node:net` 等）或环境变量；宿主只通过 3.2–3.5 列出的接口与对象进入脚本。
+- **这不是安全边界**：`RunScript` 不提供安全沙箱；`vm` 上下文只提供独立全局与内建对象，不隔离宿主对象图。脚本与机器人运行在同一宿主进程，可同步阻塞进程、抛未捕获异常、破坏 `bot` 状态，也能通过真实 `bot`、插件或宿主对象/原型链触达宿主进程的文件、网络或环境变量（包括 `.env` 中的密钥）。
+- 脚本代码由模型生成，按**可信代码**对待；游戏聊天等内容仍是不可信输入，模型可能被其诱导写出危险脚本。不要把外部来源的文本直接当代码执行，上线前需知悉脚本可访问宿主进程的风险。
+- 超时与 `Stop` 也不会撤销已经发出的原始 `bot` 操作或脚本挂上的监听（见第 9 节）；脚本需自行清理副作用。
 
 ## 4. 动作函数参考
 
@@ -324,7 +362,8 @@
 ## 6. 输出、等待与返回值
 
 - `print(...args)`：把参数用空格拼成一行写入输出；字符串原样，其余值尽量转 JSON 或字符串；`console.log/info/warn/error` 等价。所有输出按产生顺序收进回执的「输出：」段。
-- `await sleep(ms)`：等待非负毫秒数；无效值会 reject。等待期间脚本仍占身体，反射可以抢占并挂起它；墙钟计时不暂停。
+- `await sleep(ms)`：等待非负毫秒数；参数非有限值或负数会 reject `TypeError('sleep 需要非负毫秒数')`。等待用受会话跟踪的定时器实现，会话结束（正常、失败、超时、`Stop`、死亡/断线）时仍在等待的 `sleep` 会以 `kind="failed"` 被拒绝且定时器被清理，不会悬挂；`setTimeout` / `setInterval` 只被清理、不会拒绝脚本自建的 Promise（见 3.5）。等待期间脚本仍占身体，反射可以抢占并挂起受控调用队列；墙钟计时不暂停。
+- 定时器：`setTimeout` / `clearTimeout` / `setInterval` / `clearInterval` / `queueMicrotask` 的可用性、会话结束行为与回调同步异常归属见 3.5、8.2、8.3。
 - `return value`：作为脚本返回值。字符串原样显示；其它值按 JSON（两空格缩进）格式化；无法 JSON 序列化时退回字符串形式。不 `return` 则回执没有「返回值」段。
 - 回执完整包含返回值、输出、错误和出错行，**不做截断**。
 
@@ -344,15 +383,17 @@
 
 ### 7.1 默认行为：反射照常，脚本可被挂起
 
-反射（`mlg` 落地垫、`flee` 逃跑、`combat` 战斗、`eat` 进食、`hunt` 狩猎、`pickup` 拾取）默认全部生效，优先级高于脚本。脚本在等待动作、等待 `sleep` 或计算时被反射抢占：
+反射（`mlg` 落地垫、`flee` 逃跑、`combat` 战斗、`eat` 进食、`hunt` 狩猎、`pickup` 拾取）默认全部生效，优先级高于脚本。脚本作为可挂起动作接入控制面：反射抢占脚本时 Runner 调用 `suspend()`，反射结束后调用 `resume()` 让脚本回到原位置继续：
 
-1. 本次 `await` 暂停，脚本进程、变量、已有输出、声明都保留。
-2. 反射结束后脚本从原处继续。
-3. 正在等待的动作：
+1. 当前正在等待的受控调用被中止；脚本会话、变量、已有输出、反射声明都保留。
+2. 反射结束后脚本从原等待点继续。
+3. 正在等待的受控调用：
    - 可续做动作：自动从检查点恢复，原 `await` 继续等待直到拿到最终结果（见第 4 节各动作的「可续做」标注）。
    - 不可续做动作：恢复时该调用 reject `kind="interrupted"` 的错误，脚本可以 `try/catch` 后重试或改做别的。
    - 只读调用（`observe` / `locateBlock`）被挂起后自动重做。
 4. 变量状态不丢；挂起时间**计入** `timeoutSeconds` 墙钟。
+
+挂起只暂停受控便利层的调用队列，**不暂停**脚本 JS 本身的计时与计算（定时器、`sleep` 与计算照常继续）；**原始 `bot` 调用不受挂起控制**，不会被暂停或撤销，反射仍可能与脚本直接操作 `bot` 同时控制身体。需要独占身体时，脚本必须显式 `reflexes.claim(...)`（见 7.2）。
 
 ### 7.2 脚本覆盖反射
 
@@ -376,29 +417,34 @@ try {
 - 未被声明的其他反射仍可抢占并挂起脚本。声明不会终止已经在跑的反射（正常执行时脚本占着身体，不会有已运行的反射）。
 - 各反射的扫描与门卫语义：狩猎只在威胁集合为空且扫描状态已知时武装，路线预检缓存随世界变化与目标生命周期失效回收，预检作废（含起点位置不可读、搜索异常）不算目标不可达且不缓存，空成功路径另做近身可达性检查（取整坐标、GoalNear 半高起点 y+1、被围栏隔开等拒绝），追猎目标暂时超出 16 格仍跟踪，目标水状态未知/进水/路线失效立即放弃；拾取在完整威胁集合非空或状态未知时立即停止，寻路/等待期间遇威胁也立即中止且当前件不计入已捡，返回真实已捡数量（部分成功不按完全失败静默）；进食在饱食读不到时停止继续消耗。
 
+### 7.3 守卫与单写者边界
+
+- **受控便利层**：行为与既有动作工具一致——动作函数仍经参数校验、原语入口、观察守卫、液体/挖掘守卫、检查点、串行队列；反射覆盖仍经控制面。
+- **原始 bot 路径**：直接操作 `bot` 不经过上述校验、队列、守卫、控制面或检查点；它绕过观察守卫（槽位操作不要求先观察）、挖前/液体守卫与回执校验；`observe()` 也不会写入观察记录。原始路径与受控动作函数可以混用，脚本需自行保证它们不互相冲突。
+- **控制面**：整段脚本仍占用身体锁，Runner 仍把它视作一个动作；但身体锁只约束其他模型动作与反射的准入，不会阻止脚本内部的原始 `bot` 操作与反射并发。需要独占时显式 `reflexes.claim(...)`。
+
 ## 8. 错误与回执
 
 ### 8.1 调用错误（脚本可捕获）
 
-动作函数、`observe`、`locateBlock`、`reflexes` 调用失败时 reject 一个 Error 对象，带 `e.kind` 和 `e.message`，可用 `try/catch` 捕获：
+动作函数、`observe`、`locateBlock`、`reflexes`、`importModule` 与 `sleep` 调用失败时 reject 一个错误对象（`sleep` 参数非法为 `TypeError`；其余带 `e.kind` 和 `e.message`），可用 `try/catch` 捕获：
 
-| `e.kind`       | 触发情形                                                                                                                                              |
-| -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `bad_argument` | 参数校验失败：未知参数、参数类型/必填不对、声明中带范围/枚举的约束越界或枚举外；`reflexes` 名字未知或不可覆盖；`locateBlock` 名字为空或 `radius` 非法 |
-| `interrupted`  | 不可续做动作被反射打断（恢复时收到）；可重试                                                                                                          |
-| `failed`       | 底层动作抛错/执行失败（如施工前置检查失败）、`locateBlock` 未知方块或读取失败；物理拒绝如没路、够不着、挖不动、缺材料通常以回执文字 resolve，不在此列 |
+| `e.kind`       | 触发情形                                                                                                                                                                                                                    |
+| -------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `bad_argument` | 参数校验失败：未知参数、参数类型/必填不对、声明中带范围/枚举的约束越界或枚举外；`reflexes` 名字未知或不可覆盖；`locateBlock` 名字为空或 `radius` 非法；`importModule` 说明符不是裸包名（相对/绝对路径、`node:`/`file:` 等） |
+| `interrupted`  | 不可续做动作被反射打断（恢复时收到）；可重试                                                                                                                                                                                |
+| `failed`       | 底层动作抛错/执行失败（如施工前置检查失败）、`locateBlock` 未知方块或读取失败、`importModule` 导入失败；物理拒绝如没路、够不着、挖不动、缺材料通常以回执文字 resolve，不在此列                                              |
 
-注意：动作的物理拒绝与业务失败通常以**回执文字** resolve（如没路、够不着、挖不动、缺材料），不是 reject；需要确认结果时请结合 `observe()` / `locateBlock()` 检查世界状态。脚本里不存在的函数名（拼错动作名或试图调用 `stop()` 等未提供的本地工具）会抛普通 `ReferenceError`，未捕获时按 `runtime` 失败，而不是 `bad_argument`。没有在声明中设置范围/枚举约束的参数（例如 `BuildNetherPortal` 的 `radius`）由动作原语处理，非法值通常也以回执文字返回。
+注意：动作的物理拒绝与业务失败通常以**回执文字** resolve（如没路、够不着、挖不动、缺材料），不是 reject；需要确认结果时请结合 `observe()` / `locateBlock()` 或直接检查 `bot` 状态。脚本里不存在的函数名（拼错动作名或试图调用 `stop()` 等未提供的本地工具）会抛普通 `ReferenceError`，未捕获时按 `runtime` 失败，而不是 `bad_argument`。没有在声明中设置范围/枚举约束的参数（例如 `BuildNetherPortal` 的 `radius`）由动作原语处理，非法值通常也以回执文字返回。会话结束时仍在等待的 `sleep` 会以 `kind="failed"` 被拒绝，不会悬挂；`setTimeout` / `setInterval` 只被清理（回调不再触发），脚本自己用 `setTimeout` 构造的 Promise 不会被拒绝，`finally` 也不保证执行，需要可取消等待/清理时改用 `sleep` 或 `signal`。
 
 ### 8.2 脚本级失败（脚本接不住）
 
-| 失败类型 `kind`                           | 含义                                                                                                    | 脚本能否捕获                 |
-| ----------------------------------------- | ------------------------------------------------------------------------------------------------------- | ---------------------------- |
-| `syntax`                                  | 编译期代码语法错误；回执附「第 N 行：源码行」                                                           | 否                           |
-| `runtime`                                 | 未捕获的普通 JS 异常（含 `ReferenceError`、`TypeError`、运行时 `SyntaxError` 等）；尽量附出错行与源码行 | 否（未捕获时）               |
-| `bad_argument` / `interrupted` / `failed` | 未捕获的 API 错误沿用原 kind                                                                            | 未捕获时失败；捕获后脚本继续 |
-| `timeout`                                 | 达到 `timeoutSeconds` 指定墙钟超时                                                                      | 否                           |
-| `failed`                                  | 子进程崩溃或启动失败                                                                                    | 否                           |
+| 失败类型 `kind`                           | 含义                                                                                                                                                                                                           | 脚本能否捕获                 |
+| ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+| `syntax`                                  | 编译期代码语法错误；回执附「第 N 行：源码行」                                                                                                                                                                  | 否                           |
+| `runtime`                                 | 未捕获的普通 JS 异常（含 `ReferenceError`、`TypeError`、运行时 `SyntaxError` 等），以及注入的 `setTimeout`/`setInterval`/`queueMicrotask` 回调抛出的同步异常（`sleep` 不是回调异常来源）；尽量附出错行与源码行 | 否（未捕获时）               |
+| `bad_argument` / `interrupted` / `failed` | 未捕获的 API 错误沿用原 kind                                                                                                                                                                                   | 未捕获时失败；捕获后脚本继续 |
+| `timeout`                                 | 达到 `timeoutSeconds` 指定墙钟超时                                                                                                                                                                             | 否                           |
 
 失败回执格式：
 
@@ -412,14 +458,22 @@ try {
 
 （没有定位或没有输出时相应段落省略。）
 
+### 8.3 错误归属边界
+
+- 脚本主 async 函数的同步/异步异常归入该脚本的失败回执：其中 `await` 的受控调用、`importModule` 等 API 错误保留原 kind（如 `bad_argument` / `interrupted` / `failed`）；非 API 错误（含 `sleep` 参数非法等 `TypeError`）为 `runtime`，编译期语法错误为 `syntax`；能定位时尽量附行号与源码行。
+- 通过注入的 `setTimeout` / `setInterval` / `queueMicrotask` 回调抛出的**同步**异常由运行时捕获，以 `runtime` 终止脚本会话，避免常见定时回调异常直接带崩宿主进程；`sleep` 没有回调，不是回调异常来源。只捕获同步异常：回调内未 await/未 catch 的异步拒绝按下一条浮动 Promise 处理；`queueMicrotask` 不可取消，会话结束后的回调异常不再归属脚本会话（见 3.5）。
+- 任何未 await/未 catch 的浮动 Promise 拒绝（包括注入 API、动作函数、`sleep(...)` 返回的 Promise，以及原始 `bot`/`bot._client` 调用返回的 Promise）**不归属**脚本会话，按宿主 `unhandledRejection` 传播；直接挂在原始 `bot` / `bot._client` 上的监听器异常，以及 `signal` 的 `abort` 监听器抛错同样不被捕获，按宿主 `uncaughtException` 传播。这是可信代码前提下的已知风险；脚本应在监听器内部自行 `try/catch`，并用 `try/finally` 与 `signal` 清理监听（见第 10 节）。
+
 ## 9. 超时、停止、死亡与并发
 
-- **`timeoutSeconds`（必填）**：脚本允许运行的最长墙钟秒数（正整数，无上限）。从脚本开始执行算起，挂起时间也计入。到点强制杀死子进程并返回 `kind="timeout"` 的失败回执；若脚本正处于挂起，反射结束恢复时会拿到这条失败回执。脚本里无法捕获超时。
-- **没有能力调用次数上限**，没有固定内存上限，返回值和输出不截断。动作函数本身仍可能带有与直接调用相同的内部时限（见第 3 节说明）。
-- **Stop**：立即终止脚本进程，不产生完成事件；若脚本正在等待一个动作，该动作登记的清理钩子会先执行（例如正在 `smelt` 时的熔炉清空），清理结果出现在 Stop 回执里；如果脚本只是在 `sleep` 或计算，没有待清理的动作，直接停手。
-- **死亡/断线**：终止脚本，不补发完成事件；按正常死亡/断线流程处理（重生/重连唤醒一次等）。
-- **并发**：所有动作、`observe`、`locateBlock` 按发出顺序串行排队；`Promise.all` 不会让身体并行做多个动作。同一时刻只有一份脚本占身体。
-- **停止与恢复的边界**：脚本变量在挂起期间保留；被 Stop/死亡彻底终止后不保留、不重放。
+- **`timeoutSeconds`（必填）**：脚本允许运行的最长墙钟秒数（正整数，无上限）。从脚本开始执行算起，挂起时间也计入。到点时脚本会话以 `kind="timeout"` 失败收场：中止当前等待中的受控动作、清理脚本计时器、abort `signal`，后续受控调用/等待被拒绝；若脚本正处于挂起，反射结束恢复时会拿到这条失败回执。脚本里无法捕获超时。
+  - **限制**：超时定时器依赖事件循环；它不能打断同步 CPU 循环（事件循环被占住时定时器无法到期），也不能撤销脚本已发出的原始 `bot` 操作。后台 JS 若捕获了取消错误仍可能继续运行，但结果已固定为超时且 `signal` 已 abort。
+- **没有能力调用次数上限**，没有固定内存上限，返回值和输出不截断。动作函数本身仍可能带有与直接调用时相同的内部时限（见第 3.4 节说明）。
+- **Stop**：按有序停机流程终止脚本会话，不产生完成事件；若脚本正在等待一个受控动作，该动作登记的清理钩子会先执行（例如正在 `smelt` 时的熔炉清空），清理结果出现在 Stop 回执里；同时清理脚本计时器、abort `signal`、拒绝后续受控调用。如果脚本只是在 `sleep` 或计算，没有待清理的动作，直接停手。原始 `bot` 调用/监听不会被强制撤销（断线/死亡时由 Mineflayer 自身结束连接）；正在执行的同步脚本代码无法被中断，`Stop` 只能在它让出事件循环后生效。
+- **死亡/断线**：终止脚本会话、abort `signal`、清理计时器，不补发完成事件；`wireBody.close()` 关闭旧会话，新连接不自动重跑旧脚本；按正常死亡/断线流程处理（重生/重连唤醒一次等）。
+- **正常结束/失败**：返回格式、输出合并、错误行号与源码行、不截断规则不变；结束后清理脚本计时器、abort `signal`、丢弃脚本上下文。脚本对 `bot` 的监听、窗口、寻路、控制状态等原始副作用不会自动回滚，需脚本自行用 `try/finally` 与 `signal` 清理。
+- **并发**：所有受控动作、`observe`、`locateBlock` 按发出顺序串行排队；`Promise.all` 不会让身体并行执行多个受控动作。同一时刻只有一份脚本占身体。直接操作 `bot` 不经过该队列，可能与受控动作、其他脚本代码或反射并发，脚本需自行协调（独占时 `reflexes.claim(...)`）。
+- **停止与恢复的边界**：脚本变量与反射声明在挂起期间保留；被 Stop/死亡彻底终止后不保留、不重放。
 
 ## 10. 教程：从零写脚本
 
@@ -476,7 +530,7 @@ return '多次被打断，未能完成合成';
 - 如果用的是可续做动作（例如 `goTo`、`collectBlock`），不需要手动重试，原 `await` 会被自动恢复。
 - 其他 `kind`（如 `bad_argument`）通常是代码/参数问题，直接 `throw` 让回执报告更好。
 
-### 10.4 自己负责战斗：声明覆盖反射
+### 10.4 自己负责战斗或独占身体：声明覆盖反射
 
 ```js
 await reflexes.claim('combat');
@@ -490,6 +544,7 @@ try {
 要点：
 
 - 声明期间 `combat` 反射不会启动；`flee`、`eat`、`mlg` 等其他反射仍可抢占（需要的话分别 `claim`）。
+- 直接操作 `bot`（例如自己寻路、挖方块、拾取）时同样需要先 `claim` 相关反射（如 `pickup`、`flee`、`combat`），否则反射可能与原始 `bot` 操作同时控制身体；`claim` 只阻止声明的反射启动，不会让原始调用经过守卫、队列或挂起控制。
 - 用 `try/finally` 显式释放更清楚；即使忘写，脚本结束时也会自动释放。
 
 ### 10.5 使用观测、槽位地址与熔炉
@@ -529,17 +584,111 @@ return '等待超时';
 
 要点：
 
-- 脚本没有 `setTimeout`，等待用 `sleep(ms)`。
+- 等待可用 `sleep(ms)`，也可用 `setTimeout` / `setInterval` 等注入定时器；注入的 `setTimeout` / `setInterval` 在会话结束时只被清理（回调不再触发），脚本自己用 `setTimeout` 构造的 Promise 不会被拒绝、`finally` 不保证执行，可取消等待请用 `sleep` 或 `signal`。
 - 轮询期间脚本仍占身体；如果这时反射触发，脚本会被挂起，`sleep` 和挂起时间都计入 `timeoutSeconds`，记得给足超时。
-- 不要用无限循环；用明确次数或状态条件。
+- 不要用同步忙等或不退出的无限循环：同步循环会占住事件循环、阻塞整个机器人进程，`timeoutSeconds` 与 `Stop` 都无法打断；用明确次数或状态条件，并在循环里通过 `await sleep(...)` 或 `await bot.waitForTicks(...)` 让出事件循环。
 
-### 10.7 调试脚本
+### 10.7 直接操作真实 bot
+
+```js
+await reflexes.claim('pickup'); // 自己操作 bot 时，避免自动拾取反射同时控制身体
+try {
+  const here = bot.entity.position.floored();
+  const oreId = bot.registry.blocksByName.iron_ore.id;
+  const target = bot.findBlock({ matching: oreId, maxDistance: 32 });
+  if (!target) return '附近没有铁矿';
+  const at = target.position;
+  const block = bot.blockAt(at);
+  print('目标:', block?.name, at);
+  await bot.dig(target); // 原始 bot 调用：不经过挖前/液体守卫，也不能被挂起/Stop 撤销
+  return { here, target: { x: at.x, y: at.y, z: at.z }, dug: block?.name };
+} finally {
+  await reflexes.release('pickup');
+}
+```
+
+要点：
+
+- `bot` 是当前连接的真实 Mineflayer 对象：`bot.blockAt` 等同步方法立即返回，`bot.dig` 等异步方法返回 Promise；事件、插件对象与 `bot._client` 都可以直接使用。
+- 原始 `bot` 路径绕过受控便利层的参数校验、串行队列、观察/挖掘/液体守卫、检查点、挂起与 `Stop` 清理；需要这些保障时改用同名的受控动作函数。
+- 原始操作不会被反射挂起或 `Stop` 撤销；需要独占身体时先用 `reflexes.claim(...)` 声明相关反射，否则反射可能与脚本操作同时控制身体。
+- 直接改动 `bot` 状态或发出操作后要自己检查结果；失败与异常按普通 JavaScript Promise/异常处理。
+
+### 10.8 监听世界事件并清理
+
+```js
+const onChat = (username, message) => {
+  try {
+    if (username === bot.username) return;
+    print(`[聊天] ${username}: ${message}`);
+  } catch (e) {
+    print('监听处理出错：', e?.message ?? e);
+  }
+};
+bot.on('chat', onChat);
+const onAbort = () => {
+  try {
+    bot.off('chat', onChat);
+  } catch (e) {
+    print('abort 清理出错：', e?.message ?? e);
+  }
+};
+signal.addEventListener('abort', onAbort, { once: true });
+try {
+  for (let i = 0; i < 10; i++) {
+    if (bot.health < 10) return '血量过低，提前结束';
+    await sleep(500);
+  }
+  return '监听结束';
+} finally {
+  bot.off('chat', onChat);
+  signal.removeEventListener('abort', onAbort);
+}
+```
+
+要点：
+
+- 挂在 `bot`（或 `bot._client`）上的监听器不会随脚本结束自动移除；用 `try/finally` 和/或 `signal` 在会话结束时清理。
+- `bot` / `bot._client` 监听器与 `signal` 的 `abort` 监听器内部抛出的异常都不被捕获、不归属脚本会话，会按宿主 `uncaughtException` 传播；在监听器内部自行 `try/catch`。
+- `signal` 在会话结束时 abort（正常完成、报错、超时、`Stop`、死亡/断线都会触发），挂起/恢复不会 abort；适合作为后台循环与外部清理的停止信号。
+- 挂起只暂停受控便利层队列，不暂停原始监听与定时器；监听器在挂起期间仍可能触发。
+
+### 10.9 定时器、importModule 与 signal
+
+```js
+const { Vec3 } = await importModule('vec3');
+const { goals } = await importModule('mineflayer-pathfinder');
+let ticks = 0;
+const timer = setInterval(() => {
+  ticks++;
+}, 100);
+try {
+  const target = new Vec3(100.5, 64, 100.5);
+  await bot.waitForTicks(20);
+  return {
+    target: { x: target.x, y: target.y, z: target.z },
+    hasGoalBlock: typeof goals.GoalBlock === 'function',
+    ticks,
+  };
+} finally {
+  clearInterval(timer);
+}
+```
+
+要点：
+
+- `importModule(specifier)` 只接受裸包名；相对/绝对路径、`node:`/`file:` 等说明符会以 `bad_argument` 拒绝，导入失败以 `failed` 拒绝。返回的模块对象保留 ESM 命名导出与 `default`，并把 CJS `module.exports` 的自有可枚举属性提升到顶层，所以 `vec3`、`mineflayer-pathfinder` 可以直接解构。
+- `setTimeout` / `setInterval` 在会话结束时只被清理（回调不再触发），未决 `sleep` 会以 `failed` 拒绝；`queueMicrotask` 不可取消，会话结束后排入/执行的微任务同步异常会被忽略。脚本自己用 `setTimeout` 构造的 Promise 不会在会话结束时被拒绝，`finally` 不保证执行；需要可取消等待或清理用 `sleep` 或 `signal`。尽早 `clearTimeout`/`clearInterval` 可避免不再需要的回调继续执行。
+- 上下文还提供 `Buffer`、`URL`、`TextEncoder`、`TextDecoder`、`AbortController` 与 `queueMicrotask`；`eval`、`Function` 等标准 JavaScript 能力可用，但不主动提供 `process`、`require`、`import` 语法、`fetch` 或 Node 内置模块。这些限制不是安全边界，脚本仍按可信代码对待（见 3.6）。
+- 后台循环或外部资源清理可监听 `signal` 的 `abort` 事件，或使用 `try/finally`；脚本结束时 `signal` 会 abort。`abort` 监听器抛错不被捕获（按宿主 `uncaughtException` 传播），监听器内部自行 `try/catch`。
+
+### 10.10 调试脚本
 
 - 用 `print()` 打印关键步骤的观测值和动作回执；输出完整保留在回执里。
-- 动作失败通常 resolve 在回执文字里；用 `observe()` 核对结果。
-- 未捕获异常的失败回执会指出 kind、message、出错行和该行源码；先看第一处抛错点。
+- 动作失败通常 resolve 在回执文字里；用 `observe()`、`locateBlock()` 或直接读取 `bot` 状态核对结果。
+- 未捕获异常的失败回执会指出 kind、message、出错行和该行源码；先看第一处抛错点。注入定时器/微任务回调的同步异常会让脚本以 `runtime` 失败（见 8.3）。
 
-### 10.8 调用建筑与下界脚本
+### 10.11 调用建筑与下界脚本
 
 ```js
 // 仅当配置了建筑工具时可用：
@@ -558,16 +707,20 @@ return { portal };
 
 ## 11. 常见陷阱
 
-- **误以为 `Promise.all` 会并行动作**：实际按顺序串行执行；想让多个动作按特定顺序，直接依次 `await`。
-- **只靠 try/catch 判断动作成功**：物理拒绝/失败常写在 resolve 的回执文字里；结合观测确认。
+- **误以为 `Promise.all` 会并行受控动作**：受控动作、`observe`、`locateBlock` 都按发出顺序串行执行；想让多个动作按特定顺序，直接依次 `await`。直接操作 `bot` 的原始调用不经过这个队列，仍需自行协调。
+- **直接操作 `bot` 却忘了它绕过守卫与挂起**：原始 `bot` 调用不经过参数校验、观察/挖掘/液体守卫、检查点、串行队列、挂起与 `Stop` 清理，也不会被反射暂停；需要独占身体先 `reflexes.claim(...)`，需要守卫/续做保障用同名受控动作函数。监听器、窗口、寻路等原始副作用不会自动回滚，需用 `try/finally` 与 `signal` 清理。
+- **把同步循环当普通等待**：同步 CPU 计算或死循环会占住事件循环并阻塞整个机器人进程；`timeoutSeconds`、`Stop` 与网络都无法处理，只有脚本让出事件循环（`await sleep(...)` / `await bot.waitForTicks(...)`）后它们才生效。不要在脚本里写同步忙等，用明确的次数/状态条件并让出执行权。
+- **把 `RunScript` 当安全沙箱**：脚本按可信代码在宿主进程内运行，`vm` 不隔离宿主对象图；虽然不主动注入 `process`、`require`、`import`、`fetch` 或 Node 内置模块，脚本仍可经真实 `bot`、插件或原型链触达宿主进程能力。不要把不可信来源或游戏聊天文本直接当代码执行。
+- **只靠 try/catch 判断动作成功**：物理拒绝/失败常写在 resolve 的回执文字里；结合观测或直接读取 `bot` 状态确认。
 - **把所有错误都当成 `bad_argument`**：声明里没有约束的参数由动作原语处理，常以回执文字返回；调用不存在的函数是 `ReferenceError`（失败类型 `runtime`）。
 - **忘了 `interrupted` 只针对不可续做动作**：可续做动作自动恢复，不用重试；不可续做动作要自己处理或让脚本失败报告。
-- **以为 `claim` 能关闭所有反射**：只关闭声明的那几种；其他未声明反射仍会抢占。
-- **超时时间给太小**：`timeoutSeconds` 计入 `sleep`、挂起和所有等待；长任务、可能被反射打断的任务给足时间。
+- **以为 `claim` 能关闭所有反射**：只关闭声明的那几种；其他未声明反射仍会抢占，且 `claim` 不改变原始 `bot` 路径的守卫/挂起语义。
+- **超时时间给太小**：`timeoutSeconds` 计入 `sleep`、定时器等待、挂起和所有受控等待；长任务、可能被反射打断的任务给足时间。超时也无法打断同步阻塞代码或撤销已发出的原始 `bot` 操作。
 - **打印太多内容**：输出不会截断，全部进入模型下一轮上下文；只打印需要看的部分。
 - **在脚本里等模型/调用工具**：脚本不能调用 `RunScript`、`Finish`、`Stop`、`UpdateGoal`、`findBlock` 或建筑设计类本地工具；需要模型决策就结束脚本、用返回值汇报。
-- **依赖未提供的 JS 环境**：没有 `setTimeout`、`process`、`require`、`fetch`；`eval`/`Function`/`WebAssembly` 被禁用；等待用 `sleep`，数据读写只能通过动作函数和只读接口。
+- **忘记监听器与后台清理**：注入的 `setTimeout` / `setInterval` 在会话结束时只被清理（回调不再触发），未决 `sleep` 以 `failed` 拒绝；它们不会拒绝脚本自建的 Promise，`queueMicrotask` 也不可取消，可取消等待/清理用 `sleep` 或 `signal`。直接挂在 `bot` / `bot._client` 或 `signal` 上的监听器不会自动移除；用 `try/finally` 和 `signal` 清理。`bot` / `signal` 监听器内部抛错不归属脚本会话，需在监听器内 `try/catch`。
+- **误用模块加载与运行环境**：标准 JavaScript、`eval`/`Function`、`setTimeout`、`Buffer`、`URL`、`TextEncoder`/`TextDecoder`、`AbortController`、`queueMicrotask` 可用；不主动提供 `process`、`require`、`import` 语法、`fetch` 或 Node 内置模块。加载已安装生态包用 `await importModule('包名')`，只接受裸包名，相对/`node:` 等说明符报 `bad_argument`。
 
 ## 12. 模型提示词与动作清单的生成关系
 
-`src/prompts.ts` 中的 `RunScript` 文案是模型看到的静态参考；其中的 `{{SCRIPT_ACTIONS}}` 占位符由 `src/body/catalog.ts` 在构建工具目录时，根据动作声明和同名工具文案自动生成——新增动作或参数时，模型看到的动作函数参考会自动更新。`docs/RUNSCRIPT.md`（本文档）是面向人的完整教程与参考，新增/修改动作时需同步更新第 4 节；`docs/TOOLS.md`、`docs/BUILDING.md`、`docs/NETHER.md` 也覆盖同一批公开接口的说明。测试会检查每个占身体动作及其参数都出现在模型可见参考和本文档中。
+`src/prompts.ts` 中的 `RunScript` 文案是模型看到的静态参考；其中的 `{{SCRIPT_ACTIONS}}` 占位符由 `src/body/catalog.ts` 在构建工具目录时，根据动作声明和同名工具文案自动生成——新增动作或参数时，模型看到的动作函数参考会自动更新。`docs/RUNSCRIPT.md`（本文档）是面向人的完整教程与参考，新增/修改动作时需同步更新第 4 节；`docs/TOOLS.md`、`docs/BUILDING.md`、`docs/NETHER.md` 也覆盖同一批公开接口的说明。测试会检查核心接口与错误 token、每个占身体动作及其参数都出现在模型可见参考和本文档中。
