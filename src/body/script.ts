@@ -1,23 +1,27 @@
 /**
- * 身体侧脚本执行：RunScript 原语的运行时。
+ * 身体侧脚本执行：RunScript 原语的进程内会话运行时。
  *
- * 一个 RunScript 动作 = 一个受控子进程 + vm 上下文，通过 IPC 调用宿主提供的现有
- * 原语与只读观测。用户代码不接触 Mineflayer、文件、网络、进程能力。
+ * 每次 RunScript 在宿主进程内创建一个独立 vm 上下文（见 script_vm.ts），向脚本注入
+ * 当前连接的真实 Mineflayer `bot` 与受控便利层。受控动作/只读接口复用宿主原语与
+ * 参数校验，经单一串行队列执行；原始 `bot` 路径不经过这些队列与守卫，脚本按可信
+ * 代码运行（vm 不是安全边界）。
  *
  * 可挂起：反射抢占身体时 Runner 调 suspend()，当前等待中的原语被 abort 并挂起，
- * 脚本进程保留；Runner 之后调 resume()：可续做原语用检查点恢复，不可续做/只读
+ * 脚本会话保留；Runner 之后调 resume()：可续做原语用检查点恢复，不可续做/只读
  * 调用在脚本调用处收到 kind='interrupted' 错误（只读调用重做）。挂起时本次尝试
  * 以占位文本结算，Runner 因 interrupted 丢弃，最终完成时只发一条 tool.done。
  *
- * 超时完全由调用方参数 timeoutSeconds 指定（墙钟，从执行开始算起，挂起期间也计时）；
- * 没有能力调用次数上限，也没有固定内存上限。
+ * 超时完全由调用方参数 timeoutSeconds 指定（墙钟，从执行开始算起，挂起期间也计时），
+ * 到点以 timeout 结束会话并清理脚本计时器、abort signal；没有能力调用次数上限，也没有
+ * 固定内存上限。同步 CPU 阻塞无法被超时/Stop 打断（与宿主共享事件循环）。
  */
-import { fork, type ChildProcess } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
 import type { ActionContext } from '../shared/body.ts';
 import type { Primitive } from './primitives.ts';
+import { createScriptVm, ScriptApiError, type ScriptErrorInfo, type ScriptVm } from './script_vm.ts';
 
 export interface ScriptHost {
+  /** 当前连接的真实 Mineflayer bot，脚本上下文以 `bot` 全局直接持有。 */
+  bot: unknown;
   /** 脚本可以直接调用的动作原语名（不含 RunScript 自己）。 */
   actions: readonly string[];
   /** 复用 catalog 的参数校验；通过时返回补全默认值/descriptions 的参数。 */
@@ -43,13 +47,17 @@ export interface ScriptPrimitive extends Primitive {
   shutdown(): void;
 }
 
+const SESSION_ENDED_MESSAGE = '脚本会话已结束';
+
 type RpcOutcome = { ok: true; value: unknown } | { ok: false; error: { kind: string; message: string } };
 
 interface QueuedRpc {
-  id: number;
   method: 'action' | 'observe' | 'locateBlock';
   name?: string;
   args: Record<string, unknown>;
+  resolve: (value: unknown) => void;
+  reject: (error: Error) => void;
+  scriptSettled: boolean;
 }
 
 interface ActiveRpc extends QueuedRpc {
@@ -57,7 +65,7 @@ interface ActiveRpc extends QueuedRpc {
   checkpoint: unknown;
   interruptedBySuspend: boolean;
   abortedBySuspend: boolean;
-  settled: boolean;
+  outcomeSettled: boolean;
   outcome: RpcOutcome | null;
   done: Promise<void>;
   resolveDone: () => void;
@@ -77,8 +85,43 @@ interface AttemptInfo {
   onAbort: () => void;
 }
 
+function safeString(value: unknown): string {
+  try {
+    return String(value);
+  } catch {
+    // Object.create(null)、抛错 toString 等不可字符串化值统一回落固定文本
+    return '[unprintable]';
+  }
+}
+
+function safeStringField(error: unknown, key: string): string | undefined {
+  try {
+    if (error == null) return undefined;
+    const value = (error as Record<string, unknown>)[key];
+    return typeof value === 'string' ? value : undefined;
+  } catch {
+    // 读取 message getter / Proxy 抛错时视作字段不可读
+    return undefined;
+  }
+}
+
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return safeStringField(error, 'message') ?? safeString(error);
+}
+
+/**
+ * 把脚本上下文域传入的参数对象归一化成宿主对象。
+ *
+ * 跨 vm 上下文的对象/数组原型属于脚本域；JSON 往返把它们变成宿主普通对象/数组，
+ * 供参数校验、队列和 overrides 记录使用。不可 JSON 化的值保持原样，由校验拒绝。
+ */
+function toHostValue(value: unknown): unknown {
+  if (value === null || typeof value !== 'object') return value;
+  try {
+    return JSON.parse(JSON.stringify(value)) as unknown;
+  } catch {
+    return value;
+  }
 }
 
 function formatWall(ms: number): string {
@@ -97,17 +140,17 @@ function formatSuccess(returned: string | null, stdout: string): string {
   return sections.length === 0 ? '脚本执行完成（没有输出）' : sections.join('\n\n');
 }
 
-function formatFailure(kind: string, message: string, stdout: string, line?: number, source?: string): string {
-  const location = line == null ? '' : `\n第 ${line} 行${source == null ? '' : `：${source}`}`;
+function formatFailure(kind: unknown, message: unknown, stdout: string, line?: unknown, source?: unknown): string {
+  const location = line == null ? '' : `\n第 ${safeString(line)} 行${source == null ? '' : `：${safeString(source)}`}`;
   const output = stdout === '' ? '' : `\n\n输出：\n${stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout}`;
-  return `脚本失败（${kind}）：${message}${location}${output}`;
+  return `脚本失败（${safeString(kind)}）：${safeString(message)}${location}${output}`;
 }
 
 class ScriptSession {
   private readonly code: string;
   private readonly host: ScriptHost;
   private readonly timeoutMs: number;
-  private child: ChildProcess | null = null;
+  private runtime: ScriptVm | null = null;
   private stdout = '';
   private queue: QueuedRpc[] = [];
   private activeRpc: ActiveRpc | null = null;
@@ -126,40 +169,7 @@ class ScriptSession {
     this.host = host;
     this.timeoutMs = timeoutMs;
     this.deadline = Date.now() + timeoutMs;
-    try {
-      this.child = this.spawnChild();
-    } catch (error: unknown) {
-      this.finished = true;
-      this.terminalText = formatFailure('failed', `脚本进程启动失败：${errorText(error)}`, '');
-      return;
-    }
     this.armWallTimer();
-  }
-
-  private spawnChild(): ChildProcess {
-    const childPath = fileURLToPath(new URL('./script_child.ts', import.meta.url));
-    const permissionFlag = process.allowedNodeEnvironmentFlags.has('--permission')
-      ? '--permission'
-      : '--experimental-permission';
-    const child = fork(childPath, [], {
-      execArgv: [permissionFlag],
-      env: {},
-      serialization: 'json',
-      stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
-    });
-    child.on('message', (message: unknown) => this.onChildMessage(message));
-    child.on('error', (error: Error) => this.finishWithFailure('failed', `脚本进程启动失败：${error.message}`));
-    child.on('exit', (code, signal) => {
-      if (this.finished) return;
-      this.finishWithFailure(
-        'failed',
-        `脚本进程异常退出（${signal == null ? `退出码 ${code ?? '未知'}` : `信号 ${signal}`}）`,
-      );
-    });
-    child.on('spawn', () => {
-      this.sendToChild({ type: 'init', code: this.code, actions: [...this.host.actions] });
-    });
-    return child;
   }
 
   attempt(context: ActionContext): Promise<string> {
@@ -182,6 +192,7 @@ class ScriptSession {
       }
       context.signal.addEventListener('abort', info.onAbort, { once: true });
       if (this.desiredOverrides != null) context.overrides?.(this.desiredOverrides);
+      if (this.runtime == null) this.startRuntime();
       if (this.activeRpc?.interruptedBySuspend === true) {
         void this.resumeInterruptedRpc();
       } else {
@@ -204,7 +215,7 @@ class ScriptSession {
     }
     const req = this.activeRpc;
     if (req != null) {
-      if (!req.settled) {
+      if (!req.outcomeSettled) {
         req.abortedBySuspend = true;
         req.controller?.abort();
       }
@@ -221,8 +232,9 @@ class ScriptSession {
     }
     this.finished = true;
     this.terminalText = '';
-    // 脚本被 Stop/死亡/断线/模型指定超时终止时，正在等的身体原语也必须停手。
+    // 脚本被 Stop/死亡/断线/外部 abort 终止时，正在等的身体原语也必须停手。
     req?.controller?.abort();
+    this.failPendingRpcs();
     this.cleanup();
     if (info != null && !info.settled) {
       info.settled = true;
@@ -256,18 +268,7 @@ class ScriptSession {
       clearTimeout(this.wallTimer);
       this.wallTimer = null;
     }
-    this.killChild();
-  }
-
-  private killChild(): void {
-    const child = this.child;
-    this.child = null;
-    if (child == null) return;
-    try {
-      if (!child.killed) child.kill('SIGKILL');
-    } catch {
-      // 进程已经没了；忽略。
-    }
+    this.runtime?.terminate();
   }
 
   private armWallTimer(): void {
@@ -298,6 +299,7 @@ class ScriptSession {
     this.terminalText = text;
     // 指定超时/脚本自己结束时，正在等的身体原语也要停手。
     this.activeRpc?.controller?.abort();
+    this.failPendingRpcs();
     this.cleanup();
     if (info != null && !info.settled) {
       info.settled = true;
@@ -305,77 +307,168 @@ class ScriptSession {
     }
   }
 
-  private sendToChild(message: object): void {
-    const child = this.child;
-    if (child == null || !child.connected) return;
+  private resolveRpc(rpc: QueuedRpc, value: unknown): void {
+    if (rpc.scriptSettled) return;
+    rpc.scriptSettled = true;
+    rpc.resolve(value);
+  }
+
+  private rejectRpc(rpc: QueuedRpc, error: ScriptApiError): void {
+    if (rpc.scriptSettled) return;
+    rpc.scriptSettled = true;
+    rpc.reject(error);
+  }
+
+  private failPendingRpcs(): void {
+    const fail = (rpc: QueuedRpc): void => {
+      this.rejectRpc(rpc, new ScriptApiError('failed', SESSION_ENDED_MESSAGE));
+    };
+    if (this.activeRpc != null) fail(this.activeRpc);
+    const queued = this.queue;
+    this.queue = [];
+    for (const rpc of queued) fail(rpc);
+  }
+
+  private startRuntime(): void {
+    if (this.runtime != null || this.finished) return;
     try {
-      child.send(message);
-    } catch {
-      // 子进程已经断开；exit 处理器会收尾。
+      const runtime = createScriptVm({
+        bot: this.host.bot,
+        actions: this.host.actions,
+        action: (name, args) => this.action(name, args),
+        observe: () => this.observe(),
+        locateBlock: (name, radius) => this.locateBlock(name, radius),
+        setOverrides: (names) => this.setOverrides(names),
+        print: (text) => {
+          this.stdout += `${text}\n`;
+        },
+        onCallbackError: (info: ScriptErrorInfo) => {
+          if (this.finished) return;
+          this.finishWithText(formatFailure(info.kind, info.message, this.stdout, info.line, info.source));
+        },
+      });
+      this.runtime = runtime;
+      void runtime.run(this.code).then(
+        (outcome) => {
+          if (this.finished) return;
+          if (outcome.ok) {
+            this.finishWithText(formatSuccess(outcome.returned, this.stdout));
+          } else {
+            const err = outcome.error;
+            this.finishWithText(formatFailure(err.kind, err.message, this.stdout, err.line, err.source));
+          }
+        },
+        (error: unknown) => {
+          if (this.finished) return;
+          this.finishWithText(formatFailure('failed', errorText(error), this.stdout));
+        },
+      );
+    } catch (error: unknown) {
+      this.finished = true;
+      this.terminalText = formatFailure('failed', `脚本启动失败：${errorText(error)}`, this.stdout);
+      this.failPendingRpcs();
+      this.cleanup();
     }
   }
 
-  private reply(id: number, ok: boolean, value?: unknown, error?: { kind: string; message: string }): void {
-    this.sendToChild({
-      type: 'reply',
-      id,
-      ok,
-      ...(value === undefined ? {} : { value }),
-      ...(error == null ? {} : { error }),
+  private action(name: string, rawArgs: unknown): Promise<string> {
+    return new Promise<string>((resolve, reject) => {
+      if (this.finished) {
+        reject(new ScriptApiError('failed', SESSION_ENDED_MESSAGE));
+        return;
+      }
+      if (!this.host.actions.includes(name)) {
+        reject(new ScriptApiError('bad_argument', `没有可用的动作：${name || '（空）'}`));
+        return;
+      }
+      const args = toHostValue(rawArgs);
+      if (args != null && (typeof args !== 'object' || Array.isArray(args))) {
+        reject(new ScriptApiError('bad_argument', '动作参数必须是对象'));
+        return;
+      }
+      const validation = this.host.validateAction(name, args == null ? {} : (args as Record<string, unknown>));
+      if (!validation.ok) {
+        reject(new ScriptApiError('bad_argument', validation.message));
+        return;
+      }
+      this.queue.push({
+        method: 'action',
+        name,
+        args: validation.args,
+        resolve: (value) => resolve(value as string),
+        reject,
+        scriptSettled: false,
+      });
+      this.pumpRpc();
     });
   }
 
-  private onChildMessage(raw: unknown): void {
-    const msg = raw as Record<string, unknown> | null;
-    if (msg == null || typeof msg !== 'object') return;
-    if (msg.type === 'print') {
-      this.stdout += (typeof msg.text === 'string' ? msg.text : '') + '\n';
-      return;
-    }
-    if (msg.type === 'result') {
-      if (this.finished) return;
-      if (msg.ok === true) {
-        const returned = typeof msg.returned === 'string' ? msg.returned : null;
-        this.finishWithText(formatSuccess(returned, this.stdout));
-      } else {
-        const err = (msg.error ?? {}) as { kind?: unknown; message?: unknown; line?: unknown; source?: unknown };
-        const kind = typeof err.kind === 'string' ? err.kind : 'runtime';
-        const message = typeof err.message === 'string' ? err.message : '脚本执行失败';
-        const line = typeof err.line === 'number' ? err.line : undefined;
-        const source = typeof err.source === 'string' ? err.source : undefined;
-        this.finishWithText(formatFailure(kind, message, this.stdout, line, source));
-      }
-      return;
-    }
-    if (msg.type === 'rpc') {
-      const id = Number(msg.id);
-      const method = typeof msg.method === 'string' ? msg.method : '';
-      const rawArgs = msg.args;
-      const args =
-        rawArgs != null && typeof rawArgs === 'object' && !Array.isArray(rawArgs)
-          ? (rawArgs as Record<string, unknown>)
-          : {};
-      if (!Number.isInteger(id) || method === '') return;
-      this.handleRpc(id, method, args);
-    }
-  }
-
-  private handleRpc(id: number, method: string, args: Record<string, unknown>): void {
-    if (this.finished) return;
-    if (method === 'setOverrides') {
-      const raw = args.names;
-      if (!Array.isArray(raw) || raw.some((name) => typeof name !== 'string')) {
-        this.reply(id, false, undefined, { kind: 'bad_argument', message: 'reflexes.claim 需要反射名字符串' });
+  private observe(): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      if (this.finished) {
+        reject(new ScriptApiError('failed', SESSION_ENDED_MESSAGE));
         return;
       }
-      const names = [...new Set(raw as string[])];
+      this.queue.push({ method: 'observe', args: {}, resolve, reject, scriptSettled: false });
+      this.pumpRpc();
+    });
+  }
+
+  private locateBlock(name: unknown, radius: unknown): Promise<unknown> {
+    return new Promise<unknown>((resolve, reject) => {
+      if (this.finished) {
+        reject(new ScriptApiError('failed', SESSION_ENDED_MESSAGE));
+        return;
+      }
+      const blockName = typeof name === 'string' ? name : '';
+      const parsedRadius = radius == null ? 64 : radius;
+      if (blockName.trim() === '') {
+        reject(new ScriptApiError('bad_argument', 'locateBlock 需要方块 id'));
+        return;
+      }
+      if (
+        typeof parsedRadius !== 'number' ||
+        !Number.isInteger(parsedRadius) ||
+        parsedRadius < 8 ||
+        parsedRadius > 128
+      ) {
+        reject(new ScriptApiError('bad_argument', 'locateBlock 的 radius 要是 8–128 的整数'));
+        return;
+      }
+      this.queue.push({
+        method: 'locateBlock',
+        args: { name: blockName, radius: parsedRadius },
+        resolve,
+        reject,
+        scriptSettled: false,
+      });
+      this.pumpRpc();
+    });
+  }
+
+  private setOverrides(rawNames: unknown): Promise<null> {
+    return new Promise<null>((resolve, reject) => {
+      if (this.finished) {
+        reject(new ScriptApiError('failed', SESSION_ENDED_MESSAGE));
+        return;
+      }
+      if (!Array.isArray(rawNames)) {
+        reject(new ScriptApiError('bad_argument', 'reflexes.claim 需要反射名字符串'));
+        return;
+      }
+      const rawList = Array.from(rawNames as readonly unknown[]);
+      if (rawList.some((name) => typeof name !== 'string')) {
+        reject(new ScriptApiError('bad_argument', 'reflexes.claim 需要反射名字符串'));
+        return;
+      }
+      const names = [...new Set(rawList as string[])];
       for (const name of names) {
         if (!this.host.reflexNames.includes(name)) {
-          this.reply(id, false, undefined, { kind: 'bad_argument', message: `没有叫 ${name} 的反射` });
+          reject(new ScriptApiError('bad_argument', `没有叫 ${name} 的反射`));
           return;
         }
         if (!this.host.overridableReflexes.includes(name)) {
-          this.reply(id, false, undefined, { kind: 'bad_argument', message: `反射 ${name} 不可覆盖` });
+          reject(new ScriptApiError('bad_argument', `反射 ${name} 不可覆盖`));
           return;
         }
       }
@@ -383,57 +476,8 @@ class ScriptSession {
       if (!this.suspended && this.attemptInfo != null && !this.attemptInfo.settled) {
         this.attemptInfo.context.overrides?.(names);
       }
-      this.reply(id, true, null);
-      return;
-    }
-
-    if (method === 'action') {
-      const name = typeof args.name === 'string' ? args.name : '';
-      if (!this.host.actions.includes(name)) {
-        this.reply(id, false, undefined, { kind: 'bad_argument', message: `没有可用的动作：${name || '（空）'}` });
-        return;
-      }
-      const rawActionArgs = args.args;
-      if (rawActionArgs != null && (typeof rawActionArgs !== 'object' || Array.isArray(rawActionArgs))) {
-        this.reply(id, false, undefined, { kind: 'bad_argument', message: '动作参数必须是对象' });
-        return;
-      }
-      const validation = this.host.validateAction(
-        name,
-        rawActionArgs == null ? {} : (rawActionArgs as Record<string, unknown>),
-      );
-      if (!validation.ok) {
-        this.reply(id, false, undefined, { kind: 'bad_argument', message: validation.message });
-        return;
-      }
-      this.queue.push({ id, method: 'action', name, args: validation.args });
-      this.pumpRpc();
-      return;
-    }
-
-    if (method === 'observe') {
-      this.queue.push({ id, method: 'observe', args: {} });
-      this.pumpRpc();
-      return;
-    }
-
-    if (method === 'locateBlock') {
-      const name = typeof args.name === 'string' ? args.name : '';
-      const radius = args.radius == null ? 64 : args.radius;
-      if (name.trim() === '') {
-        this.reply(id, false, undefined, { kind: 'bad_argument', message: 'locateBlock 需要方块 id' });
-        return;
-      }
-      if (typeof radius !== 'number' || !Number.isInteger(radius) || radius < 8 || radius > 128) {
-        this.reply(id, false, undefined, { kind: 'bad_argument', message: 'locateBlock 的 radius 要是 8–128 的整数' });
-        return;
-      }
-      this.queue.push({ id, method: 'locateBlock', args: { name, radius } });
-      this.pumpRpc();
-      return;
-    }
-
-    this.reply(id, false, undefined, { kind: 'bad_argument', message: `未知脚本接口：${method}` });
+      resolve(null);
+    });
   }
 
   private pumpRpc(): void {
@@ -451,7 +495,7 @@ class ScriptSession {
       checkpoint: undefined,
       interruptedBySuspend: false,
       abortedBySuspend: false,
-      settled: false,
+      outcomeSettled: false,
       outcome: null,
       done,
       resolveDone,
@@ -470,9 +514,9 @@ class ScriptSession {
         req.method === 'observe'
           ? this.host.observe()
           : this.host.locateBlock(String(req.args.name), Number(req.args.radius));
-      this.reply(req.id, true, value);
+      this.resolveRpc(req, value);
     } catch (error: unknown) {
-      this.reply(req.id, false, undefined, { kind: 'failed', message: errorText(error) });
+      this.rejectRpc(req, new ScriptApiError('failed', errorText(error)));
     }
     this.completeRpc();
   }
@@ -487,7 +531,7 @@ class ScriptSession {
     const controller = new AbortController();
     req.controller = controller;
     req.abortedBySuspend = false;
-    req.settled = false;
+    req.outcomeSettled = false;
     req.outcome = null;
     let resolveDone = (): void => {};
     req.done = new Promise<void>((resolve) => {
@@ -501,27 +545,38 @@ class ScriptSession {
         req.checkpoint = value;
       },
     };
-    const work =
-      mode === 'invoke' ? this.host.invoke(name, args, context) : this.host.resume(name, args, context, checkpoint);
+    let work: Promise<string>;
+    try {
+      work = Promise.resolve(
+        mode === 'invoke' ? this.host.invoke(name, args, context) : this.host.resume(name, args, context, checkpoint),
+      );
+    } catch (error: unknown) {
+      // 宿主同步抛错与异步拒绝走同一失败结算路径
+      work = Promise.reject(error);
+    }
     work
       .then(
         (text) => {
-          req.settled = true;
+          req.outcomeSettled = true;
           req.outcome = { ok: true, value: text };
         },
         (error: unknown) => {
-          req.settled = true;
+          req.outcomeSettled = true;
           req.outcome = { ok: false, error: { kind: 'failed', message: errorText(error) } };
         },
       )
       .finally(() => {
         req.resolveDone();
-        if (this.finished) return;
+        if (this.finished) {
+          this.rejectRpc(req, new ScriptApiError('failed', SESSION_ENDED_MESSAGE));
+          this.completeRpc();
+          return;
+        }
         if (req.interruptedBySuspend || this.suspended) return;
         const outcome = req.outcome;
         if (outcome == null) return;
-        if (outcome.ok) this.reply(req.id, true, outcome.value);
-        else this.reply(req.id, false, undefined, outcome.error);
+        if (outcome.ok) this.resolveRpc(req, outcome.value);
+        else this.rejectRpc(req, new ScriptApiError(outcome.error.kind, outcome.error.message));
         this.completeRpc();
       });
   }
@@ -534,9 +589,9 @@ class ScriptSession {
     }
     await req.done;
     if (this.finished || this.suspended) return;
-    if (req.settled && !req.abortedBySuspend && req.outcome != null) {
-      if (req.outcome.ok) this.reply(req.id, true, req.outcome.value);
-      else this.reply(req.id, false, undefined, req.outcome.error);
+    if (req.outcomeSettled && !req.abortedBySuspend && req.outcome != null) {
+      if (req.outcome.ok) this.resolveRpc(req, req.outcome.value);
+      else this.rejectRpc(req, new ScriptApiError(req.outcome.error.kind, req.outcome.error.message));
       this.completeRpc();
       return;
     }
@@ -550,10 +605,10 @@ class ScriptSession {
       this.executeReadOnly(req);
       return;
     }
-    this.reply(req.id, false, undefined, {
-      kind: 'interrupted',
-      message: `动作 ${req.name ?? ''} 被反射打断，调用处收到 interrupted 错误`,
-    });
+    this.rejectRpc(
+      req,
+      new ScriptApiError('interrupted', `动作 ${req.name ?? ''} 被反射打断，调用处收到 interrupted 错误`),
+    );
     this.completeRpc();
   }
 
@@ -580,7 +635,7 @@ export function createScriptPrimitive(host: ScriptHost): { primitive: ScriptPrim
       return '参数不对：timeoutSeconds 必须是正整数';
     }
     const id = `s${++seq}`;
-    const session = new ScriptSession(String(args.code ?? ''), host, timeoutSeconds * 1000);
+    const session = new ScriptSession(safeString(args.code ?? ''), host, timeoutSeconds * 1000);
     active = session;
     context.checkpoint({ scriptId: id });
     try {
