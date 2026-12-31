@@ -132,7 +132,7 @@
 #### 5.2.3 运行支持接口（新增）
 
 - **脚本定时器**：`setTimeout`、`clearTimeout`、`setInterval`、`clearInterval`；由会话跟踪注册的计时器，在脚本会话结束时（正常结束、失败、超时、`Stop`、死亡/断线）统一清理，避免残留后台循环。`sleep` 使用同一清理机制。
-- **`importModule(specifier) → Promise<module>`**：按 ESM 动态导入已安装的包，供脚本使用生态对象（如 `const { Vec3 } = await importModule('vec3')`、`const { goals } = await importModule('mineflayer-pathfinder')`）。只接受裸包名：相对路径、绝对路径、`node:`/`file:` 等内置或 URL 形式的说明符以 `kind='bad_argument'` 拒绝；导入失败以 `kind='failed'` 拒绝。不提供通用 `require`/`import` 语法或 Node 内置模块。
+- **`importModule(specifier) → Promise<module>`**：按 ESM 动态导入已安装的包，供脚本使用生态对象（如 `const { Vec3 } = await importModule('vec3')`、`const { goals } = await importModule('mineflayer-pathfinder')`）。返回**归一化模块对象**：ESM 命名导出与 `default` 保留，同时把 CommonJS `module.exports` 的自有可枚举属性提升到顶层，避免生态里大量 CJS 包只能经 `.default` 访问（实现决定：兼容 `vec3`、`mineflayer-pathfinder`、`prismarine-block` 等 ESM/CJS 两种形态）。只接受裸包名：相对路径、绝对路径、`node:`/`file:` 等内置或 URL 形式的说明符以 `kind='bad_argument'` 拒绝；导入失败以 `kind='failed'` 拒绝。不提供通用 `require`/`import` 语法或 Node 内置模块。
 - **`signal`**：一个 `AbortSignal`，在脚本会话结束时 abort（含正常完成、报错、超时、`Stop`、死亡/断线），供脚本用 `addEventListener('abort', ...)` 清理自己挂在 `bot` 上的监听、外部定时器或后台循环；挂起/恢复不会 abort 它。
 - **通用运行时对象**：`Buffer`、`URL`、`TextEncoder`、`TextDecoder`、`AbortController`、`queueMicrotask`。
 
@@ -160,7 +160,10 @@
 - 受控接口错误保持既有语义：`bad_argument`（参数/名字/说明符非法）、`interrupted`（不可续做动作被反射打断）、`failed`（底层失败/导入失败）；错误对象在脚本上下文中创建并带 `kind`。
 - `sleep` 参数非法仍抛 `TypeError`；脚本会话结束时仍在等待的 `sleep`/定时器等待被拒绝（`kind='failed'`），不会悬挂。
 - 脚本级失败：`syntax`（附第 N 行与源码行）、`runtime`（未捕获的普通 JS 异常，尽量附行号）、`timeout`；格式与“完整不截断”不变。
-- 原始 bot 调用产生的 Promise 拒绝按普通 JS 异常处理；脚本未捕获的 Promise 拒绝可能导致进程级未处理拒绝，按可信代码前提接受（实现仍应尽量让脚本主函数的未捕获拒绝落到脚本失败回执中）。
+- 错误归属边界（实现决定）：
+  - 脚本主 async 函数的同步/异步异常（含其中 await 的受控调用与 `importModule` 拒绝）归入该脚本的失败回执（`syntax`/`runtime`，保留行号与源码行）。
+  - 通过注入的 `setTimeout`/`setInterval`/`sleep`/`queueMicrotask` 回调抛出的同步异常由运行时捕获并以 `runtime` 终止脚本会话，避免常见定时回调异常直接带崩宿主进程。
+  - 直接挂在原始 `bot`/`bot._client` 上的监听器异常、以及未经注入接口包裹的浮动 Promise 拒绝（包括原始 bot 调用返回的 Promise）不归属脚本会话，按普通宿主未捕获异常/未处理拒绝传播；这是可信代码前提下的已知风险，脚本应在监听器内部自行 `try/catch`，并用 `signal` 做清理。
 
 ### 5.6 安全与信任模型
 
@@ -200,7 +203,8 @@
 - 新增/改造覆盖：
   - `bot` 对象暴露：属性读取、同步方法立即返回、异步方法 Promise、事件监听收到参数、嵌套插件/`_client` 可访问、对象状态修改直接可见。
   - 标准 JS/`eval` 可用；定时器（`setTimeout`/`setInterval`）工作且会话结束时被清理；`sleep` 与会话终止/超时的交互。
-  - `importModule` 成功导入（如 `vec3`）、拒绝 `node:`/相对/绝对说明符、导入失败错误 kind。
+  - `importModule` 成功导入（如 `vec3` 与 CJS 包顶层解构）、拒绝 `node:`/相对/绝对说明符、导入失败错误 kind。
+  - 注入定时器/`queueMicrotask` 回调抛错时脚本以 `runtime` 失败且计时器被清理；原始 bot 监听器抛错不归属会话（不在自动化测试中故意触发未捕获异常）。
   - `signal` 在正常结束、报错、超时、`Stop` 时 abort；挂起不 abort。
   - 受控便利层回归：参数校验、串行队列、检查点续做、`interrupted`、`reflexes.claim/release`、`observe`/`locateBlock`、输出/返回值/错误格式、大输出不截断、无调用次数上限、大超时不溢出。
   - 超时：等待型脚本到点返回 timeout 失败；不再断言“杀死死循环且宿主事件循环不被阻塞”。
