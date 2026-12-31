@@ -231,7 +231,7 @@ const DECLARATIONS: readonly Declaration[] = [
       y: { type: 'int' },
       z: { type: 'int' },
       mode: { type: 'string', optional: true },
-      clearAir: { type: 'boolean', optional: true },
+      clearAir: { type: 'boolean', optional: true, default: true },
     },
   },
   {

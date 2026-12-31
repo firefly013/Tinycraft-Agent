@@ -64,6 +64,7 @@ function planWith(commands: EmitCommand[], overrides: Partial<EmitPlan> = {}): E
       entities: 0,
       commands: commands.length,
       maxCommandLength: 60,
+      maxCommandChars: 256,
       tooLong: 0,
     },
     forceload: { x1: 0, z1: 0, x2: 2, z2: 2 },
@@ -152,12 +153,26 @@ test('命令执行器：超长命令直接拒绝，一条都不发', async () =>
       entities: 0,
       commands: 1,
       maxCommandLength: 300,
+      maxCommandChars: 256,
       tooLong: 1,
     },
     tooLong: ['/setblock ...'],
   });
   const env = setup(plan);
   await assert.rejects(() => env.build({ mode: 'command' }), /超过 256/);
+  assert.equal(env.bot.sent.length, 0);
+  env.cleanup();
+});
+
+test('命令执行器：超长文案使用计划给的 maxCommandChars，不写死 256', async () => {
+  const base = planWith(setblockCommands(1));
+  const plan: EmitPlan = {
+    ...base,
+    stats: { ...base.stats, maxCommandLength: 300, maxCommandChars: 512, tooLong: 1 },
+    tooLong: ['/setblock ...'],
+  };
+  const env = setup(plan);
+  await assert.rejects(() => env.build({ mode: 'command' }), /超过 512 字符/);
   assert.equal(env.bot.sent.length, 0);
   env.cleanup();
 });

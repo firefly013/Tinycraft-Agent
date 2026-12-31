@@ -50,6 +50,7 @@ export interface BuildJson {
     ok: boolean;
     errors: unknown[];
     warnings?: unknown[];
+    materials?: { name: string; count: number }[];
     images?: { view?: string; path?: string }[];
     asciiPath?: string | null;
     planPath?: string | null;
@@ -67,12 +68,13 @@ export interface BuildSummary {
   blocks: number;
   paletteSize: number;
   warnings: string[];
-  /** 自检摘要：`errors` 是数量、`images` 原样保留，方便回执直接引用。 */
+  /** 自检摘要：`errors` 是数量、`images` 原样保留，材料取本次自检统计。 */
   selfcheck: {
     ok: boolean;
     errors: number;
     asciiPath: string | null;
     images: unknown;
+    materials: { name: string; count: number }[];
   } | null;
   /** 编译过程写到 stderr 的内容（成功时也可能有）。 */
   stderr: string;
@@ -116,7 +118,9 @@ export interface EmitPlan {
     entities: number;
     commands: number;
     maxCommandLength: number;
-    /** 超过服务器 256 字符上限的命令数。 */
+    /** 服务器命令长度上限（来自 mc-build）。 */
+    maxCommandChars: number;
+    /** 超过 maxCommandChars 上限的命令数。 */
     tooLong: number;
   };
   /** 为了让命令执行时区块已加载，需要 forceload 的范围。 */
@@ -215,6 +219,7 @@ export function createMcBuild(options: McBuildOptions) {
                   errors: json.selfcheck.errors.length,
                   asciiPath: json.selfcheck.asciiPath ?? null,
                   images: json.selfcheck.images ?? [],
+                  materials: json.selfcheck.materials ?? [],
                 },
           stderr: result.stderr,
         },
@@ -237,7 +242,7 @@ export function createMcBuild(options: McBuildOptions) {
       if (result.code !== 0) {
         // mc-build emit --json 在存在超长命令时以退出码 1 结束但 stdout 仍是完整计划 JSON；
         // 只有这种“计划成功生成了、只是 tooLong>0”的失败把计划交回给调用方，由 BuildAt 给出
-        // “有 N 条命令超过 256 字符”的明确拒绝；其他非零退出码即使带 JSON 也按失败处理。
+        // “有 N 条命令超过 maxCommandChars 字符”的明确拒绝；其他非零退出码即使带 JSON 也按失败处理。
         try {
           const parsed = JSON.parse(result.stdout) as { stats?: { tooLong?: unknown } } | null;
           if (typeof parsed?.stats?.tooLong === 'number' && parsed.stats.tooLong > 0) {

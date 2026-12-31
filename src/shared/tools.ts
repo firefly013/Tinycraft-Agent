@@ -8,11 +8,18 @@
  * 续做策略由身体侧的 resume 钩子决定；控制面只存不透明检查点，不认识工具。
  */
 
+/** 随工具回执直接进入模型上下文的图片；label 是可选的说明文字（如视角名）。 */
+export interface ToolImage {
+  data: string;
+  mimeType: string;
+  label?: string;
+}
+
 /** 一次工具调用的结果：给模型看的文本 + 是否就此结束本轮。 */
 export interface ToolOutcome {
   text: string;
-  /** 可选的图片输出；审稿类工具用，主模型不支持图片时不要附加。 */
-  images?: readonly { data: string; mimeType: string }[];
+  /** 工具产出图片时直接附加，不返回文件路径让模型自己读。 */
+  images?: readonly ToolImage[];
   /**
    * true = 这一轮到此为止，不要再向模型发下一次请求。
    *
@@ -20,6 +27,16 @@ export interface ToolOutcome {
    * 参数错误 / 身体忙 / 查询类结果一律不发 terminate——那些信息模型现在就要用。
    */
   terminate?: boolean;
+}
+
+/** 把图片附件转成工具输出的内容块；有 label 时在图片前插一段文字说明。 */
+export function imageOutputParts(
+  images: readonly ToolImage[] | undefined,
+): ({ type: 'text'; text: string } | { type: 'image'; data: string; mimeType: string })[] {
+  return (images ?? []).flatMap((image) => [
+    ...(image.label == null ? [] : [{ type: 'text' as const, text: `图片：${image.label}` }]),
+    { type: 'image' as const, data: image.data, mimeType: image.mimeType },
+  ]);
 }
 
 export interface ToolParam {

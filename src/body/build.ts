@@ -143,7 +143,7 @@ async function runCommandPlan(
   snapshot: () => void,
 ): Promise<CommandRunOutcome> {
   if (plan.stats.tooLong > 0) {
-    throw new Error(`有 ${plan.stats.tooLong} 条命令超过 256 字符，服务器会拒绝。`);
+    throw new Error(`有 ${plan.stats.tooLong} 条命令超过 ${plan.stats.maxCommandChars} 字符，服务器会拒绝。`);
   }
   const batchSize = deps.batchSize ?? 10;
   const throttle = deps.throttleMs ?? 50;
@@ -382,7 +382,7 @@ export function createBuildPrimitives(bot: AnyBot, deps: BuildDeps): Record<stri
     // 模式选择（去文本匹配 B 阶段）：probeOp 已删除——command 是默认乐观模式，世界校验定成败；
     // 被拒时自动降级逐块放置。显式 mode 被尊重：显式要 command 就不降级。
     const mode = resumeMode ?? requested ?? 'command';
-    const plan = await emitPlan(deps, id, { x, y, z }, mode === 'command' && args.clearAir === true);
+    const plan = await emitPlan(deps, id, { x, y, z }, mode === 'command' && args.clearAir !== false);
 
     const dir = blueprintDir(deps, id);
     // 续做保留第一次施工前的快照（已记录的格子把原状态带回）：新施工才重置。

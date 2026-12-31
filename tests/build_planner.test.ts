@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { itemForState, planBuild } from '../src/body/build_planner.ts';
+import { isAirState, itemForState, planBuild } from '../src/body/build_planner.ts';
 import type { WorldCell, WorldView } from '../src/body/build_planner.ts';
 
 const AIR: WorldCell = { state: 'minecraft:air', solid: false };
@@ -134,4 +134,28 @@ test('方块状态 → 物品：去掉命名空间与属性，处理挂墙变体
   assert.equal(itemForState('minecraft:oak_wall_sign'), 'oak_sign');
   assert.equal(itemForState('minecraft:oak_wall_banner'), 'oak_banner');
   assert.equal(itemForState('minecraft:stone'), 'stone');
+});
+
+test('裸 cave_air / void_air 视为空气：不标记 clear、可挖、不跳过', () => {
+  assert.equal(isAirState('cave_air'), true);
+  assert.equal(isAirState('void_air'), true);
+  assert.equal(isAirState('minecraft:cave_air'), true);
+  for (const state of ['cave_air', 'void_air']) {
+    const current: WorldCell = { state, solid: false };
+    const plan = planBuild([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }], {
+      world: airWorld({ '0,0,0': STONE, '0,1,0': current }),
+      inventory: { stone: 1 },
+    });
+    assert.equal(plan.steps.length, 1, `${state} 应生成步骤`);
+    assert.equal(plan.steps[0].clear, false, `${state} 不该标记 clear`);
+    assert.equal(plan.counts.toDig, 0);
+    // 自定义规则说不可挖也不该跳过：裸空气名同样先被认成空气。
+    const strict = planBuild([{ x: 0, y: 1, z: 0, state: 'minecraft:stone' }], {
+      world: airWorld({ '0,0,0': STONE, '0,1,0': current }),
+      inventory: { stone: 1 },
+      diggable: () => false,
+    });
+    assert.equal(strict.steps.length, 1, `${state} 不应触发“现有方块不可挖”`);
+    assert.equal(strict.skipped.length, 0);
+  }
 });

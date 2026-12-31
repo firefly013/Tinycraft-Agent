@@ -27,6 +27,7 @@ function planOfBlocks(blocks: EmitBlock[]): EmitPlan {
       entities: 0,
       commands: 0,
       maxCommandLength: 0,
+      maxCommandChars: 256,
       tooLong: 0,
     },
     forceload: { x1: 0, z1: 0, x2: 2, z2: 2 },

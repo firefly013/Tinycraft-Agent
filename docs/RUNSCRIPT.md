@@ -205,12 +205,12 @@
 
 #### `await BuildAt({ blueprint, x, y, z, mode?, clearAir? })` → `Promise<string>`
 
-把蓝图建到指定原点（原点对应蓝图最小角）。仅当配置了建筑工具时可用。默认先尝试服务器命令（`/fill` + `/setblock`，需 op）；命令被世界校验拒绝时**自动降级**为逐块放置；显式 `mode: "command"` 失败不降级，`mode: "place"` 直接逐块。**可续做**（按命令批次/放置步骤检查点继续）。完整施工与撤销语义见 [`BUILDING.md`](BUILDING.md)。
+把蓝图建到指定原点（原点对应蓝图最小角）。仅当配置了建筑工具时可用。默认先尝试服务器命令（`/fill` + `/setblock`，需 op）；命令被世界校验拒绝时**自动降级**为逐块放置（不使用 `clearAir`）；显式 `mode: "command"` 失败不降级，`mode: "place"` 直接逐块且不使用 `clearAir`。**可续做**（按命令批次/放置步骤检查点继续）。完整施工与撤销语义见 [`BUILDING.md`](BUILDING.md)。
 
 - `blueprint`（字符串；必填）：蓝图 id
 - `x`、`y`、`z`（整数；必填）：原点坐标
 - `mode`（字符串；可选）：`command`（`/fill`，需 op）或 `place`（逐块）；不给或其他值按自动模式（先 command，失败降级 place）
-- `clearAir`（布尔；可选）：仅 `command` 模式，空气也写（清场）
+- `clearAir`（布尔；可选；默认 `true`）：仅 `command` 模式生效：空气格也写入（清场）；显式传 `false` 时只写蓝图非空气格
 
 #### `await UndoBuild({ blueprint })` → `Promise<string>`
 

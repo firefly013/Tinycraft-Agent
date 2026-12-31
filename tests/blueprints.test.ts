@@ -10,6 +10,7 @@ import {
   createBlueprint,
   describeBlueprint,
   listBlueprints,
+  materialsToRecord,
   readBlueprint,
   slugify,
   updateBlueprint,
@@ -79,13 +80,42 @@ test('检索：按可复用 / tag / 文本 / 最大尺寸过滤，按创建时�
 
   assert.equal(listBlueprints(root).length, 3);
   assert.deepEqual(
-    listBlueprints(root, { reusable: true }).map((item) => item.id).sort(),
+    listBlueprints(root, { reusable: true })
+      .map((item) => item.id)
+      .sort(),
     [a.id, b.id].sort(),
   );
-  assert.deepEqual(listBlueprints(root, { tag: 'window' }).map((item) => item.id), [b.id]);
-  assert.deepEqual(listBlueprints(root, { text: 'tower' }).map((item) => item.id), [a.id]);
-  assert.deepEqual(listBlueprints(root, { maxSize: 3 }).map((item) => item.id).sort(), [b.id, c.id].sort());
+  assert.deepEqual(
+    listBlueprints(root, { tag: 'window' }).map((item) => item.id),
+    [b.id],
+  );
+  assert.deepEqual(
+    listBlueprints(root, { text: 'tower' }).map((item) => item.id),
+    [a.id],
+  );
+  assert.deepEqual(
+    listBlueprints(root, { maxSize: 3 })
+      .map((item) => item.id)
+      .sort(),
+    [b.id, c.id].sort(),
+  );
   rmSync(join(root, '..'), { recursive: true, force: true });
+});
+
+test('材料条目累计成映射：同名累加，与条目顺序无关', () => {
+  const a = materialsToRecord([
+    { name: 'stone', count: 2 },
+    { name: 'oak_planks', count: 1 },
+    { name: 'stone', count: 3 },
+  ]);
+  const b = materialsToRecord([
+    { name: 'oak_planks', count: 1 },
+    { name: 'stone', count: 3 },
+    { name: 'stone', count: 2 },
+  ]);
+  assert.deepEqual(a, { stone: 5, oak_planks: 1 });
+  assert.deepEqual(b, { stone: 5, oak_planks: 1 });
+  assert.deepEqual(materialsToRecord([]), {});
 });
 
 test('摘要一行能看出尺寸、格数、tag 与可复用', () => {

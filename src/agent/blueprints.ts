@@ -9,7 +9,7 @@
  *   <root>/<id>/plan.schem     施工输入
  *   <root>/<id>/meta.json      身份与元数据
  *   <root>/<id>/*.png          六视图预览（由 mc-build 产出）
- *   <root>/<id>/ascii.txt      ASCII 侧影（给看不了图的调用方）
+ *   <root>/<id>/plan.ascii.txt / plan.ascii-plan.txt   ASCII 侧影与平面图（给看不了图的调用方）
  */
 import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -38,6 +38,15 @@ export interface BlueprintMeta {
   mc: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** 把自检/清单里的材料条目累计成 方块名 → 数量；同名条目跨项累加，与条目顺序无关。 */
+export function materialsToRecord(entries: readonly { name: string; count: number }[]): Record<string, number> {
+  const record: Record<string, number> = {};
+  for (const entry of entries) {
+    record[entry.name] = (record[entry.name] ?? 0) + entry.count;
+  }
+  return record;
 }
 
 export interface Blueprint extends BlueprintMeta {

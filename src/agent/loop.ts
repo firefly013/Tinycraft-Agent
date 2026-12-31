@@ -7,6 +7,7 @@
 import { GenerationTask, defineTool, hook, section } from '@earendil-works/pi-durable';
 import type { HookRegistration, PromptSection, ToolRegistration } from '@earendil-works/pi-durable';
 import type { ImageContent, Message, TextContent } from '@earendil-works/pi-ai';
+import { imageOutputParts } from '../shared/tools.ts';
 import type { ToolDeclaration, ToolOutcome } from '../shared/tools.ts';
 import { UNLIMITED_OUTPUT } from '../shared/output.ts';
 
@@ -98,14 +99,7 @@ export function toToolRegistration(declaration: ToolDeclaration, run: ToolRun): 
     execute: async (args: unknown) => {
       const outcome = await run(declaration.name, (args ?? {}) as Record<string, unknown>);
       return {
-        output: [
-          { type: 'text' as const, text: outcome.text },
-          ...(outcome.images ?? []).map((image) => ({
-            type: 'image' as const,
-            data: image.data,
-            mimeType: image.mimeType,
-          })),
-        ],
+        output: [{ type: 'text' as const, text: outcome.text }, ...imageOutputParts(outcome.images)],
         ...(outcome.terminate === true ? { control: { terminate: true } } : {}),
       };
     },

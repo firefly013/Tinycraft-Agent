@@ -38,7 +38,16 @@ test('build：参数、cwd、JSON 解析都对', async () => {
     nonAir: 42,
     paletteSize: 3,
     warnings: ['w'],
-    selfcheck: { ok: true, errors: [], asciiPath: '/tmp/blueprint/house.ascii.txt', images: [] },
+    selfcheck: {
+      ok: true,
+      errors: [],
+      asciiPath: '/tmp/blueprint/house.ascii.txt',
+      images: [],
+      materials: [
+        { name: 'stone', count: 30 },
+        { name: 'oak_planks', count: 12 },
+      ],
+    },
   };
   const fake = fakeRun({ code: 0, stdout: JSON.stringify(summary), stderr: 'note' });
   const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
@@ -52,7 +61,30 @@ test('build：参数、cwd、JSON 解析都对', async () => {
   assert.equal(outcome.summary.blocks, 42);
   assert.equal(outcome.summary.selfcheck?.asciiPath, '/tmp/blueprint/house.ascii.txt');
   assert.equal(outcome.summary.selfcheck?.errors, 0);
+  assert.deepEqual(outcome.summary.selfcheck?.materials, [
+    { name: 'stone', count: 30 },
+    { name: 'oak_planks', count: 12 },
+  ]);
   assert.equal(outcome.summary.stderr, 'note');
+});
+
+test('build：selfcheck 没给 materials 时摘要给空数组', async () => {
+  const summary = {
+    out: SCHEM,
+    size: { x: 1, y: 1, z: 1 },
+    origin: { x: 0, y: 0, z: 0 },
+    dataVersion: 4189,
+    nonAir: 1,
+    paletteSize: 1,
+    warnings: [],
+    selfcheck: { ok: true, errors: [], asciiPath: null, images: [] },
+  };
+  const fake = fakeRun({ code: 0, stdout: JSON.stringify(summary), stderr: '' });
+  const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
+  const outcome = await mc.build('script.js', 'plan.schem', { mc: '1.21.4', cwd: CHECKS });
+  assert.equal(outcome.ok, true);
+  if (!outcome.ok) return;
+  assert.deepEqual(outcome.summary.selfcheck?.materials, []);
 });
 
 test('build 失败：不抛异常，原样带回 stdout/stderr 与退出码', async () => {
@@ -96,6 +128,7 @@ test('emit：默认不带 --clear-air，显式要求才带', async () => {
       entities: 0,
       commands: 1,
       maxCommandLength: 40,
+      maxCommandChars: 256,
       tooLong: 0,
     },
     forceload: { x1: 10, z1: 30, x2: 11, z2: 31 },
@@ -104,8 +137,10 @@ test('emit：默认不带 --clear-air，显式要求才带', async () => {
   const fake = fakeRun({ code: 0, stdout: JSON.stringify(plan), stderr: '' });
   const mc = createMcBuild({ dir: '/repo/mc-build', run: fake.run });
 
-  await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS });
+  const first = await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS });
   assert.deepEqual(fake.calls[0], ['emit', SCHEM, '--origin', '10,20,30', '--json']);
+  assert.equal(first.ok, true);
+  if (first.ok) assert.equal(first.plan.stats.maxCommandChars, 256);
 
   await mc.emit(SCHEM, { x: 10, y: 20, z: 30 }, { cwd: CHECKS, clearAir: true });
   assert.ok(fake.calls[1].includes('--clear-air'));
@@ -137,6 +172,7 @@ test('emit 超长命令：退出码 1 但 stdout 有计划 JSON 时交回计划�
       entities: 0,
       commands: 0,
       maxCommandLength: 300,
+      maxCommandChars: 256,
       tooLong: 1,
     },
     forceload: { x1: 0, z1: 0, x2: 0, z2: 0 },

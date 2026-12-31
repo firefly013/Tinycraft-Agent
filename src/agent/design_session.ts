@@ -13,10 +13,13 @@ import { defineTool } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import type { HookRegistration, ModelRef, ToolRegistration } from '@earendil-works/pi-durable';
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
-import type { BuildSummary, McBuild } from '../body/mcbuild.ts';
-import { listBlueprints } from './blueprints.ts';
+import type { BuildSummary, McBuild, RunResult } from '../body/mcbuild.ts';
+import { listBlueprints, materialsToRecord } from './blueprints.ts';
 import type { CompactionSettings } from '@earendil-works/pi-durable';
 import { UNLIMITED_OUTPUT } from '../shared/output.ts';
+import { imageOutputParts } from '../shared/tools.ts';
+import type { ToolImage } from '../shared/tools.ts';
+import { runMcBuildWithImages } from './build_images.ts';
 import type { BuildDelivery, DesignInput, DesignSession } from './architect.ts';
 import { resolveCompactionSettings } from './compaction.ts';
 import { openRuntime } from './runtime.ts';
@@ -49,17 +52,16 @@ export interface DesignSessionDeps {
  * 子命令、finish 会重新校验 SELFCHECK 等）；mc-build 参数与 Builder API 也不写
  * 静态副本——tutorial 命令是活来源，抄一份只会漂移（2026-12-12 token 审计）。
  */
-function architectPrompt(vision: boolean): string {
+function architectPrompt(): string {
   return [
     '你是 Minecraft 建筑架构师。你的产物是一份能通过自检的蓝图，不是聊天。',
     '',
     '工作目录：当前蓝图目录。script.js 与 plan.schem 归你；其它产物（png / ascii）也写在这里。',
     '',
-    ...(vision ? [] : ['（本次模型不支持图片输入，用 --ascii 与事实栏判断。）', '']),
     '工作方式（重要）：',
     '0. 不确定命令参数、Builder API 或错误含义时，先查教程：tutorial --list / tutorial <章节>；不要靠猜。',
     '1. 先写脚本并 build。用 --views 只挑你要看的立面，别每次都渲全部。',
-    '2. 读 SELFCHECK 的坐标簇：悬空、不连通、楼梯无支撑。用 preview --crop 放大问题区域，',
+    '2. build / preview 产出的图片会直接附在工具结果里，直接看图判断。读 SELFCHECK 的坐标簇：悬空、不连通、楼梯无支撑。用 preview --crop 放大问题区域，',
     '   用 --persp 看空间感，用 --ruler 看大场地，用 --ascii 拿文本侧影。',
     '3. 复杂构件先 assets 扫已有蓝图/构件库，能 pasteSchem/use 就不重写。',
     '4. 小建筑 3~6 次 build 内收尾；大建筑可以多，但每次 build 要解决一个具体问题，不要无限打磨。',
@@ -95,6 +97,9 @@ function guardArgs(args: readonly string[], cwd: string, workspace: string): str
     /[\\/]/.test(value) || /\.(js|ts|schem|schematic|png|json|txt)$/i.test(value);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (arg === '--manifest' || arg.startsWith('--manifest=')) {
+      return '--manifest 由系统内部使用，不能传入';
+    }
     if (arg === '-o' || arg === '--out') {
       const value = args[++i];
       if (value == null) return '-o 缺路径';
@@ -115,13 +120,12 @@ const ALLOWED_VERBS = new Set(['tutorial', 'build', 'preview', 'check', 'assets'
  * 建一个设计会话的执行体。
  *
  * 每次 `run` 都是一次独立的模型对话：打开同一 SQLite 会话 → 注册窄工具
- * （writeScript / readScript / runMcBuild / listBlueprints / [viewImage] / finish）
- * → 提交本轮 message → 等回合结束。只有 `finish` 成功且重新编译通过才产出交付；
- * 最后再用 emit 统计材料，形成 `BuildDelivery`。
+ * （writeScript / readScript / runMcBuild / listBlueprints / finish）
+ * → 提交本轮 message → 等回合结束。只有 `finish` 成功且重新编译拿到 SELFCHECK 并通过才产出交付；
+ * 材料直接取自本次自检统计，形成 `BuildDelivery`。
  */
 export function createDesignSession(deps: DesignSessionDeps): DesignSession {
   const workspace = resolve(deps.workspaceRoot);
-  const vision = deps.models.getModel(deps.model.provider, deps.model.modelId)?.input.includes('image') === true;
   const debug = process.env.DESIGN_DEBUG === '1';
   const note = (text: string): void => {
     if (debug) console.error(`[architect] ${text}`);
@@ -131,7 +135,6 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
     async run(input: DesignInput): Promise<BuildDelivery | null> {
       const dir = resolve(input.blueprintDir);
       const scriptPath = join(dir, 'script.js');
-      const schemPath = join(dir, 'plan.schem');
       const state: { lastBuild: BuildSummary | null; finished: FinishPayload | null } = {
         lastBuild: null,
         finished: null,
@@ -168,7 +171,8 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
         }),
         defineTool({
           name: 'runMcBuild',
-          description: '直接调用 mc-build：tutorial / build / preview / check / assets，参数原样透传。',
+          description:
+            '调用 mc-build：tutorial / build / preview / check / assets；调用方参数原样保留，系统内部会注入 --manifest 以读取 build/preview 产出图片；--manifest 保留给系统，调用方传入会被拒绝。',
           parameters: {
             type: 'object',
             properties: { args: { type: 'array', items: { type: 'string' } } },
@@ -184,13 +188,23 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             const guard = guardArgs(args, dir, workspace);
             if (guard != null) return textResult(guard);
             note(`runMcBuild ${args.join(' ')}`);
-            const result = await deps.mcBuild.run(args, dir);
+            let result: RunResult;
+            let images: ToolImage[];
+            let missing: string[] = [];
+            if (verb === 'build' || verb === 'preview') {
+              ({ result, images, missing } = await runMcBuildWithImages(deps.mcBuild, args, dir));
+            } else {
+              result = await deps.mcBuild.run(args, dir);
+              images = [];
+            }
             note(`runMcBuild → 退出码 ${result.code}`);
             const out = result.stdout.trim();
             const err = result.stderr.trim();
-            return textResult(
-              `退出码 ${result.code}\n${out === '' ? '(stdout 为空)' : out}` + (err === '' ? '' : `\n[stderr]\n${err}`),
-            );
+            const text =
+              `退出码 ${result.code}\n${out === '' ? '(stdout 为空)' : out}` +
+              (err === '' ? '' : `\n[stderr]\n${err}`) +
+              (missing.length === 0 ? '' : `\n[提示] 以下图片读不到：${missing.join('、')}`);
+            return { output: [{ type: 'text' as const, text }, ...imageOutputParts(images)] };
           },
         }),
         defineTool({
@@ -212,37 +226,6 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             return textResult(lines.join('\n'));
           },
         }),
-        ...(vision
-          ? [
-              defineTool({
-                name: 'viewImage',
-                description: '把生成的 PNG 读进上下文（只看工作区内的文件）。',
-                parameters: {
-                  type: 'object',
-                  properties: { path: { type: 'string' } },
-                  required: ['path'],
-                  additionalProperties: false,
-                },
-                execute: async (args: unknown) => {
-                  const { path } = args as { path: string };
-                  note(`viewImage ${path}`);
-                  const full = resolve(dir, path);
-                  if (!within(workspace, full)) return textResult(`路径越界：${path}`);
-                  try {
-                    const data = readFileSync(full);
-                    return {
-                      output: [
-                        { type: 'image' as const, data: data.toString('base64'), mimeType: 'image/png' },
-                        { type: 'text' as const, text: `${path}（${data.length} 字节）` },
-                      ],
-                    };
-                  } catch (error: unknown) {
-                    return textResult(`读不到图片：${error instanceof Error ? error.message : String(error)}`);
-                  }
-                },
-              }),
-            ]
-          : []),
         defineTool({
           name: 'finish',
           description: '交卷：内部会重新编译并校验 SELFCHECK，不通过就不算完成。',
@@ -266,9 +249,14 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
               note(`finish 失败：编译 ${outcome.code}`);
               return textResult(`交卷失败：编译没过（退出码 ${outcome.code}）\n${detail}`);
             }
-            if (outcome.summary.selfcheck != null && !outcome.summary.selfcheck.ok) {
-              note(`finish 失败：SELFCHECK ${outcome.summary.selfcheck.errors}`);
-              return textResult(`交卷失败：SELFCHECK 还有 ${outcome.summary.selfcheck.errors} 个 error，先改脚本。`);
+            const selfcheck = outcome.summary.selfcheck;
+            if (selfcheck == null) {
+              note('finish 失败：没有 SELFCHECK 结果');
+              return textResult('交卷失败：没有拿到 SELFCHECK 结果，先修脚本或重试编译。');
+            }
+            if (selfcheck.ok !== true) {
+              note(`finish 失败：SELFCHECK ${selfcheck.errors}`);
+              return textResult(`交卷失败：SELFCHECK 还有 ${selfcheck.errors} 个 error，先改脚本。`);
             }
             state.lastBuild = outcome.summary;
             const payload = args as FinishPayload;
@@ -303,7 +291,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
           model: deps.model,
           ...(deps.thinkingLevel == null ? {} : { thinkingLevel: deps.thinkingLevel }),
           storage,
-          systemPrompt: () => architectPrompt(vision),
+          systemPrompt: () => architectPrompt(),
           tools: fullTools,
           hooks: deps.hooks ?? [],
           compaction: deps.compaction ?? resolveCompactionSettings(modelInfo?.contextWindow),
@@ -331,17 +319,8 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
 
       const finished = state.finished;
       const lastBuild = state.lastBuild;
-      if (finished == null || lastBuild == null || input.signal.aborted) return null;
-      const plan = await deps.mcBuild.emit(schemPath, { x: 0, y: 0, z: 0 }, { cwd: dir });
-      if (!plan.ok) {
-        const detail = (plan.stderr || plan.stdout || '').trim();
-        throw new Error(`材料统计失败：${detail === '' ? `mc-build 退出码 ${plan.code}` : detail}`);
-      }
-      const materials: Record<string, number> = {};
-      for (const block of plan.plan.blocks) {
-        const name = block.state.replace(/^minecraft:/, '').split('[')[0];
-        materials[name] = (materials[name] ?? 0) + 1;
-      }
+      if (finished == null || lastBuild == null || lastBuild.selfcheck == null || input.signal.aborted) return null;
+      const materials = materialsToRecord(lastBuild.selfcheck.materials);
       return {
         summary: finished.summary,
         tags: finished.tags

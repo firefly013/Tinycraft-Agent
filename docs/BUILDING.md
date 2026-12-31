@@ -29,7 +29,7 @@
 
 ### 2.1 前置条件
 
-1. 克隆并安装 [`mc-build`](https://github.com/firefly013/mc-build)（至少包含其 `src/cli.mjs`）。
+1. 克隆并安装 [`mc-build`](https://github.com/firefly013/mc-build)（至少包含其 `src/cli.mjs`）；配对的 `mc-build` 必须支持 `--manifest`（构建与预览把结构化结果写入临时清单，本仓库用它读取本次产出的图片与材料）。
 2. 本仓库依赖已安装（`npm install`），并且有一个可连接的 Minecraft Java 服务器。
 3. 目标 Minecraft 版本已知：来自 `bot.json` 的 `mc.version` 或环境变量 `MC_VERSION`；连接服务器并完成握手后，也会用服务器报告的版本更新它。版本未知时，`finish` 和 `BuildAt` 会拒绝工作。
 
@@ -53,10 +53,9 @@
 
 - `build.mcBuildDir` 或环境变量 `MC_BUILD_DIR`：`mc-build` 仓库根目录。环境变量优先。
 - `build.architect.provider` / `build.architect.model`：可单独为子模型指定供应商和模型；不写则沿用主模型的 `provider` / `model`。思考等级沿用主模型的 `thinking`（默认 `low`）。
-- 能看图（模型 `input` 包含 `image`）时：
-  - 主模型在 `ReviewBuild` 里会收到六视图和详细预览的 PNG；
-  - 子模型会多出 `viewImage` 工具，可以把工作区内的 PNG 读进上下文。
-    不能看图的模型走纯文本路径：主模型只拿到图片路径与 ASCII，子模型提示词会要求用 `--ascii` 判断。
+- 视觉（模型图片输入）是强制依赖：所有建筑主模型与子模型都直接接收图片。
+  - 主模型在 `ReviewBuild` 里总是直接收到编译产出的六视图 PNG 与 `preview` 详细预览产出的 PNG；每张图前附一段 `图片：<标签>` 文本块（标签为视角名或预览输出文件名）。
+  - 子模型调用 `runMcBuild` 的 `build` / `preview` 时，产出的 PNG 自动附在工具结果里（每张前同样附 `图片：<标签>` 文本块），直接看图判断。
 - 启用建筑时，主模型的系统提示词末尾会追加一条约束：`不要自己改脚本或蓝图；只有子模型修改。`
 
 ### 2.3 运行目录
@@ -77,8 +76,8 @@ bots/<name>/build/
   ▼
 创建 blueprint + session（state=running, revision=0）
   │ 后台启动子模型：
-  │   writeScript / readScript / runMcBuild(build…preview…check…assets) / viewImage / listBlueprints
-  │   finish(summary, tags, reusable)：内部重新编译 + SELFCHECK 必须通过
+  │   writeScript / readScript / runMcBuild(build…preview…check…assets) / listBlueprints
+  │   finish(summary, tags, reusable)：内部重新编译，必须拿到 SELFCHECK 且通过
   ▼
 设计完成事件 design.done（state=awaiting_review, revision=1）
   │
@@ -93,6 +92,7 @@ bots/<name>/build/
 
 补充语义：
 
+- 图片自动注入：子模型 `runMcBuild` 的 `build` / `preview` 产出的 PNG 自动附在工具结果里；主模型 `ReviewBuild` 的审稿包总是附带六视图与详细预览的 PNG。两者每张图前都附一段 `图片：<标签>` 文本块（标签为视角名或预览输出文件名）；审稿报告只写「已附图片（按顺序）」标签行，不出现图片文件路径，清单中有图片读不到时另起一行「缺失图片：<标签>」。
 - 设计任务不占身体锁，`Stop` 不会取消子模型会话；多个设计会话可以并发，各自有独立的 `conversation.db`。
 - 主模型可以做设计决策，但不能修改 `script.js`：要改内容只能通过 `SendToSubagent` 打回同一会话。
 - 每次成功交付才会把会话 `revision` 加一，并更新蓝图 `meta.json` 中的尺寸、方块数、材料、tags、`reusable` 和目标版本；失败或取消不增加持久化的 `revision`，但失败事件仍携带本次尝试的 `revision` 编号。
@@ -118,18 +118,19 @@ bots/<name>/build/
 
 重新编译指定会话的蓝图脚本并返回完整审稿包，不修改脚本。
 
-| 参数        | 类型     | 必填 | 说明                                                                                            |
-| ----------- | -------- | ---- | ----------------------------------------------------------------------------------------------- |
-| `sessionId` | string   | 是   | 设计会话 ID                                                                                     |
-| `preview`   | string[] | 否   | 追加的 `mc-build preview` 参数数组，例如 `["preview","plan.schem","-o","detail.png","--persp"]` |
+| 参数        | 类型     | 必填 | 说明                                                                                                                                                      |
+| ----------- | -------- | ---- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `sessionId` | string   | 是   | 设计会话 ID                                                                                                                                               |
+| `preview`   | string[] | 否   | 追加的 `mc-build preview` 参数数组，例如 `["preview","plan.schem","-o","detail.png","--persp"]`；只接受 `preview` 子命令，不接受 `--json` 与 `--manifest` |
 
 行为与错误：
 
 - 会话不存在：返回 `没有这个会话：<id>`；会话仍在运行：返回 `会话 <id> 正在运行，暂不能审稿`。
 - 先重新编译 `script.js` 与 `plan.schem`；编译失败直接返回失败回执（含退出码与输出），不执行后续检查。
 - 编译成功后运行 `mc-build check plan.schem --json`；`check` 失败不阻断审稿，会把退出码与输出原样写进报告。
-- `preview` 只允许以 `preview` 开头；输出路径（`-o`/`--out`）和像路径的输入参数必须落在当前**蓝图目录**内（比子模型 `runMcBuild` 的工作区边界更窄），越界直接返回审稿失败。详细预览的 stdout/stderr 原样进入报告，生成的 PNG 路径进入图片清单。
-- 审稿包内容见第 7 节；返回结果不结束本轮，主模型可以直接阅读。
+- `preview` 只接受 `preview` 子命令，并拒绝 `--json` 与 `--manifest`（结构化输出会把绝对路径带回报告，`--manifest` 由系统内部占用）；`-o`/`--out` 必须是 `.png` 路径，必须落在当前**蓝图目录**内，不能是目录，不能是蓝图核心文件（`script.js` / `plan.schem` / `meta.json` / `undo.jsonl` / `undo.mode`），也不能与本次编译自检产出的图片或 ASCII 文件路径冲突（例如不能覆盖 `plan.main.png`、`plan.ascii.txt` 等）；像路径的输入参数也必须在蓝图目录内（比子模型 `runMcBuild` 的工作区边界更窄）。违反任一条直接返回审稿失败：路径与子命令类错误在启动预览前拒绝，与本次编译自检产出的路径冲突在编译后判定。详细预览的 stdout/stderr 原样进入报告；该次预览产出的全部 PNG（单图或 `--orbit` 多帧）一并附在审稿包里。
+- 审稿包总是直接附带图片：编译产出的六视图 PNG（默认 `main / south / east / north / west / top`，按顺序）加上 `preview` 产出的 PNG，以 base64 图片块附加，每张图前附一段 `图片：<标签>` 文本块。标签为视角名或预览输出文件的 basename（如 `detail.png`）；报告文本不出现图片文件路径清单（标签可以是视角名或预览输出文件名），只写一行 `已附图片（按顺序）：<标签列表>`（标签用 `、` 连接；无图时为 `（无）`）；清单中有图片读不到时另起一行 `缺失图片：<标签>`（不写路径）。
+- 审稿包内容见第 7 节；返回结果不结束本轮，主模型可以直接阅读报告与图片。
 
 ### 4.3 `SendToSubagent`（本地工具，立刻返回）
 
@@ -182,12 +183,12 @@ bots/<name>/build/
 
 把指定蓝图建到世界坐标原点，原点对应蓝图最小角。
 
-| 参数          | 类型    | 必填 | 默认    | 说明                                        |
-| ------------- | ------- | ---- | ------- | ------------------------------------------- |
-| `blueprint`   | string  | 是   | —       | 蓝图 id；必须位于蓝图根目录内               |
-| `x`、`y`、`z` | int     | 是   | —       | 原点世界坐标                                |
-| `mode`        | string  | 否   | 自动    | `command` 或 `place`；其他值按未指定处理    |
-| `clearAir`    | boolean | 否   | `false` | 仅 `command` 模式有效：空气格也写入（清场） |
+| 参数          | 类型    | 必填 | 默认   | 说明                                                                           |
+| ------------- | ------- | ---- | ------ | ------------------------------------------------------------------------------ |
+| `blueprint`   | string  | 是   | —      | 蓝图 id；必须位于蓝图根目录内                                                  |
+| `x`、`y`、`z` | int     | 是   | —      | 原点世界坐标                                                                   |
+| `mode`        | string  | 否   | 自动   | `command` 或 `place`；其他值按未指定处理                                       |
+| `clearAir`    | boolean | 否   | `true` | 仅 `command` 模式有效：空气格也写入（清场）；显式传 `false` 时只写蓝图非空气格 |
 
 行为规则详见第 8 节。作为动作工具，它直接返回 `Accepted` 并结束本轮；完成或失败以一条 Tool 事件回来。
 
@@ -236,7 +237,7 @@ bots/<name>/build/blueprints/<blueprintId>/
 }
 ```
 
-- `materials` 是交付时按施工计划的方块清单统计的「方块名 → 数量」（去掉命名空间和方块状态属性）。
+- `materials` 是交付时取自编译自检结构化结果的「方块名 → 数量」（去掉命名空间和方块状态属性）。
 - 交付成功后由调度器整体更新 `tags`、`reusable`、`size`、`blocks`、`materials`、`mc`。
 - 组件复用：子模型可用 `runMcBuild(["assets", ...])` 扫描已有蓝图/构件库，把可复用的小蓝图通过 `pasteSchem` 或 `use` 组合进新脚本；主模型可用 `ListBlueprints(query)` 查找带标签、尺寸与可复用标记的成品。
 
@@ -270,34 +271,36 @@ bots/<name>/build/blueprints/<blueprintId>/
 
 子模型的进程工作目录是当前蓝图目录 `bots/<name>/build/blueprints/<blueprintId>/`，路径校验允许访问的根是 `bots/<name>/build/`。它拿到的工具：
 
-| 工具             | 参数                                                             | 行为                                                                                             |
-| ---------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `writeScript`    | `content: string`（必填）                                        | 整份覆盖写 `script.js`，返回写入字符数                                                           |
-| `readScript`     | 无                                                               | 读回 `script.js`；没有时返回 `（还没有 script.js）`                                              |
-| `runMcBuild`     | `args: string[]`（必填，非空）                                   | 直接透传调用 `mc-build`；只允许 `tutorial` / `build` / `preview` / `check` / `assets` 五个子命令 |
-| `listBlueprints` | `query?: string`                                                 | 列出已有蓝图（id、尺寸、格数、可复用标记、tags）；`query` 匹配 id/brief/tags，不筛掉不可复用蓝图 |
-| `viewImage`      | `path: string`（必填）                                           | 仅当子模型支持图片输入时存在；读取工作区内的 PNG 进上下文（完整读取，不截断/不设大小上限）       |
-| `finish`         | `summary: string`、`tags: string`、`reusable: boolean`（均必填） | 交卷：重新编译 `script.js` → `plan.schem` 并校验 SELFCHECK；通过才结束运行                       |
+| 工具             | 参数                                                             | 行为                                                                                                                                                                                                                       |
+| ---------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `writeScript`    | `content: string`（必填）                                        | 整份覆盖写 `script.js`，返回写入字符数                                                                                                                                                                                     |
+| `readScript`     | 无                                                               | 读回 `script.js`；没有时返回 `（还没有 script.js）`                                                                                                                                                                        |
+| `runMcBuild`     | `args: string[]`（必填，非空）                                   | 调用 `mc-build`；只允许 `tutorial` / `build` / `preview` / `check` / `assets` 五个子命令；`build` / `preview` 产出的 PNG 自动附在结果里（每张前附 `图片：<标签>` 文本块）；参数原样保留，系统内部追加 `--manifest`（见下） |
+| `listBlueprints` | `query?: string`                                                 | 列出已有蓝图（id、尺寸、格数、可复用标记、tags）；`query` 匹配 id/brief/tags，不筛掉不可复用蓝图                                                                                                                           |
+| `finish`         | `summary: string`、`tags: string`、`reusable: boolean`（均必填） | 交卷：重新编译 `script.js` → `plan.schem` 并校验 SELFCHECK；通过才结束运行                                                                                                                                                 |
 
 `runMcBuild` 的路径守卫：`-o` / `--out` 的值必须解析到 `bots/<name>/build` 之内；其他不以 `-` 开头、含路径分隔符或带 `.js/.ts/.schem/.schematic/.png/.json/.txt` 扩展名的位置参数也必须在同一工作区内。越界直接返回错误文本，不启动子进程。
+
+子模型没有单独的读图工具：调用 `runMcBuild` 的 `build` / `preview` 时，`mc-build` 产出的 PNG 自动附在工具结果里，每张图前附一段 `图片：<标签>` 文本块（标签为编译六视图的视角名 `main`、`south` 等，或预览输出文件的 basename，如 `detail.png`），直接看图判断。调用方给的参数原样保留；系统内部会自动插入/追加 `--manifest <临时文件>`，由 `mc-build` 把本次结构化结果写入清单，本仓库据此读取本次产出的图片与材料。`--manifest` 是系统保留选项，模型传入会被拒绝（`--manifest 由系统内部使用，不能传入`）。若本次清单列出的图片读不到，工具回执末尾追加 `[提示] 以下图片读不到：<标签列表>`（标签为视角名或文件名 basename，不输出落盘路径）。
 
 `finish` 的交卷检查：
 
 1. 目标 MC 版本未知时拒绝：`还不知道目标 MC 版本，不能交卷`。
 2. 调用编译（等价于 `mc-build build script.js -o plan.schem --mc <版本> --json`）；编译失败返回 `交卷失败：编译没过（退出码 N）` 与详情。
-3. 如果编译结果带 SELFCHECK 且 `ok !== true`，返回 `交卷失败：SELFCHECK 还有 N 个 error，先改脚本。`。
-4. 通过后记录 `summary`、`tags`（按逗号拆分去空）、`reusable`，结束本轮；调度器再用 `emit` 统计材料并生成交付。
+3. 必须拿到编译返回的 SELFCHECK 结果且 `ok === true`；没有拿到 SELFCHECK（例如自检结果异常或缺失）返回 `交卷失败：没有拿到 SELFCHECK 结果，先修脚本或重试编译。`；`ok !== true` 返回 `交卷失败：SELFCHECK 还有 N 个 error，先改脚本。`。
+4. 通过后记录 `summary`、`tags`（按逗号拆分去空）、`reusable`，结束本轮；交付材料直接取自本次编译自检结果（不再额外调用 `emit` 统计），由调度器生成交付。
 
 ### 6.2 子模型的工作循环
 
 子模型的系统提示词要求：
 
 0. 不确定命令参数、Builder API 或错误含义时，先查教程：`tutorial --list` / `tutorial <章节>`，不要猜。
-1. 先写脚本并 `build`；用 `--views` 只挑需要看的立面，不要每次都渲染全部。
-2. 读 SELFCHECK 的坐标簇（悬空、不连通、楼梯无支撑）；用 `preview --crop` 放大问题区域，用 `--persp` 看空间感，用 `--ruler` 看大场地，用 `--ascii` 拿文本侧影。
+1. 先写脚本并 `build`；编译产出的 PNG 自动附在工具结果里，直接看图判断；用 `--views` 只挑需要看的立面，不要每次都渲染全部。
+2. 读 SELFCHECK 的坐标簇（悬空、不连通、楼梯无支撑）；用 `preview --crop` 放大问题区域，用 `--persp` 看空间感，用 `--ruler` 看大场地，用 `--ascii` 拿文本侧影；`preview` 产出的 PNG 同样自动附在工具结果里，直接看图判断。
 3. 复杂构件先用 `assets` 扫已有蓝图/构件库，能 `pasteSchem` / `use` 就不重写。
 4. 小建筑尽量在 3~6 次 `build` 内收尾；大建筑可以多，但每次 `build` 要解决一个具体问题，不要无限打磨。
-5. 支持图片的模型额外获得 `viewImage` 工具，可把 PNG 读进上下文；不支持图片时系统提示词会要求用 `--ascii` 与事实栏判断。
+
+正常循环：写脚本 → `build`（自动看图）→ 读 SELFCHECK 坐标簇 → `preview` 裁剪/透视（自动看图）→ 改 → `finish`。
 
 ### 6.3 `mc-build` 命令行入口
 
@@ -328,13 +331,13 @@ node src/cli.mjs tutorial errors
 | `preview`  | 从 `.schem` 渲染指定视角或取景                        | 支持 `--view`、`--crop`、`--persp`、`--ruler`、`--ascii`、`--highlight-group`、`--highlight-unconnected`、`--orbit`、`--eye/--target` 等；PNG 默认正交，透视只用于等轴/自定义角度 |
 | `check`    | 校验 `.schem` 结构与 palette 合法性                   | 不替代 SELFCHECK；输出尺寸、origin、palette 大小、非法状态明细                                                                                                                    |
 | `assets`   | 扫描目录中的构件库与成品 `.schem`                     | 为复用找可用构件与资产                                                                                                                                                            |
-| `emit`     | `.schem` → 命令 + 方块清单施工计划                    | 不由子模型直接调用：设计会话收尾统计材料与 `BuildAt` 在本仓库内部调用它                                                                                                           |
+| `emit`     | `.schem` → 命令 + 方块清单施工计划                    | 不由子模型直接调用：仅施工计划（`BuildAt`）在本仓库内部调用；交付材料统计来自 `build` 的自检结构化结果                                                                            |
 
 `mc-build` 的脚本沙箱只暴露 `builder` 与 `use()` 两个全局；禁用 `Math.random()`、`Date.now()`、`performance.now()`（需要随机用 `builder.randomAt()`）以保证同脚本重跑逐格一致；未知方块名、非法状态、空产出、超时都会显式失败，不静默兜底。`build` 默认生成 `main / south / east / north / west / top` 六视图 PNG、`*.ascii.txt`、`*.ascii-plan.txt` 和 SELFCHECK 报告；图片顶部的事实栏直接给出网格尺寸、非空气格数、材料种数、悬空格数、楼梯数、不连通格数。
 
 ## 7. 审稿包
 
-`ReviewBuild(sessionId[, preview])` 重新编译当前 `script.js`，返回一份完整文本报告，并在主模型支持图片输入时附带 PNG。文本结构：
+`ReviewBuild(sessionId[, preview])` 重新编译当前 `script.js`，返回一份完整文本报告，并总是直接附带 PNG。文本结构：
 
 ```text
 建筑审稿：<sessionId> revision <N> / <blueprintId>
@@ -345,28 +348,29 @@ node src/cli.mjs tutorial errors
 非空气方块：<数量>
 palette：<状态数 或 未知>
 材料：
-{ 蓝图 meta 里的 materials JSON }
+{ 本次自检返回的材料清单；自检未返回时回退为蓝图 meta 的上一次交付材料 }
 
 SELFCHECK OK/FAIL/未返回
 错误：[...]
-警告：[...]
+警告：[...]                      // 合并编译期警告与自检警告
 
 CHECK：
 <check --json 输出或失败详情>
 
 ASCII 侧影：
-<plan.ascii.txt 或 （没有对应文件）>
+<本次自检结果给出的 ASCII 侧影内容；缺失时（没有对应文件）>
 
 ASCII 平面图：
-<plan.ascii-plan.txt 或 （没有对应文件）>
+<本次自检结果给出的平面图内容；缺失时（没有对应文件）>
 
 [详细预览（退出码 N）：...]   // 仅传了 preview 时出现
 
-图片：
-<每张图路径>
+已附图片（按顺序）：<标签列表>   // 标签用、连接；无图时为（无）
+缺失图片：<标签列表>             // 仅清单中有图片读不到时出现
 ```
 
-- 图片清单来自编译结果 `selfcheck.images`；支持图片时把存在的 PNG 以 base64 图片块附加，详细预览的输出图片也附上。主模型不支持图片时仍列路径，不附图片块。
+- 数据来源：`材料` 优先显示本次重新编译后 `mc-build` 自检返回的材料清单，自检未返回时才回退为蓝图 `meta` 上一次交付的材料；`警告` 合并编译期警告与自检警告（不再被空的自检警告遮蔽）；ASCII 侧影与平面图只读本次自检结果给出的路径，缺失（含自检未返回）显示 `（没有对应文件）`，不回退读取蓝图目录里可能残留的旧 ASCII 文件。
+- 图片来自本次编译自检结果与详细预览产出：存在的 PNG 以 base64 图片块直接附加，不返回任何图片路径；每张图前附一段 `图片：<标签>` 文本块。标签按顺序为视角名（`main`、`south`、`east`、`north`、`west`、`top`）或预览输出文件的 basename（如 `detail.png`）；`preview` 产出的全部 PNG（含 `--orbit` 多帧）都会附上。报告文本写 `已附图片（按顺序）：<标签列表>`（标签用 `、` 连接；一张图都没有时写 `已附图片（按顺序）：（无）`），不出现图片文件路径清单；清单中有图片读不到时另起一行 `缺失图片：<标签>`（不写路径），读不到的图片不附加。
 - `check` 失败不会让审稿失败；报告里保留退出码和输出，供主模型判断。
 - 审稿不修改 `script.js`，但会**重新编译并覆盖**蓝图目录里的 `plan.schem`、自检 PNG/ASCII，传入 `preview` 时也会写入预览 PNG；要改脚本或设计只能 `SendToSubagent`。
 
@@ -380,14 +384,14 @@ ASCII 平面图：
 
 1. 有续做检查点时以检查点里的模式为准（`command` 或 `place`），保证降级后不会回到命令模式。
 2. 否则，显式 `mode: "command"` 或 `mode: "place"` 就用指定模式；未指定或其他字符串都按自动模式处理，自动模式先走 `command`。
-3. 显式 `mode: "place"` 直接从逐块放置开始；`command` 模式下如果世界校验失败且**没有显式指定模式**，自动降级为逐块放置，并把撤销模式改写为 `place`；显式 `mode: "command"` 失败时**不降级**，直接返回失败报告。
-4. `clearAir: true` 只在命令模式生效；降级到逐块模式时重新 `emit` 且不带 `clearAir`。
+3. 显式 `mode: "place"` 直接从逐块放置开始且不使用 `clearAir`；`command` 模式下如果世界校验失败且**没有显式指定模式**，自动降级为逐块放置，并把撤销模式改写为 `place`；显式 `mode: "command"` 失败时**不降级**，直接返回失败报告。
+4. `clearAir` 默认为 `true`，只在命令模式生效：空气格也写入（清场）；显式传 `false` 时只写蓝图非空气格。降级到逐块模式时重新 `emit` 一份不带 `clearAir` 的计划（逐块模式从不写空气）。
 
 ### 8.2 命令模式
 
 前提：服务器允许该 bot 执行命令（例如 op 权限）。流程：
 
-1. 如果施工计划里有超过 256 字符的命令（`stats.tooLong > 0`），直接拒绝并说明条数，一条命令都不发。
+1. 如果施工计划里有超过服务器单条命令上限的命令，直接拒绝并说明条数，一条命令都不发；拒绝文案里的上限数字与超长条数来自 `mc-build` 施工计划的统计（`stats.maxCommandChars`、`stats.tooLong`），原版服务器硬上限为 256 字符。
 2. 先对施工区域分块执行 `/forceload add`，等区块加载（约 300ms）后再拍施工前现场快照。
 3. 命令按每批 10 条发送，条间隔 50ms；每批发完等约 200ms，再按世界状态校验这一批每条命令覆盖的每个格子（结构化比较目标方块状态，不读服务器聊天回执）。命令是 `replace` 语义，重跑安全。
 4. 校验通过后写检查点 `{ mode: "command", index: 已校验批次数 }`；某批出现不符立即停止，报告批次、不符格数与首个不符格（坐标、预期、实际）。校验未通过不写检查点。
@@ -434,7 +438,7 @@ ASCII 平面图：
 - **`Stop`** 只作用于身体动作：会中断当前 `BuildAt`/`UndoBuild` 占用的身体并让它收手（两者没有登记额外清理钩子；`BuildAt` 命令模式在收尾时撤掉 forceload），不影响后台设计会话。
 - **重启恢复**：进程重启后，遗留的 `running` 设计会话变为 `failed`（`lastError=进程重启，任务中断`），可用 `SendToSubagent` 续做；蓝图目录里的 `script.js`、`plan.schem` 与 `.schem` 不丢。
 - **设计失败但脚本还在**：子模型没有通过自检或异常退出时，事件文本会说明失败原因，蓝图目录保留脚本，可在同一会话重新打回修改。
-- **审稿失败**：检查会话 id 是否存在、会话是否还在运行、目标 MC 版本是否已知、`script.js` 是否能编译、`preview` 参数路径是否越界。
+- **审稿失败**：检查会话 id 是否存在、会话是否还在运行、目标 MC 版本是否已知、`script.js` 是否能编译、`preview` 是否用了 `preview` 以外的子命令或 `--json`/`--manifest`、`-o`/`--out` 输出路径是否是 `.png`、是否越界/为目录/试图覆盖蓝图核心文件（`script.js`/`plan.schem`/`meta.json`/`undo.jsonl`/`undo.mode`）或与本次编译自检产出的图片/ASCII 路径冲突。
 - **施工失败**：检查目标 MC 版本、蓝图 `plan.schem` 是否存在、材料是否足够、命令权限、区块是否加载、`mc-build` 路径是否配置正确。
 - **施工降级**：默认模式先尝试命令，若世界没有按计划改变（通常是无 op 权限）会自动降级逐块；如果希望确认权限问题不被掩盖，使用显式 `mode: "command"`。
 - **撤销不生效**：确认最近一次 `BuildAt` 是哪个蓝图、是否已经被新一次施工重置快照、还原是否使用同一蓝图 id；`UndoBuild` 只会按最近一次施工的模式与快照还原。

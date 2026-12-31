@@ -150,16 +150,16 @@ interface ControlState {
 
 ### 建筑（可选，需要外部 `mc-build`）
 
-| 工具             | 作用                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------- |
-| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                            |
-| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG；可追加 `preview` 参数看细节  |
-| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                           |
-| `AcceptBuild`    | 接受当前 revision                                                                     |
-| `BuildAt`        | 把蓝图建到指定原点；默认先尝试 `/fill`，世界校验拒绝时自动降级逐块放置，`mode` 可强制 |
-| `UndoBuild`      | 按施工前的现场快照还原                                                                |
-| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记                                            |
-| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                |
+| 工具             | 作用                                                                                                                                                       |
+| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                                                                                                 |
+| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG（总是附带图片）；可追加 `preview` 参数看细节（不接受 `--json`/`--manifest`）                       |
+| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                                                                                                |
+| `AcceptBuild`    | 接受当前 revision                                                                                                                                          |
+| `BuildAt`        | 把蓝图建到指定原点；`clearAir` 默认 `true`（仅命令模式清场，显式 `false` 只写非空气格）；默认先尝试 `/fill`，世界校验拒绝时自动降级逐块放置，`mode` 可强制 |
+| `UndoBuild`      | 按施工前的现场快照还原                                                                                                                                     |
+| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记                                                                                                                 |
+| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                                                                                     |
 
 设计任务不占身体、可以并发，`Stop` 不会停它们。每个子模型会话写入 SQLite，交付后关闭运行时；主模型可按 Session ID 重新唤醒。完整流程见 [建筑](#建筑)，完整工具参数、蓝图/会话产物与施工撤销细节见 [`docs/BUILDING.md`](docs/BUILDING.md)。
 
@@ -172,19 +172,19 @@ _上面这座 7×8×7、154 格的小屋，是子模型自己写脚本、编译�
 主模型负责派单、审稿和施工，子模型负责设计：
 
 1. **设计**：`DesignBuild("一座带门廊的两层石屋")` 立刻返回 `sessionId`；子模型写 `script.js`
-   → `mc-build build` → 看渲染图/ASCII → 按 SELFCHECK 的坐标簇改 → `finish`。
+   → `mc-build build`（产出的 PNG 自动附在工具结果里）→ 对照 ASCII 与 SELFCHECK 的坐标簇改 → `finish`。
    每次运行打开 `bots/<name>/build/sessions/<sessionId>/conversation.db`，交付后关闭；上下文持久化。
-2. **审稿**：`ReviewBuild(sessionId)` 重新编译，返回完整 SELFCHECK、check、ASCII 和六视角 PNG；
-   还可通过 `preview` 参数追加裁剪、透视、标尺、分组高亮等细节审查。
+2. **审稿**：`ReviewBuild(sessionId)` 重新编译，返回完整 SELFCHECK、check、ASCII 和六视角 PNG（总是直接附带图片）；
+   还可通过 `preview` 参数追加裁剪、透视、标尺、分组高亮等细节审查（不接受 `--json`/`--manifest`），产出的 PNG 同样附带。
    不满意就 `SendToSubagent(sessionId, instructions)`，同一会话继续修改并交付下一 revision；
    满意就 `AcceptBuild(sessionId)`。主模型不直接改脚本。
 3. **落盘**：蓝图是 `bots/<name>/build/blueprints/<id>/` 一个目录：`script.js`、`plan.schem`、
    `meta.json`、六视图 PNG 与 ASCII。组件复用就是把小蓝图 `pasteSchem` 进新脚本。
-4. **施工**：`BuildAt(blueprint, x, y, z)`。默认先尝试 `/fill` + `/setblock`，命令被世界校验拒绝时自动降级为逐块放置；显式 `mode` 可强制。施工前记现场快照，`UndoBuild` 按同一条路还原。
+4. **施工**：`BuildAt(blueprint, x, y, z)`。默认先尝试 `/fill` + `/setblock`，命令被世界校验拒绝时自动降级为逐块放置；显式 `mode` 可强制。`clearAir` 默认 `true`（仅 command 模式清场），显式 `false` 只写蓝图非空气格；place 与自动降级都不带 `clearAir`。施工前记现场快照，`UndoBuild` 按同一条路还原。
 
 子模型直接驱动 mc-build 的 CLI：不确定参数或 API 时先用 `tutorial --list` / `tutorial <章节>` 查内置完整教程；
 `build --views` 挑视角、`preview --crop --persp --ruler` 放大审查、`check` 校验 palette、`assets` 扫构件库；
-模型支持图片输入时还会把 PNG 读进上下文。
+`build` / `preview` 产出的 PNG 自动附在工具结果里，`ReviewBuild` 的审稿包总是附带图片，直接看图判断。
 
 启用：克隆 [mc-build](https://github.com/firefly013/mc-build)，设 `MC_BUILD_DIR=/path/to/mc-build`
 （或写进 `bot.json` 的 `build.mcBuildDir`）。没配置时这 8 个工具不会出现在工具表里。

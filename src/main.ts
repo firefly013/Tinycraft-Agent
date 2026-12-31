@@ -278,7 +278,6 @@ if (mcBuildDir != null && mcBuildDir !== '') {
   });
 }
 
-const mainVision = models.getModel(providerId, modelId)?.input.includes('image') === true;
 const building: BuildingBridge | null =
   architecture == null || blueprintsRoot == null || sessionsRoot == null
     ? null
@@ -297,8 +296,8 @@ const building: BuildingBridge | null =
         },
         review: async (sessionId, previewArgs) => {
           const session = architecture!.get(sessionId);
-          if (session == null) return { text: `没有这个会话：${sessionId}` };
-          if (session.state === 'running') return { text: `会话 ${sessionId} 正在运行，暂不能审稿` };
+          if (session == null) return { text: `没有这个会话：${sessionId}`, images: [] };
+          if (session.state === 'running') return { text: `会话 ${sessionId} 正在运行，暂不能审稿`, images: [] };
           return reviewBuild({
             blueprintsRoot: blueprintsRoot!,
             blueprintId: session.blueprintId,
@@ -306,7 +305,6 @@ const building: BuildingBridge | null =
             revision: session.revision,
             mcBuild: mcBuild!,
             mc: () => buildVersion,
-            vision: mainVision,
             ...(previewArgs == null ? {} : { previewArgs }),
           });
         },

@@ -364,10 +364,11 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   ReviewBuild: {
-    description: '审稿：重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG；可追加任意 preview 参数。',
+    description:
+      '审稿：重编译返回 SELFCHECK、check、ASCII、六视角 PNG；preview 只接受 preview 子命令，拒绝 --json/--manifest，路径须在蓝图目录内，输出须 .png。',
     params: {
       sessionId: '子模型会话 ID',
-      preview: '可选；preview 参数数组，如 ["preview","plan.schem","-o","detail.png","--persp"]',
+      preview: '可选；如 ["preview","plan.schem"]',
     },
   },
   SendToSubagent: {
@@ -396,15 +397,14 @@ export const TOOL_TEXT: Readonly<Record<string, ToolPrompts>> = {
     },
   },
   BuildAt: {
-    description:
-      '把蓝图建到指定原点，原点对应蓝图最小角。默认先尝试服务器命令（/fill，需 op），命令被世界校验拒绝时自动降级逐块放置；mode 可强制。',
+    description: '把蓝图建到指定原点（蓝图最小角）。默认先尝试命令（/fill，需 op），被世界校验拒绝时自动降级逐块放置。',
     params: {
       blueprint: '蓝图 id',
       x: '原点 x',
       y: '原点 y',
       z: '原点 z',
       mode: '可选；command（/fill，需 op，失败不降级）或 place（逐块）；不给默认 command，失败自动降级 place',
-      clearAir: '可选；仅 command 模式，空气也写（清场）',
+      clearAir: '可选；默认 true，仅 command 模式；false 只写非空气格',
     },
   },
   UndoBuild: {

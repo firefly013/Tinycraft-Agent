@@ -24,6 +24,15 @@ test('工具文案总量 ≤ 15000 字符（含 RunScript 标准库参考）', (
   assert.ok(total <= 15000, `工具文案 ${total} 字符，超过 15000`);
 });
 
+test('ReviewBuild 文案与 preview 参数约束一致', () => {
+  const tool = TOOL_BY_NAME.get('ReviewBuild');
+  assert.ok(tool != null);
+  for (const token of ['preview 子命令', '--json', '--manifest', '蓝图目录', '.png']) {
+    assert.ok(tool.description.includes(token), `ReviewBuild 说明缺少约束 ${token}`);
+  }
+  assert.equal(tool.description.includes('任意 preview 参数'), false, 'ReviewBuild 说明不再声称任意参数');
+});
+
 test('工具说明全部来自 src/prompts.ts（RunScript 的动作参考由 catalog 声明与 prompts 文案生成）', () => {
   for (const tool of CATALOG) {
     if (tool.name === 'RunScript') {

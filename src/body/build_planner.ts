@@ -143,7 +143,7 @@ const NEIGHBORS: readonly { x: number; y: number; z: number }[] = [
 
 /** 默认可挖规则：空气、非液体、非基岩。 */
 function defaultDiggable(cell: WorldCell): boolean {
-  if (AIR.has(cell.state)) return true;
+  if (isAirState(cell.state)) return true;
   if (LIQUID.has(cell.state)) return false;
   return !cell.state.includes('bedrock');
 }
@@ -169,7 +169,7 @@ export function planBuild(blocks: readonly EmitBlock[], options: BuildPlanOption
       satisfied += 1;
       continue;
     }
-    if (!AIR.has(current.state) && !diggable(current)) {
+    if (!isAirState(current.state) && !diggable(current)) {
       skipped.push({
         x: block.x,
         y: block.y,
@@ -191,7 +191,7 @@ export function planBuild(blocks: readonly EmitBlock[], options: BuildPlanOption
     const item = itemForState(block.state);
     required.set(item, (required.get(item) ?? 0) + 1);
 
-    const clear = !AIR.has(current.state);
+    const clear = !isAirState(current.state);
     if (clear) toDig += 1;
     const delta = NEIGHBORS[faceIndex];
     steps.push({
