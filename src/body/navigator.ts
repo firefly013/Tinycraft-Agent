@@ -29,7 +29,7 @@
  * 下运行时不可靠，统一走 createRequire——只做这一次。
  */
 import { createRequire } from 'node:module';
-import { bounded, type ActionContext, type GuardNote } from '../shared/body.ts';
+import { bounded, withAbort, type ActionContext, type GuardNote } from '../shared/body.ts';
 import { finitePosition, num } from '../shared/live_state.ts';
 import { isLiquidBlock, pathfinderAvoidNames } from './hazards.ts';
 import { blockOpensLiquidRisk } from './liquid_risk.ts';
@@ -58,9 +58,9 @@ export interface PathfinderGoals {
 export const goals = pathfinderModule.goals;
 
 export interface GotoOptions {
-  /** 硬超时（毫秒）：pathfinder 的 goto 有时永不 resolve（目标不可达/物理卡住）。 */
-  timeoutMs: number;
-  /** 超时回执文案；缺省"寻路超时（N 秒）"。 */
+  /** 可选业务超时（毫秒）；省略时不设业务超时，只由 context.signal 取消与底层寻路失败/不可达结束。 */
+  timeoutMs?: number;
+  /** 超时回执文案；缺省"寻路超时（N 秒）"（仅设置 timeoutMs 时使用）。 */
   timeoutText?: string;
   /** 这次寻路期间把 thinkTimeout 临时抬到该值（毫秒）（深目标/复杂洞穴），结束还原。 */
   thinkTimeoutMs?: number;
@@ -75,8 +75,9 @@ export interface Navigator {
   /** 寻路是否可用（插件已装且 goto 存在）。 */
   readonly available: boolean;
   /**
-   * 有界寻路：超时/取消都先停底层寻路再 reject。
-   * 超时拒绝带 bounded-timeout 标记（isBoundedTimeout 可区分液体守卫等真实错误）；
+   * 寻路：省略 timeoutMs 时不设业务超时（只由 context.signal 取消与底层结果结束）；
+   * 设置 timeoutMs 时超时/取消都先停底层寻路再 reject，超时拒绝带 bounded-timeout 标记
+   * （isBoundedTimeout 可区分液体守卫等真实错误）。
    * 液体目标守卫在 goto 收口内强制生效。
    */
   goto(goal: unknown, context: ActionContext, opts: GotoOptions): Promise<void>;
@@ -241,16 +242,15 @@ function createNavigator(bot: AnyBot, onGuard?: (note: GuardNote) => void): Navi
           pathfinder.thinkTimeout = previous;
         };
       }
-      const timeoutText = opts.timeoutText ?? `寻路超时（${Math.round(opts.timeoutMs / 1000)} 秒）`;
       try {
         const callArgs: unknown[] = opts.allowLiquidWaypoint === true ? [goal, { allowLiquidWaypoint: true }] : [goal];
-        await bounded(
-          (pathfinder.goto as (...args: unknown[]) => Promise<void>)(...callArgs),
-          context,
-          stop,
-          opts.timeoutMs,
-          timeoutText,
-        );
+        const work = (pathfinder.goto as (...args: unknown[]) => Promise<void>)(...callArgs);
+        if (opts.timeoutMs != null) {
+          const timeoutText = opts.timeoutText ?? `寻路超时（${Math.round(opts.timeoutMs / 1000)} 秒）`;
+          await bounded(work, context, stop, opts.timeoutMs, timeoutText);
+        } else {
+          await withAbort(work, context.signal, stop);
+        }
       } finally {
         restoreThinkTimeout?.();
       }

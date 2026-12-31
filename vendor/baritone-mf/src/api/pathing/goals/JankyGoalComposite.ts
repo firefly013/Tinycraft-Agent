@@ -2,7 +2,8 @@
 // (nested static class; kept as a top-level registered goal so the path worker can serialize it).
 
 import type { Goal, GoalJSON } from './Goal'
-import { goalEquals, jsonGoal, registerGoalCodec, resolvePosition } from './goalSupport'
+import { goalEquals, goalIsInGoal, jsonGoal, registerGoalCodec, resolvePosition } from './goalSupport'
+import type { WorldLike } from '../../utils/WorldLike'
 
 export class JankyGoalComposite implements Goal {
   readonly primary: Goal
@@ -15,6 +16,10 @@ export class JankyGoalComposite implements Goal {
 
   isInGoal (x: number, y: number, z: number): boolean {
     return this.primary.isInGoal(x, y, z) || this.fallback.isInGoal(x, y, z)
+  }
+
+  isInGoalWithWorld (x: number, y: number, z: number, world: WorldLike): boolean {
+    return goalIsInGoal(this.primary, x, y, z, world) || goalIsInGoal(this.fallback, x, y, z, world)
   }
 
   heuristic (x: number, y: number, z: number): number {

@@ -1,3 +1,5 @@
+import type { IPlayerContext as IPlayerContextType } from './api/utils/IPlayerContext'
+
 export const VERSION = '0.1.0'
 export { resolveWorkerEntry } from './worker/resolve'
 export type { WorkerName } from './worker/resolve'
@@ -8,7 +10,7 @@ export { baritone, createBaritonePlugin, getBaritone } from './mineflayer/plugin
 export type { BaritonePluginOptions, ResolvedBaritonePluginOptions } from './mineflayer/options'
 export type { LoggerListener, LoggerSink, LogLevel, LogRecord } from './mineflayer/logger'
 export type { IBaritone } from './api/IBaritone'
-export type { IPlayerContext } from './api/utils/IPlayerContext'
+export type IPlayerContext = IPlayerContextType
 
 // Behaviors and event bus
 export { PathingBehavior, RemotePath } from './behavior/PathingBehavior'
@@ -35,18 +37,32 @@ export {
   GoalInverted,
   GoalRunAway,
   GoalStrictDirection,
+  GoalPlaceBlock,
   registerGoalCodec,
   goalFromJSON,
+  goalIsInGoal,
   withGoalSettings,
   setGoalSettings,
   getGoalSettings
 } from './api/pathing/goals'
-export type { Goal, GoalJSON } from './api/pathing/goals'
+export type { Goal, GoalJSON, WorldAwareGoal, GoalPlaceBlockOptions } from './api/pathing/goals'
 
 // Settings
 export { Settings, Setting, Color, Vec3i } from './api/Settings'
 export type { SettingType, SettingOptions, SchematicRotation, SchematicMirror } from './api/Settings'
 export { SettingsUtil, SETTINGS_DEFAULT_NAME } from './api/utils/SettingsUtil'
+export type { PathFailureReason } from './api/utils/PathCalculationResult'
+
+// Pre-break guard and read-only preflight
+export { registerBreakGuard, getRegisteredBreakGuard } from './pathing/BreakGuard'
+export type { BreakGuard, BreakGuardBlockInfo, BreakGuardWorld } from './pathing/BreakGuard'
+export { preflightPath } from './pathing/PathPreflight'
+export type { PreflightPathOptions, PreflightPathResult } from './pathing/PathPreflight'
+export type {
+  PathPreflightHandlers,
+  PathPreflightOutcome,
+  PreflightWorkerLike
+} from './worker/pathWorkerClient'
 
 // Builder / schematic (Phase 3)
 export {

@@ -14,6 +14,7 @@ import { BetterBlockPos } from '../api/utils/BetterBlockPos'
 import { AABB } from '../api/utils/AABB'
 import { IPlayerContext } from '../api/utils/IPlayerContext'
 import { BlockState } from '../utils/BlockState'
+import { clip } from '../utils/BlockClip'
 import { WorldMirror } from './worldMirror'
 import { MirrorCachedWorld, mirrorWorldData } from './mirrorCachedWorld'
 import { applySettingsSnapshot } from './settingsSnapshot'
@@ -214,8 +215,8 @@ class WorkerWorld implements WorldLike {
     return this.mirror.hasChunk(x >> 4, z >> 4)
   }
 
-  clip (_start: Vec3, _end: Vec3, _options: ClipOptions): HitResult {
-    throw new Error('WorkerWorld.clip is not available in the path worker')
+  clip (start: Vec3, end: Vec3, options: ClipOptions): HitResult {
+    return clip(this, start, end, options)
   }
 
   getWorldBorder (): WorldBorderLike {

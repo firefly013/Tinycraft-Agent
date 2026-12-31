@@ -10,18 +10,31 @@ export enum PathCalculationResultType {
   EXCEPTION = 'EXCEPTION'
 }
 
+/**
+ * Why a FAILURE result happened:
+ * - exhausted: the search space was exhausted (proven no path under the current world view)
+ * - timeout: the search stopped on its primary/failure timeout without exhausting the graph
+ */
+export type PathFailureReason = 'exhausted' | 'timeout'
+
 export class PathCalculationResult {
   static readonly Type = PathCalculationResultType
 
   private readonly path: IPath | null
   private readonly type: PathCalculationResultType
+  private readonly failureReason: PathFailureReason | null
 
-  constructor (type: PathCalculationResultType, path: IPath | null = null) {
+  constructor (
+    type: PathCalculationResultType,
+    path: IPath | null = null,
+    failureReason: PathFailureReason | null = null
+  ) {
     if (type === null || type === undefined) {
       throw new Error('NullPointerException: type')
     }
     this.path = path
     this.type = type
+    this.failureReason = failureReason
   }
 
   getPath (): IPath | null {
@@ -30,5 +43,10 @@ export class PathCalculationResult {
 
   getType (): PathCalculationResultType {
     return this.type
+  }
+
+  /** Set when getType() === FAILURE; null for other result types. */
+  getFailureReason (): PathFailureReason | null {
+    return this.failureReason
   }
 }

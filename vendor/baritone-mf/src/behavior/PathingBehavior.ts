@@ -23,15 +23,16 @@ import { PlayerUpdateEvent } from '../api/event/events/PlayerUpdateEvent'
 import { TickEvent, TickType } from '../api/event/events/TickEvent'
 import { PathEvent } from '../api/event/events/PathEvent'
 import type { SprintStateEvent } from '../api/event/events/SprintStateEvent'
+import { Input } from '../api/utils/input/Input'
 import type { PathingCommand } from '../api/process/PathingCommand'
 import type { Goal } from '../api/pathing/goals/Goal'
 import { GoalXZ } from '../api/pathing/goals/GoalXZ'
-import { setGoalSettings, withGoalSettings } from '../api/pathing/goals/Goal'
+import { goalIsInGoal, setGoalSettings, withGoalSettings } from '../api/pathing/goals/Goal'
 import type { IGoalRenderPos } from '../api/utils/interfaces/IGoalRenderPos'
 import { BetterBlockPos } from '../api/utils/BetterBlockPos'
 import { Direction } from '../api/utils/Direction'
 import { IPath } from '../api/pathing/calc/IPath'
-import { PathCalculationResult, PathCalculationResultType } from '../api/utils/PathCalculationResult'
+import { PathCalculationResult, PathCalculationResultType, type PathFailureReason } from '../api/utils/PathCalculationResult'
 import type { IMovement } from '../api/pathing/movement/IMovement'
 import { CalculationContext } from '../pathing/movement/CalculationContext'
 import type { Movement } from '../pathing/movement/Movement'
@@ -58,6 +59,7 @@ import type {
 } from '../worker/pathWorkerClient'
 import type { BlockCoord, PathStepDescriptor, WorldBorderSnapshot } from '../worker/protocol'
 import type { Settings } from '../api/Settings'
+import type { WorldLike } from '../api/utils/WorldLike'
 import type { PathingBehaviorControl } from '../utils/PathingControlManager'
 import type { IBaritone } from '../api/IBaritone'
 
@@ -307,6 +309,10 @@ export class RemotePath extends PathBase {
     return this.context.settings
   }
 
+  protected override goalWorld (): WorldLike {
+    return this.context.world
+  }
+
   movements (): IMovement[] {
     return this.movementsList
   }
@@ -416,6 +422,9 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   private pausedThisTick = false
   private cancelRequested = false
   private calcFailedLastTickValue = false
+  private calcTimedOutLastTickValue = false
+  private pendingCalcTimeout = false
+  private lastCalcFailureReasonValue: PathFailureReason | null = null
 
   private inProgress: WorkerSearch | null = null
 
@@ -467,6 +476,8 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
   private dispatchEvents (): void {
     const curr = this.toDispatch.splice(0, this.toDispatch.length)
     this.calcFailedLastTickValue = curr.includes(PathEvent.CALC_FAILED)
+    this.calcTimedOutLastTickValue = this.pendingCalcTimeout
+    this.pendingCalcTimeout = false
     for (const event of curr) {
       this.baritone.getGameEventHandler().onPathEvent?.(event)
     }
@@ -545,7 +556,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     if (this.current.failed() || this.current.finished()) {
       this.current = null
       const feet = this.ctx.playerFeet()
-      if (this.goal === null || this.goal.isInGoal(feet.x, feet.y, feet.z)) {
+      if (this.goal === null || goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world())) {
         this.baritone.logDebug('All done. At ' + String(this.goal))
         this.queuePathEvent(PathEvent.AT_GOAL)
         this.next = null
@@ -613,7 +624,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     }
     const current = this.current
     const dest = current.getPath().getDest()
-    if (this.goal === null || this.goal.isInGoal(dest.x, dest.y, dest.z)) {
+    if (this.goal === null || goalIsInGoal(this.goal, dest.x, dest.y, dest.z, this.ctx.world())) {
       // and this path doesn't get us all the way there
       return
     }
@@ -643,7 +654,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       return false
     }
     const feet = this.ctx.playerFeet()
-    if (this.goal.isInGoal(feet.x, feet.y, feet.z)) {
+    if (goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world())) {
       return false
     }
     if (this.current !== null) {
@@ -729,6 +740,19 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     return this.calcFailedLastTickValue
   }
 
+  /**
+   * Why the last failed search stopped: 'exhausted' (proven no path) or 'timeout' (search
+   * deadline; non-terminal and retryable). Null after a successful search or before any failure.
+   */
+  getLastCalcFailureReason (): PathFailureReason | null {
+    return this.lastCalcFailureReasonValue
+  }
+
+  /** True after a search timed out, until the next tick's event dispatch consumes it. */
+  calcTimedOutLastTick (): boolean {
+    return this.calcTimedOutLastTickValue || this.pendingCalcTimeout
+  }
+
   softCancelIfSafe (): void {
     this.inProgress?.cancel() // only cancel ours
     if (!this.isSafeToCancel()) {
@@ -752,6 +776,25 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     }
   }
 
+  /**
+   * Executor-side break guard rejected the block currently being mined. Stop the active
+   * movement (failed executor makes tickPath start a fresh search) without emitting CANCELED or
+   * dropping the goal process. When no executor is active, only stop the forced dig input.
+   */
+  cancelForBreakGuard (): void {
+    if (this.current !== null) {
+      this.current.cancel()
+      this.inProgress?.cancel()
+      this.inProgress = null
+      return
+    }
+    this.inProgress?.cancel()
+    this.inProgress = null
+    this.baritone.getInputOverrideHandler().setInputForceState(Input.CLICK_LEFT, false)
+    this.baritone.getInputOverrideHandler().clearAllKeys()
+    this.baritone.getInputOverrideHandler().getBlockBreakHelper?.().stopBreakingBlock()
+  }
+
   forceCancel (): void { // exposed on public api because :sob:
     this.cancelEverything()
     this.secretInternalSegmentCancel()
@@ -768,7 +811,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       if (this.goal === null || this.startPosition === null) {
         return null
       }
-      if (this.goal.isInGoal(currentPos.x, currentPos.y, currentPos.z)) {
+      if (goalIsInGoal(this.goal, currentPos.x, currentPos.y, currentPos.z, this.ctx.world())) {
         this.resetEstimatedTicksToGoal()
         return 0.0
       }
@@ -967,6 +1010,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
     withGoalSettings(this.baritone.settings(), () => {
       let executor: PathExecutor | null = null
       let resultType: PathCalculationResultType
+      let failureReason: PathFailureReason | null = null
       try {
         if (outcome.status === 'success') {
           if (outcome.positions === null || outcome.steps === null) {
@@ -974,12 +1018,13 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
           }
           const path = new RemotePath(outcome.positions, outcome.steps, search.getGoal(), outcome.numNodesConsidered, context)
           const dest = path.getDest()
-          resultType = search.getGoal().isInGoal(dest.x, dest.y, dest.z)
+          resultType = goalIsInGoal(search.getGoal(), dest.x, dest.y, dest.z, context.world)
             ? PathCalculationResultType.SUCCESS_TO_GOAL
             : PathCalculationResultType.SUCCESS_SEGMENT
           executor = new PathExecutor(this, path)
         } else if (outcome.status === 'failure') {
           resultType = PathCalculationResultType.FAILURE
+          failureReason = outcome.failureReason ?? 'exhausted'
         } else if (outcome.status === 'cancelled') {
           resultType = PathCalculationResultType.CANCELLATION
         } else {
@@ -1000,13 +1045,22 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
           if (positionsContain(executor.getPath().positions(), this.expectedSegmentStart)) {
             this.queuePathEvent(PathEvent.CALC_FINISHED_NOW_EXECUTING)
             this.current = executor
+            this.lastCalcFailureReasonValue = null
             this.resetEstimatedTicksToGoal(start)
           } else {
             this.baritone.logDebug('Warning: discarding orphan path segment with incorrect start')
           }
         } else if (resultType !== PathCalculationResultType.CANCELLATION && resultType !== PathCalculationResultType.EXCEPTION) {
-          // don't dispatch CALC_FAILED on cancellation or exception (upstream PathingBehavior.java)
-          this.queuePathEvent(PathEvent.CALC_FAILED)
+          // don't dispatch CALC_FAILED on cancellation or exception (upstream PathingBehavior.java).
+          // CALC_FAILED means the search space was exhausted (proven no path); a timeout is
+          // non-terminal and exposed through getLastCalcFailureReason()/calcTimedOutLastTick().
+          const reason = failureReason ?? 'exhausted'
+          this.lastCalcFailureReasonValue = reason
+          if (reason === 'timeout') {
+            this.pendingCalcTimeout = true
+          } else {
+            this.queuePathEvent(PathEvent.CALC_FAILED)
+          }
         }
       } else {
         if (this.next === null) {
@@ -1017,7 +1071,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
             } else {
               this.baritone.logDebug('Warning: discarding orphan next segment with incorrect start')
             }
-          } else {
+          } else if (failureReason !== 'timeout') {
             this.queuePathEvent(PathEvent.NEXT_CALC_FAILED)
           }
         } else {
@@ -1027,7 +1081,7 @@ export class PathingBehavior extends Behavior implements IPathingBehavior, Pathi
       }
       if (talkAboutIt && this.current !== null) {
         const dest = this.current.getPath().getDest()
-        if (goal.isInGoal(dest.x, dest.y, dest.z)) {
+        if (goalIsInGoal(goal, dest.x, dest.y, dest.z, context.world)) {
           this.baritone.logDebug(
             'Finished finding a path from ' + start.toString() + ' to ' + goal.toString() + '. ' +
             this.current.getPath().getNumNodesConsidered() + ' nodes considered'

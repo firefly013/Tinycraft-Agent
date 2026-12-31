@@ -7,6 +7,7 @@ import type { IPathExecutor } from '../pathing/path/IPathExecutor'
 import type { IPathFinder } from '../pathing/calc/IPathFinder'
 import type { IBehavior } from './IBehavior'
 import type { BetterBlockPos } from '../utils/BetterBlockPos'
+import type { PathFailureReason } from '../utils/PathCalculationResult'
 
 /**
  * Abstract class (not interface) so the upstream default methods exist with the same names.
@@ -52,4 +53,14 @@ export abstract class IPathingBehavior extends AbstractGameEventListener impleme
    * IBaritone#getPathingBehavior().
    */
   abstract pathStart(): BetterBlockPos
+
+  /** Last failed search reason (proven exhausted vs timeout); null when unavailable/success. */
+  getLastCalcFailureReason (): PathFailureReason | null {
+    return null
+  }
+
+  /** Whether the latest search tick ended in a retryable timeout. */
+  calcTimedOutLastTick (): boolean {
+    return false
+  }
 }

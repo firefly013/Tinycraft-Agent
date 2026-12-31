@@ -2,7 +2,13 @@
 
 import { HitResultType, type BlockHitResult } from '../api/utils/HitResult'
 import type { IPlayerContext } from '../api/utils/IPlayerContext'
+import type { BlockPos } from '../api/utils/BlockPos'
 import { Settings } from '../api/Settings'
+import {
+  getRegisteredBreakGuard,
+  type BreakGuard,
+  type BreakGuardWorld
+} from '../pathing/BreakGuard'
 
 let fallbackSettings: Settings | null = null
 
@@ -20,6 +26,13 @@ function resolveSettings (ctx: IPlayerContext, settings?: Settings): Settings {
   return fallbackSettings
 }
 
+export interface BlockBreakHelperHooks {
+  /** Guard provider; defaults to the process/thread registered guard. */
+  getGuard?(): BreakGuard | null
+  /** Called after a denied dig attempt has stopped the current break. */
+  onGuardDenied?(pos: BlockPos): void
+}
+
 /**
  * @author Brady
  * @since 8/25/2018
@@ -30,12 +43,64 @@ export class BlockBreakHelper {
 
   private readonly ctx: IPlayerContext
   private readonly settings?: Settings
+  private readonly hooks: BlockBreakHelperHooks
   private wasHitting = false
   private breakDelayTimer = 0
 
-  constructor (ctx: IPlayerContext, settings?: Settings) {
+  constructor (ctx: IPlayerContext, settings?: Settings, hooks: BlockBreakHelperHooks = {}) {
     this.ctx = ctx
     this.settings = settings
+    this.hooks = hooks
+  }
+
+  private resolveGuard (): BreakGuard | null {
+    if (this.hooks.getGuard !== undefined) {
+      return this.hooks.getGuard()
+    }
+    return getRegisteredBreakGuard()
+  }
+
+  private guardWorld (): BreakGuardWorld {
+    const world = this.ctx.world()
+    return {
+      getBlockState: (x, y, z) => world.getState(x, y, z),
+      isLoaded: (x, z) => world.isLoaded(x, z)
+    }
+  }
+
+  /**
+   * Re-evaluates the guard against the live world immediately before a dig action. A guard error
+   * fails closed (the block is treated as protected).
+   */
+  private canDigAt (pos: BlockPos): boolean {
+    const guard = this.resolveGuard()
+    if (guard === null) {
+      return true
+    }
+    try {
+      const state = this.ctx.world().getState(pos.x, pos.y, pos.z)
+      if (state === null) {
+        return false
+      }
+      return guard(pos, {
+        name: state.getBlock().name,
+        stateId: state.stateId,
+        state
+      }, this.guardWorld()) !== false
+    } catch (error) {
+      console.error('Break guard threw during dig; treating block at ' + pos.toString() + ' as protected: ' + String(error))
+      return false
+    }
+  }
+
+  private denyBreak (pos: BlockPos): void {
+    this.wasHitting = false
+    if (this.ctx.player() !== null) {
+      const controller = this.ctx.playerController()
+      controller.setHittingBlock(false)
+      controller.resetBlockRemoving()
+    }
+    this.hooks.onGuardDenied?.(pos)
   }
 
   stopBreakingBlock (): void {
@@ -58,13 +123,18 @@ export class BlockBreakHelper {
     if (isLeftClick && isBlockTrace) {
       const controller = this.ctx.playerController()
       const blockTrace = trace as BlockHitResult
+      const targetPos = blockTrace.getBlockPos()
+      if (!this.canDigAt(targetPos)) {
+        this.denyBreak(targetPos)
+        return
+      }
       controller.setHittingBlock(this.wasHitting)
       if (controller.hasBrokenBlock()) {
         controller.syncHeldItem()
-        controller.clickBlock(blockTrace.getBlockPos(), blockTrace.getDirection())
+        controller.clickBlock(targetPos, blockTrace.getDirection())
         this.ctx.player().swing()
       } else {
-        if (controller.onPlayerDamageBlock(blockTrace.getBlockPos(), blockTrace.getDirection())) {
+        if (controller.onPlayerDamageBlock(targetPos, blockTrace.getDirection())) {
           this.ctx.player().swing()
         }
         if (controller.hasBrokenBlock()) { // block broken this tick

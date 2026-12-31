@@ -1,6 +1,7 @@
 // Message protocol between the main thread and the path/packer workers.
 
 import type { GoalJSON } from '../api/pathing/goals/Goal'
+import type { PathFailureReason } from '../api/utils/PathCalculationResult'
 import type { EquipmentSlot } from '../api/utils/PlayerLike'
 import type { DimensionInfo } from '../cache/DimensionInfo'
 import type { ChunkSnapshot } from '../utils/WorldView'
@@ -302,6 +303,10 @@ export interface SearchResultMessage {
   positions: BlockCoord[] | null
   steps: PathStepDescriptor[] | null
   numNodesConsidered: number
+  /** Present on failure: 'exhausted' (proven no path) vs 'timeout' (search deadline). */
+  failureReason?: PathFailureReason
+  /** Present on success: whether the final path position satisfies the goal (world-aware). */
+  reachedGoal?: boolean
   error?: string
 }
 

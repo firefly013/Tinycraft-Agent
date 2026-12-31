@@ -3,6 +3,7 @@
 // (inventory, equipment, food, potion effects, creative flag), world bounds and border.
 
 import { MobEffects } from '../api/utils/MobEffects'
+import type { Settings } from '../api/Settings'
 import { snapshotSettings } from './settingsSnapshot'
 import type { IBaritone } from '../api/IBaritone'
 import type { CalculationContext } from '../pathing/movement/CalculationContext'
@@ -136,8 +137,8 @@ export function buildCalculationContextSnapshot (
  * Main-thread Avoidance inputs (upstream Favoring's Avoidance.create runs before submitting the
  * search). Only queried when the corresponding coefficient is not 1.0, mirroring Avoidance.create.
  */
-export function buildAvoidanceSnapshot (baritone: IBaritone): AvoidanceSnapshot {
-  const settings = baritone.settings()
+export function buildAvoidanceSnapshot (baritone: IBaritone, settingsOverride?: Settings): AvoidanceSnapshot {
+  const settings = settingsOverride ?? baritone.settings()
   if (!settings.avoidance.value) {
     return { spawners: [], entities: [] }
   }

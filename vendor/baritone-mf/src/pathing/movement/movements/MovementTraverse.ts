@@ -46,6 +46,7 @@ export class MovementTraverse extends Movement {
   }
 
   static cost (context: CalculationContext, x: number, y: number, z: number, destX: number, destZ: number): number {
+    const waterPenalty = context.waterPathPenalty(x, y, z, destX, y, destZ)
     const pb0 = context.get(destX, y + 1, destZ)
     const pb1 = context.get(destX, y, destZ)
     const destOn = context.get(destX, y - 1, destZ)
@@ -89,13 +90,13 @@ export class MovementTraverse extends Movement {
           // Don't check for soul sand, since we can sprint on that too
           WC *= SPRINT_MULTIPLIER
         }
-        return WC
+        return WC + waterPenalty
       }
       if (MovementHelper.isClimbable(srcDownBlock)) {
         hardness1 *= 5
         hardness2 *= 5
       }
-      return WC + hardness1 + hardness2
+      return WC + hardness1 + hardness2 + waterPenalty
     } else { // this is a bridge, so we need to place a block
       if (MovementHelper.isClimbable(srcDownBlock)) {
         return COST_INF
@@ -125,7 +126,7 @@ export class MovementTraverse extends Movement {
             continue
           }
           if (MovementHelper.canPlaceAgainst(context, againstX, againstY, againstZ)) { // found a side place option
-            return WC + placeCost + hardness1 + hardness2
+            return WC + placeCost + hardness1 + hardness2 + waterPenalty
           }
         }
         // now that we've checked all possible directions to side place, we actually need to backplace
@@ -141,7 +142,7 @@ export class MovementTraverse extends Movement {
           return COST_INF // we can stand on these but can't place against them
         }
         WC = WC * (SNEAK_ONE_BLOCK_COST / WALK_ONE_BLOCK_COST) // since we are sneak backplacing, we are sneaking lol
-        return WC + placeCost + hardness1 + hardness2
+        return WC + placeCost + hardness1 + hardness2 + waterPenalty
       }
       return COST_INF
     }

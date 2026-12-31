@@ -6,7 +6,7 @@
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 import { createRequire } from 'node:module';
-import { compassOf } from '../shared/live_state.ts';
+import { compassOf, finitePosition } from '../shared/live_state.ts';
 import { stripNamespace } from './items.ts';
 
 const require = createRequire(import.meta.url);
@@ -195,6 +195,16 @@ function worldScanCacheFor(bot: any, world: any, registry: unknown, minY: number
   return existing;
 }
 
+export interface LoadedBlockScan {
+  /** 已找到的最近方块（不可读位置已跳过）。known=false 时这是已采到的部分结果。 */
+  blocks: any[];
+  /**
+   * true = 已完整覆盖全部已加载区块（或已证明当前 count 个就是最近的全部）；
+   * false = 注册表/世界/已加载列/方块状态不可读或空列，无法证明完整覆盖，不能把结果当“没有”。
+   */
+  known: boolean;
+}
+
 /**
  * 扫描**所有已加载区块**里的目标方块（不受距离上限限制）。
  *
@@ -203,26 +213,39 @@ function worldScanCacheFor(bot: any, world: any, registry: unknown, minY: number
  * 预检跳过不可能命中的段，只对可能命中的段逐格读 stateId。返回最近的 count 个方块。
  * 可选 filter 在计数与排序之前先过滤（例如只保留液体源方块），不会先用数量/半径预筛。
  *
+ * 任何一步读不到（方块名/状态表/世界/已加载列/列状态/方块属性）都返回 known=false，
+ * 已扫描到的方块仍保留在 blocks 里，由调用方如实表达未知，不把失败当“0 个”。
+ *
  * 已扫描的列/段结果按（方块名、过滤器对象）缓存并在后续调用复用；方块更新只失效
  * 所在段，区块加载/卸载失效整列，已卸载列按当前 getColumns 同步回收（不设条数上限）。
  * 未扫描到的远列不会写入缓存，因此缓存不会缩小全已加载区块覆盖。
  */
-export function nearestBlocksLoaded(bot: any, name: string, count: number, filter?: LoadedBlockFilter): any[] {
-  if (bot == null || typeof bot !== 'object') return [];
+export function scanLoadedBlocks(bot: any, name: string, count: number, filter?: LoadedBlockFilter): LoadedBlockScan {
+  if (bot == null || typeof bot !== 'object') return { blocks: [], known: false };
+  if (count <= 0) return { blocks: [], known: true };
   const ids = new Set(blockIds(bot, name));
-  if (ids.size === 0 || count <= 0) return [];
-  const self = bot.entity?.position;
-  if (self == null) return [];
-  const columns: Array<{ chunkX: number; chunkZ: number; column: any }> =
-    typeof bot.world?.getColumns === 'function' ? bot.world.getColumns() : [];
-  if (columns.length === 0) {
-    worldScanCaches.get(bot)?.columns.clear();
-    return [];
+  if (ids.size === 0) return { blocks: [], known: false };
+  const self = finitePosition(bot.entity?.position);
+  if (self == null) return { blocks: [], known: false };
+  const world = bot.world;
+  if (world == null || typeof world.getColumns !== 'function') return { blocks: [], known: false };
+  let rawColumns: unknown;
+  try {
+    rawColumns = world.getColumns();
+  } catch {
+    return { blocks: [], known: false };
   }
-
-  const blocksByStateId = bot.registry?.blocksByStateId ?? {};
-  const minY = Number(bot.game?.minY ?? -64);
-  const cache = worldScanCacheFor(bot, bot.world, bot.registry, minY);
+  if (!Array.isArray(rawColumns) || rawColumns.length === 0) {
+    worldScanCaches.get(bot)?.columns.clear();
+    return { blocks: [], known: false };
+  }
+  const blocksByStateId = bot.registry?.blocksByStateId;
+  if (blocksByStateId == null || typeof blocksByStateId !== 'object') return { blocks: [], known: false };
+  if (Object.keys(blocksByStateId).length === 0) return { blocks: [], known: false };
+  const minY = Number(bot.game?.minY);
+  if (!Number.isFinite(minY)) return { blocks: [], known: false };
+  const cache = worldScanCacheFor(bot, world, bot.registry, minY);
+  let known = true;
 
   /** true/false = stateId 已决定；null = 状态表不足，需要读完整方块。 */
   const matchesState = (stateId: number): boolean | null => {
@@ -231,25 +254,39 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number, filte
     return filter?.byState == null ? true : filter.byState(stateId, entry);
   };
 
-  const ordered = columns
-    .map((entry) => {
-      const cx = Number(entry.chunkX);
-      const cz = Number(entry.chunkZ);
-      const minX = cx * 16;
-      const maxX = minX + 15;
-      const minZ = cz * 16;
-      const maxZ = minZ + 15;
-      const dx = self.x < minX ? minX - self.x : self.x > maxX ? self.x - maxX : 0;
-      const dz = self.z < minZ ? minZ - self.z : self.z > maxZ ? self.z - maxZ : 0;
-      return {
-        entry,
-        cx,
-        cz,
-        // 列内任意方块的水平距离下界；用它排序/提前停止不会跨过更近的方块。
-        distance: Math.hypot(dx, dz),
-      };
-    })
-    .sort((a, b) => a.distance - b.distance);
+  const ordered: Array<{
+    entry: { chunkX?: unknown; chunkZ?: unknown; column?: unknown };
+    cx: number;
+    cz: number;
+    distance: number;
+  }> = [];
+  for (const raw of rawColumns) {
+    if (raw == null || typeof raw !== 'object') {
+      known = false;
+      continue;
+    }
+    const entry = raw as { chunkX?: unknown; chunkZ?: unknown; column?: unknown };
+    const cx = Number(entry.chunkX);
+    const cz = Number(entry.chunkZ);
+    if (!Number.isFinite(cx) || !Number.isFinite(cz)) {
+      known = false;
+      continue;
+    }
+    const minX = cx * 16;
+    const maxX = minX + 15;
+    const minZ = cz * 16;
+    const maxZ = minZ + 15;
+    const dx = self.x < minX ? minX - self.x : self.x > maxX ? self.x - maxX : 0;
+    const dz = self.z < minZ ? minZ - self.z : self.z > maxZ ? self.z - maxZ : 0;
+    ordered.push({
+      entry,
+      cx,
+      cz,
+      // 列内任意方块的水平距离下界；用它排序/提前停止不会跨过更近的方块。
+      distance: Math.hypot(dx, dz),
+    });
+  }
+  ordered.sort((a, b) => a.distance - b.distance);
 
   // 已卸载列的生命周期回收；同一坐标的列对象被替换时也按变化重扫。
   const loadedKeys = new Set(ordered.map(({ cx, cz }) => `${cx},${cz}`));
@@ -326,8 +363,18 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number, filte
       if (distance > found[count - 1]!.distance) break;
     }
     const column = entry.column;
-    const sections = column?.sections ?? [];
-    if (sections.length === 0) continue;
+    const sections = (column as { sections?: unknown } | null | undefined)?.sections;
+    // 没有可读列/空列不能证明覆盖完整（不是“没有目标”）。
+    if (
+      column == null ||
+      typeof column !== 'object' ||
+      typeof (column as { getBlockStateId?: unknown }).getBlockStateId !== 'function' ||
+      !Array.isArray(sections) ||
+      sections.length === 0
+    ) {
+      known = false;
+      continue;
+    }
     const key = `${cx},${cz}`;
     let columnCache = cache.columns.get(key);
     if (columnCache == null) {
@@ -350,8 +397,16 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number, filte
             ? cachedSection.plain
             : (cachedSection.filtered?.get(filter) ?? null);
       if (matches == null) {
-        const scanned = scanSection(section, column, cx, cz, index);
+        let scanned: { matches: Uint16Array; complete: boolean };
+        try {
+          scanned = scanSection(section, column, cx, cz, index);
+        } catch {
+          // 段扫描抛错：该段不可读（不缓存），继续扫描其它段并保留已知部分。
+          known = false;
+          continue;
+        }
         matches = scanned.matches;
+        if (!scanned.complete) known = false;
         if (scanned.complete) {
           if (cachedSection == null) {
             cachedSection = { plain: null, filtered: null };
@@ -379,17 +434,20 @@ export function nearestBlocksLoaded(bot: any, name: string, count: number, filte
     }
   }
 
-  return found
-    .sort((a, b) => a.distance - b.distance)
-    .slice(0, count)
-    .map((item) => {
-      try {
-        return bot.blockAt(vec3Of(item.position));
-      } catch {
-        return null;
+  const blocks: any[] = [];
+  for (const item of found.sort((a, b) => a.distance - b.distance).slice(0, count)) {
+    try {
+      const block = bot.blockAt(vec3Of(item.position));
+      if (block == null) {
+        known = false;
+        continue;
       }
-    })
-    .filter((block: any) => block != null);
+      blocks.push(block);
+    } catch {
+      known = false;
+    }
+  }
+  return { blocks, known };
 }
 
 /** 这个方块名是否在注册表/别名表里；未知名字要和“没找到”分开报。 */

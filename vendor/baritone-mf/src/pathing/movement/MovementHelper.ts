@@ -871,6 +871,9 @@ export class MovementHelper {
       if (mult >= COST_INF) {
         return COST_INF
       }
+      if (!context.canBreakAt(x, y, z, state)) {
+        return COST_INF
+      }
       if (MovementHelper.avoidBreaking(context, x, y, z, state)) {
         return COST_INF
       }

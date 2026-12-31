@@ -52,7 +52,7 @@
 
 ## 3. 约束与已定事实
 
-- **目标版本**：Minecraft Java 1.21.4 ↔ Baritone 1.21.4 分支（已 clone 至 `reference/baritone`，提交 1119b73，2026-12-24）。
+- **目标版本**：Minecraft Java 1.21.4 ↔ Baritone 1.21.4 分支（对应上游 `cabaletta/baritone` 提交 1119b73，2026-12-24；参考源码未随仓库分发）。
 - **运行平台**：Mineflayer 4.39.x（Node ≥ 22），TypeScript。
 - **服务器权威**：机器人位置由 Mineflayer 内置物理循环（prismarine-physics 1.11，50ms tick）预测推进，并被服务器位置包纠正。所有动作必须走 Mineflayer / minecraft-protocol 的合法通道（controlState、视角包、`block_dig`、`use_item_on`、`window_click` 等）。没有客户端 Mixin。
 - **方块/物品数据**：minecraft-data 3.114（1.21.4），prismarine-block 1.22（`getProperties()`、`shapes`、`boundingBox`、`digTime()`、`canHarvest()`）。
@@ -108,7 +108,7 @@ src/
   worker/                  pathWorker、packerWorker、协议类型、目标序列化
 ```
 
-`reference/` 存放克隆的参考仓库（baritone、mineflayer-pathfinder、mineflayer、prismarine-physics、prior-art），加入 `.gitignore`，不提交、不打包。
+上游参考仓库（baritone、mineflayer-pathfinder、mineflayer、prismarine-physics、prior-art）仅在移植阶段用于本地对照，不提交、不打包。
 
 ### 5.2 插件入口与公开接口
 

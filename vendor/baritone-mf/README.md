@@ -80,8 +80,8 @@ A bot can only have one Baritone instance; loading twice is a no-op. Shutdown ha
   ~6–14 ms average, p95 ~14–36 ms, spikes up to ~100 ms under load). Nether pathfinding/terrain
   generation runs in its own worker. Moving the solver to a worker would need a second mirrored
   raytrace state, so it was left synchronous.
-- **Nether terrain prediction** (reference `ChunkGeneratorHell` port) is bit-identical to the
-  reference Java implementation, but that reference itself does not model modern 1.21.4 nether
+- **Nether terrain prediction** (upstream `ChunkGeneratorHell` port) is bit-identical to the
+  upstream Java implementation, but that implementation itself does not model modern 1.21.4 nether
   terrain: against real loaded nether chunks it matches ~96% of solid bits over all heights / ~89%
   in the active y33–127 range, missing biomes/surface/features/bedrock. `elytraPredictTerrain`
   keeps its upstream default `false`; enabling it is a collision risk where predictions say air.

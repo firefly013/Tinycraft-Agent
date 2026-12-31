@@ -150,7 +150,15 @@ function buildResult (
       }
       const positions = path.positions().map(toBlockCoord)
       const steps = describePathSteps(path.movements(), context)
-      return { type: 'result', id, status: 'success', positions, steps, numNodesConsidered }
+      return {
+        type: 'result',
+        id,
+        status: 'success',
+        positions,
+        steps,
+        numNodesConsidered,
+        reachedGoal: result.getType() === PathCalculationResultType.SUCCESS_TO_GOAL
+      }
     }
     case PathCalculationResultType.CANCELLATION:
       return { type: 'result', id, status: 'cancelled', positions: null, steps: null, numNodesConsidered }
@@ -162,7 +170,15 @@ function buildResult (
       )
     case PathCalculationResultType.FAILURE:
     default:
-      return { type: 'result', id, status: 'failure', positions: null, steps: null, numNodesConsidered }
+      return {
+        type: 'result',
+        id,
+        status: 'failure',
+        positions: null,
+        steps: null,
+        numNodesConsidered,
+        failureReason: result.getFailureReason() ?? 'exhausted'
+      }
   }
 }
 

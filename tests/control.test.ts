@@ -20,6 +20,22 @@ test('模型认领空闲身体', () => {
   assert.equal(r.state.body?.by, 'model');
   assert.deepEqual(r.effects, []);
   assert.equal(r.trace.kind, 'claim');
+  assert.equal(r.trace.detail, 'model mineBlock {"x":1}');
+});
+
+test('认领 trace 记录完整参数：超过 160 字符也不截断', () => {
+  const args = { code: 'x'.repeat(300), note: '尾部标记' };
+  const r = run({ kind: 'claim-model', tool: 'RunScript', args });
+  assert.equal(r.outcome, 'applied');
+  assert.equal(r.trace.detail, `model RunScript ${JSON.stringify(args)}`);
+});
+
+test('让位认领 trace 记录完整参数：超过 160 字符也不截断', () => {
+  const pickup = run({ kind: 'claim-reflex', name: 'pickup', priority: 10, yieldToModel: true }).state;
+  const args = { code: 'y'.repeat(300), note: '尾部标记' };
+  const r = reduce(pickup, { kind: 'claim-model', tool: 'RunScript', args }, NOW + 5);
+  assert.equal(r.outcome, 'applied');
+  assert.equal(r.trace.detail, `model RunScript ${JSON.stringify(args)} ← pickup（让位）`);
 });
 
 test('身体忙时再认领：拒绝，不排队、不顶替', () => {

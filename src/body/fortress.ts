@@ -22,7 +22,73 @@ export interface FortressCheckpoint {
 
 const STEP = 24;
 const DEFAULT_MAX = 512;
+const MAX_DISTANCE = 4096;
 const STOP_AT = 16;
+const SCAN_RADIUS = 48;
+const BLAZE_RADIUS = 24;
+const TARGET_Y_MIN = 60;
+const TARGET_Y_MAX = 80;
+/**
+ * 单段寻路不设隐藏墙钟超时：只由取消信号（Stop）或寻路自身错误结束。
+ * Navigator.goto 接口要求毫秒超时，这里取 Node 定时器允许的最大延迟（约 24.8 天），
+ * 不再保留未批准的 45 秒单段上限。
+ */
+const NO_SEGMENT_TIMEOUT_MS = 2_147_483_647;
+
+function received(value: unknown): string {
+  return typeof value === 'string' ? JSON.stringify(value) : String(value);
+}
+
+function parseMaxDistance(value: unknown): { ok: true; value: number } | { ok: false; message: string } {
+  if (value == null) return { ok: true, value: DEFAULT_MAX };
+  if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value)) {
+    return { ok: false, message: `maxDistance 无效：必须是有限整数，收到 ${received(value)}。` };
+  }
+  return { ok: true, value: Math.max(STEP, Math.min(MAX_DISTANCE, value)) };
+}
+
+function progressAlongDirection(
+  position: { x: number; y: number; z: number },
+  origin: { x: number; y: number; z: number },
+  direction: Direction,
+): number {
+  const { dx, dz } = offsetOf(direction);
+  return Math.floor((position.x - origin.x) * dx + (position.z - origin.z) * dz);
+}
+
+/** 当前真实坐标沿方向相对起点的实际进度；坐标读不到返回 null（未知，不猜）。 */
+function actualProgress(
+  bot: any,
+  origin: { x: number; y: number; z: number },
+  direction: Direction,
+  maxDistance?: number,
+): number | null {
+  let position: { x: number; y: number; z: number } | null;
+  try {
+    position = finitePosition(bot.entity?.position);
+  } catch {
+    position = null;
+  }
+  if (position == null) return null;
+  const progress = Math.max(0, progressAlongDirection(position, origin, direction));
+  return maxDistance == null ? progress : Math.min(maxDistance, progress);
+}
+
+function interruptedReport(
+  bot: any,
+  context: ActionContext,
+  origin: { x: number; y: number; z: number },
+  direction: Direction,
+  maxDistance: number,
+  lastWalked: number,
+): string {
+  const actual = actualProgress(bot, origin, direction, maxDistance);
+  if (actual == null) {
+    return `FindFortress 被打断了，但自己的坐标读不到，无法确认朝 ${direction} 的实际进度；上次检查点进度 ${lastWalked} 格`;
+  }
+  context.checkpoint({ phase: 'walk', origin, direction, walked: actual });
+  return `FindFortress 被打断了，已经朝 ${direction} 走了 ${actual} 格`;
+}
 
 function inNether(bot: any): boolean {
   const dimension = stripNamespace(bot.game?.dimension);
@@ -75,7 +141,7 @@ function nearbyDanger(bot: any): string | null {
   let nearestDistance = Number.POSITIVE_INFINITY;
   for (const position of readable) {
     const distance = Math.hypot(position.x - self.x, position.y - self.y, position.z - self.z);
-    if (distance <= 24) {
+    if (distance <= BLAZE_RADIUS) {
       nearCount += 1;
       if (distance < nearestDistance) {
         nearestDistance = distance;
@@ -91,10 +157,10 @@ function nearbyDanger(bot: any): string | null {
     return `附近有 ${nearCount} 只烈焰人${unknownNote}，最近在 (${Math.floor(nearest.x)}, ${Math.floor(nearest.y)}, ${Math.floor(nearest.z)})`;
   }
   if (unreadable > 0) {
-    const readableNote = readable.length > 0 ? `坐标可读的 ${readable.length} 只都在 24 格以外；` : '';
+    const readableNote = readable.length > 0 ? `坐标可读的 ${readable.length} 只都在 ${BLAZE_RADIUS} 格以外；` : '';
     return `检测到 ${blazes.length} 只烈焰人（坐标可读 ${readable.length} 只、坐标不可读 ${unreadable} 只）：${readableNote}坐标不可读的 ${unreadable} 只距离读不到，不能当作安全`;
   }
-  return null; // 全部可读且都超出 24 格：确实没有近处危险。
+  return null; // 全部可读且都超出 BLAZE_RADIUS：确实没有近处危险。
 }
 
 function reportFound(bot: any, blocks: any[], label: string): string | null {
@@ -145,44 +211,114 @@ export async function findFortress(
   if (direction == null) {
     return '当前朝向读不到，无法确定前进方向；请显式给 direction（x+ / x- / z+ / z-）';
   }
-  const maxDistance = Math.max(STEP, Math.min(4096, Number(args.maxDistance ?? DEFAULT_MAX)));
-  const origin = checkpoint?.origin ?? { x: Math.floor(self.x), y: Math.floor(self.y), z: Math.floor(self.z) };
-  let walked = Math.max(0, Number(checkpoint?.walked ?? 0));
+  const maxDistanceParsed = parseMaxDistance(args.maxDistance);
+  if (!maxDistanceParsed.ok) return maxDistanceParsed.message;
+  const maxDistance = maxDistanceParsed.value;
+
+  let origin: { x: number; y: number; z: number };
+  if (checkpoint?.origin == null) {
+    origin = { x: Math.floor(self.x), y: Math.floor(self.y), z: Math.floor(self.z) };
+  } else {
+    const checkedOrigin = finitePosition(checkpoint.origin);
+    if (checkedOrigin == null) {
+      return '检查点 origin 坐标无效（读不到有限坐标），无法继续；请重新调用 FindFortress。';
+    }
+    origin = checkedOrigin;
+  }
+  let walked: number;
+  if (checkpoint?.walked == null) {
+    walked = 0;
+  } else {
+    const rawWalked = checkpoint.walked;
+    if (typeof rawWalked !== 'number' || !Number.isFinite(rawWalked) || !Number.isInteger(rawWalked) || rawWalked < 0) {
+      return `检查点 walked 无效：必须是非负整数，收到 ${received(rawWalked)}。`;
+    }
+    walked = rawWalked;
+  }
   const { dx, dz } = offsetOf(direction);
-  const targetY = Math.max(60, Math.min(80, Math.floor(origin.y)));
+  const targetY = Math.max(TARGET_Y_MIN, Math.min(TARGET_Y_MAX, Math.floor(origin.y)));
+  if (context.signal.aborted) {
+    return interruptedReport(bot, context, origin, direction, maxDistance, walked);
+  }
+  if (walked > maxDistance) {
+    return `检查点已朝 ${direction} 走了 ${walked} 格，超过本次 maxDistance ${maxDistance}；不再前进。`;
+  }
+  // 每段目标始终基于真实进度 walked 推进（超时也只更新真实进度后再算下一段）；
+  // lastTarget 防止超时零前进时反复重试同一个目标。
+  let lastTarget: number | null = null;
 
   while (!context.signal.aborted && walked < maxDistance) {
     const next = Math.min(maxDistance, walked + STEP);
+    if (lastTarget != null && next <= lastTarget) break;
+    lastTarget = next;
     const x = origin.x + dx * next;
     const z = origin.z + dz * next;
+    let timedOut = false;
     try {
       // 不走 `if (nav.available)` 分支：寻路不可用时 goto 会立即明确拒绝，
       // 不能跳过行走却照样推进 walked、最后虚报“走了 N 格”。
-      await nav.goto(new goals.GoalNear(x, targetY, z, 2), context, { timeoutMs: 45_000 });
+      await nav.goto(new goals.GoalNear(x, targetY, z, 2), context, { timeoutMs: NO_SEGMENT_TIMEOUT_MS });
     } catch (error: unknown) {
+      if (context.signal.aborted) {
+        return interruptedReport(bot, context, origin, direction, maxDistance, walked);
+      }
       // 超时 = 这一段放弃等待，继续朝下一段走；真实错误（寻路不可用/液体守卫等）停手如实报。
       if (!isBoundedTimeout(error)) {
         return `走到 (${x},${targetY},${z}) 失败：${error instanceof Error ? error.message : String(error)}`;
       }
+      timedOut = true;
     }
-    walked = next;
+    if (timedOut) {
+      const actual = actualProgress(bot, origin, direction, maxDistance);
+      if (actual == null) {
+        return `走到 (${x},${targetY},${z}) 寻路超时，且自己的坐标读不到，无法确认实际位置和进度；上次检查点进度 ${walked} 格。`;
+      }
+      walked = actual;
+    } else {
+      walked = next;
+    }
     context.checkpoint({ phase: 'walk', origin, direction, walked });
 
-    const bricks = nearestBlocks(bot, 'nether_bricks', 4, 48);
+    // 不设命中数量上限：最近 4 个都不可读时仍要看到更远的可读目标。
+    const bricks = nearestBlocks(bot, 'nether_bricks', Number.POSITIVE_INFINITY, SCAN_RADIUS);
     const foundBricks = reportFound(bot, bricks, '下界砖/要塞');
     if (foundBricks != null) return foundBricks;
-    const spawners = nearestBlocks(bot, 'spawner', 4, 48);
+    const spawners = nearestBlocks(bot, 'spawner', Number.POSITIVE_INFINITY, SCAN_RADIUS);
     const foundSpawner = reportFound(bot, spawners, '刷怪笼');
     if (foundSpawner != null) return foundSpawner;
     const blaze = nearbyDanger(bot);
     if (blaze != null) return `${blaze}；要塞很可能就在附近`;
   }
 
-  if (context.signal.aborted) return `FindFortress 被打断了，已经朝 ${direction} 走了 ${walked} 格`;
+  if (context.signal.aborted) {
+    return interruptedReport(bot, context, origin, direction, maxDistance, walked);
+  }
   return `朝 ${direction} 走了 ${walked} 格没发现要塞/下界砖/刷怪笼。`;
 }
 
 export async function stopFindFortress(bot: any, checkpoint?: FortressCheckpoint): Promise<string> {
   navigatorFor(bot).stop();
-  return `FindFortress 已停手（朝 ${checkpoint?.direction ?? '未知方向'} 走了 ${checkpoint?.walked ?? 0} 格）`;
+  const direction = parseDirection(checkpoint?.direction);
+  let origin: { x: number; y: number; z: number } | null = null;
+  if (checkpoint?.origin != null) {
+    try {
+      origin = finitePosition(checkpoint.origin);
+    } catch {
+      origin = null;
+    }
+  }
+  const lastWalked =
+    typeof checkpoint?.walked === 'number' && Number.isFinite(checkpoint.walked) ? `${checkpoint.walked}` : null;
+  const lastNote = lastWalked == null ? '' : `；上次检查点进度 ${lastWalked} 格`;
+  if (direction == null) {
+    return `FindFortress 已停手（无法确认实际进度：检查点缺少有效方向${lastNote}）`;
+  }
+  if (origin == null) {
+    return `FindFortress 已停手（朝 ${direction}，无法确认实际进度：检查点缺少有效起点${lastNote}）`;
+  }
+  const actual = actualProgress(bot, origin, direction);
+  if (actual == null) {
+    return `FindFortress 已停手（朝 ${direction}，无法确认实际进度：自己的坐标读不到${lastNote}）`;
+  }
+  return `FindFortress 已停手（朝 ${direction} 走了 ${actual} 格）`;
 }

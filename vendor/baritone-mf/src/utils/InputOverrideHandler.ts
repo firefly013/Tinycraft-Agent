@@ -6,6 +6,8 @@ import type { IInputOverrideHandler } from '../api/utils/IInputOverrideHandler'
 import type { IPlayerContext } from '../api/utils/IPlayerContext'
 import { Input } from '../api/utils/input/Input'
 import type { Settings } from '../api/Settings'
+import type { BlockPos } from '../api/utils/BlockPos'
+import { getRegisteredBreakGuard, type BreakGuard } from '../pathing/BreakGuard'
 import { BlockBreakHelper } from './BlockBreakHelper'
 import { BlockPlaceHelper } from './BlockPlaceHelper'
 
@@ -20,7 +22,9 @@ export interface InputBotLike {
 export interface InputBaritoneLike {
   getPlayerContext(): IPlayerContext
   settings(): Settings
-  getPathingBehavior(): { isPathing(): boolean }
+  getPathingBehavior(): { isPathing(): boolean, cancelForBreakGuard?(): void }
+  getBreakGuard?(): BreakGuard | null
+  logDebug?(message: string): void
 }
 
 const CONTROL_BY_INPUT: ReadonlyMap<Input, ControlKey> = new Map<Input, ControlKey>([
@@ -82,8 +86,17 @@ export class InputOverrideHandler extends AbstractGameEventListener implements I
     this.baritone = baritone
     this.explicitBot = bot ?? null
     this.ctx = baritone.getPlayerContext()
-    this.blockBreakHelper = new BlockBreakHelper(this.ctx, baritone.settings())
+    this.blockBreakHelper = new BlockBreakHelper(this.ctx, baritone.settings(), {
+      getGuard: () => this.baritone.getBreakGuard?.() ?? getRegisteredBreakGuard(),
+      onGuardDenied: pos => this.handleGuardDenied(pos)
+    })
     this.blockPlaceHelper = new BlockPlaceHelper(this.ctx, baritone.settings())
+  }
+
+  private handleGuardDenied (pos: BlockPos): void {
+    this.baritone.logDebug?.('Break guard denied breaking ' + pos.toString() + '; stopping and replanning')
+    this.setInputForceState(Input.CLICK_LEFT, false)
+    this.baritone.getPathingBehavior().cancelForBreakGuard?.()
   }
 
   /** Late-bind the mineflayer bot (tickDriver calls this during wiring). */

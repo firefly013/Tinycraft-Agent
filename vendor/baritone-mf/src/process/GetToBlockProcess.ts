@@ -23,6 +23,7 @@ import { PathingCommandType } from '../api/process/PathingCommandType'
 import { BlockOptionalMeta } from '../api/utils/BlockOptionalMeta'
 import { BlockOptionalMetaLookup } from '../api/utils/BlockOptionalMetaLookup'
 import { GoalBlock } from '../api/pathing/goals/GoalBlock'
+import { goalIsInGoal } from '../api/pathing/goals/goalSupport'
 import { GoalComposite } from '../api/pathing/goals/GoalComposite'
 import { GoalGetToBlock } from '../api/pathing/goals/GoalGetToBlock'
 import { GoalRunAwayNoGoal } from '../api/pathing/goals/GoalRunAwayNoGoal'
@@ -139,8 +140,8 @@ export class GetToBlockProcess extends BaritoneProcessHelper implements IGetToBl
     }
     const feet = this.ctx.playerFeet()
     const pathStart = this.baritone.getPathingBehavior().pathStart()
-    if (goal.isInGoal(feet.x, feet.y, feet.z) &&
-      goal.isInGoal(pathStart.x, pathStart.y, pathStart.z) &&
+    if (goalIsInGoal(goal, feet.x, feet.y, feet.z, this.ctx.world()) &&
+      goalIsInGoal(goal, pathStart.x, pathStart.y, pathStart.z, this.ctx.world()) &&
       isSafeToCancel) {
       // we're there
       if (this.rightClickOnArrival(gettingTo.getBlock())) {

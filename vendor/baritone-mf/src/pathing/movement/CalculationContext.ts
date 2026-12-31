@@ -25,6 +25,7 @@ import { findSlotMatchingItem, isHotbarSlot } from './InventoryHelper'
 import { InventoryBehavior } from '../../behavior/InventoryBehavior'
 import { COST_INF, WALK_ONE_BLOCK_COST, WALK_ONE_IN_WATER_COST, SWIM_ONE_BLOCK_COST } from '../../api/pathing/movement/ActionCosts'
 import { isUltraWarm as dimensionIsUltraWarm, type DimensionInfo } from '../../cache/DimensionInfo'
+import { getRegisteredBreakGuard, type BreakGuard, type BreakGuardWorld } from '../BreakGuard'
 
 const MINING_CACHE_BITS = 16
 const MINING_CACHE_SIZE = 1 << MINING_CACHE_BITS
@@ -97,6 +98,9 @@ export class CalculationContext {
   maxFallHeightNoWater: number
   readonly maxFallHeightBucket: number
   readonly waterWalkSpeed: number
+  readonly waterPathCost: number
+  readonly breakGuard: BreakGuard | null
+  readonly breakGuardWorld: BreakGuardWorld
   readonly breakBlockAdditionalCost: number
   backtrackCostFavoringCoefficient: number
   jumpPenalty: number
@@ -174,6 +178,12 @@ export class CalculationContext {
       waterSpeed = Math.min(waterSpeed, SWIM_ONE_BLOCK_COST)
     }
     this.waterWalkSpeed = waterSpeed
+    this.waterPathCost = settings.waterPathCost.value
+    this.breakGuard = baritone.getBreakGuard?.() ?? getRegisteredBreakGuard()
+    this.breakGuardWorld = {
+      getBlockState: (x, y, z) => world.getState(x, y, z),
+      isLoaded: (x, z) => world.isLoaded(x, z)
+    }
     this.breakBlockAdditionalCost = settings.blockBreakAdditionalPenalty.value
     this.backtrackCostFavoringCoefficient = settings.backtrackCostFavoringCoefficient.value
     this.jumpPenalty = settings.jumpPenalty.value
@@ -287,6 +297,44 @@ export class CalculationContext {
 
   placeBucketCost (): number {
     return this.placeBlockCost // shrug
+  }
+
+  /** Extra cost for a movement entering, staying in, or leaving a water block. */
+  waterPathPenalty (
+    x: number, y: number, z: number,
+    destX: number, destY: number, destZ: number
+  ): number {
+    if (!(this.waterPathCost > 0)) {
+      return 0
+    }
+    if (!MovementHelper.isWater(this.get(x, y, z)) && !MovementHelper.isWater(this.get(destX, destY, destZ))) {
+      return 0
+    }
+    // COST_INF (1,000,000) is also the "impossible movement" sentinel checked with >= COST_INF by
+    // A* and PathExecutor. Keep a single penalized movement strictly below it so extremely high
+    // values (e.g. 1,000,000) still yield a valid-but-expensive route instead of an impossible one;
+    // long water routes remain allowed because PathNode unreached cost is +Infinity.
+    return Math.min(this.waterPathCost, COST_INF / 2)
+  }
+
+  /** Whether the configured break guard allows breaking the given block in this context's world. */
+  canBreakAt (x: number, y: number, z: number, state: BlockState): boolean {
+    const guard = this.breakGuard
+    if (guard === null) {
+      return true
+    }
+    const pos = new BlockPos(x, y, z)
+    try {
+      return guard(pos, {
+        name: state.getBlock().name,
+        stateId: state.stateId,
+        state
+      }, this.breakGuardWorld) !== false
+    } catch (error) {
+      // A broken safety guard must never fail open: treat the block as protected.
+      console.error('Break guard threw; treating block at ' + pos.toString() + ' as protected: ' + String(error))
+      return false
+    }
   }
 
   isPossiblyProtected (_x: number, _y: number, _z: number): boolean {

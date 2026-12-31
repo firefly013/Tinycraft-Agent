@@ -47,6 +47,9 @@ import { BaritoneLogger } from '../mineflayer/logger'
 import { PathWorkerClient } from '../worker/pathWorkerClient'
 import { PackerClient } from '../worker/packerClient'
 import { chunkToCacheMessage } from '../worker/cacheSerialize'
+import { getRegisteredBreakGuard, type BreakGuard } from '../pathing/BreakGuard'
+import { preflightPath, type PreflightPathOptions, type PreflightPathResult } from '../pathing/PathPreflight'
+import type { Goal } from '../api/pathing/goals/Goal'
 import type { ChunkSnapshot } from '../utils/WorldView'
 
 /**
@@ -279,6 +282,19 @@ export class Baritone extends EventEmitter implements IBaritone, IBaritoneComman
 
   settings (): Settings {
     return this.settingsInstance
+  }
+
+  /** Pre-break guard configured for this instance, falling back to the registered guard. */
+  getBreakGuard (): BreakGuard | null {
+    return this.options.canBreak ?? getRegisteredBreakGuard()
+  }
+
+  /**
+   * Read-only route preflight using the path worker/A* without touching the live goal, path,
+   * process or inputs. Defaults to the current settings snapshot; see PreflightPathOptions.
+   */
+  async preflightPath (goal: Goal, options: PreflightPathOptions = {}): Promise<PreflightPathResult> {
+    return await preflightPath(this, goal, options)
   }
 
   private registerProcess<T extends { priority(): number }> (process: T): T {

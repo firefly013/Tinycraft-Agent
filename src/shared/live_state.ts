@@ -121,7 +121,7 @@ export interface LiveEntity {
   /**
    * 这只生物按自身属性包/原版 1.21.4 默认属性计算的战斗力（每秒伤害 × 血量 / 10；
    * 苦力怕固定 100）。玩家、掉落物、非生物实体不赋战力 → undefined（不渲染）；
-   * 未知敌对按保守档案给出数值，不伪装成无战力。
+   * 战斗数值未知/不可信（物种、体型或攻击周期未知等）时不给战力 → undefined，不编造数值。
    */
   power?: number;
   /**
@@ -205,10 +205,14 @@ export interface LiveState {
    */
   selfPower: number | null;
   /**
-   * 世界采样是否可用：false 表示自身位置不可读，entities/blocks/fluids 未采样（不是 0 个）；
-   * 渲染层在 false 时显示 ? 而不是断言空列表。
+   * 实体列表采样是否完整：false 表示自身位置不可读或实体采样出错/有坏实体（列表可能不全，
+   * 已采到的条目仍保留）。渲染层在 false 时显示 ? 并注明不完整，不断言 0 个。
    */
-  samplingKnown: boolean;
+  entitiesKnown: boolean;
+  /** 关键方块采样是否完整：false 表示方块读不到（含 blockAt 返回 null）或采样出错，已采到的仍列出。 */
+  blocksKnown: boolean;
+  /** 液体扫描是否完整：false 表示注册表/世界/已加载列/方块状态不可读或无法证明覆盖完整，已找到的仍列出。 */
+  fluidsKnown: boolean;
   blocks: LiveBlock[];
   /** 全已加载区块里最近的水、岩浆源头（level=0，没有就不列），给造黑曜石/找液体指路。 */
   fluids: LiveBlock[];
@@ -508,8 +512,11 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
     return [`环境：第 ${fmt(e.day)} 天，时间 ${fmt(e.timeOfDay)}，天气 ${WEATHER[e.weather]}，${light}`];
   },
   entities: (s) => {
-    const count = s.samplingKnown === false ? UNKNOWN : String(s.entities.length);
-    const lines = [`实体：${count} 个，威胁总战力 ${fmt(s.entitiesPower)}`];
+    const listed = s.entities.length;
+    const complete = s.entitiesKnown !== false;
+    const count = complete ? String(listed) : UNKNOWN;
+    const note = complete ? '' : listed > 0 ? `（实体采样不完整，已列出 ${listed} 个）` : '（实体采样不完整）';
+    const lines = [`实体：${count} 个${note}，威胁总战力 ${fmt(s.entitiesPower)}`];
     for (const x of s.entities) {
       const bits = [`${x.name}#${x.id}`, `距离 ${x.distance} 格`, `坐标 (${fmt(x.x)}, ${fmt(x.y)}, ${fmt(x.z)})`];
       if (x.power != null) bits.push(`战力 ${x.power}`);
@@ -521,28 +528,32 @@ const SECTION_RENDERERS: Readonly<Record<string, (s: LiveState) => string[]>> = 
     return lines;
   },
   blocks: (s) => {
-    if (s.samplingKnown === false) return ['关键方块：?（位置未知，未扫描）'];
-    if (s.blocks.length === 0) return ['关键方块：0 个'];
-    const lines = [`关键方块：${s.blocks.length} 条`];
-    for (const block of [...s.blocks].sort((a, b) => a.distance - b.distance)) {
-      if (block.count != null) {
-        // 矿脉：格数 + 最近格（合并发生在采样侧，渲染只如实转述）。
-        lines.push(
-          `  ${block.name} 矿脉×${block.count}，最近格 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})，距离 ${block.distance} 格`,
-        );
-      } else {
-        lines.push(
-          `  ${block.name}，距离 ${block.distance} 格，坐标 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})`,
-        );
-      }
+    const blockLine = (block: LiveBlock): string =>
+      block.count != null
+        ? // 矿脉：格数 + 最近格（合并发生在采样侧，渲染只如实转述）。
+          `  ${block.name} 矿脉×${block.count}，最近格 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})，距离 ${block.distance} 格`
+        : `  ${block.name}，距离 ${block.distance} 格，坐标 (${fmt(block.x)}, ${fmt(block.y)}, ${fmt(block.z)})`;
+    const sorted = [...s.blocks].sort((a, b) => a.distance - b.distance);
+    if (s.blocksKnown === false) {
+      // 方块类别未知/不完整：保留已采到的条目，并明确说明这一类别不完整。
+      const note = sorted.length > 0 ? `，已列出 ${sorted.length} 条` : '';
+      return [`关键方块：?（方块采样不完整${note}）`, ...sorted.map(blockLine)];
     }
-    return lines;
+    if (s.blocks.length === 0) return ['关键方块：0 个'];
+    return [`关键方块：${s.blocks.length} 条`, ...sorted.map(blockLine)];
   },
   fluids: (s) => {
-    if (s.samplingKnown === false) return ['寻找液体（全已加载区块）：?（位置未知，未扫描）'];
-    if (s.fluids.length === 0) return [];
     const tag = (n: string): string => (n === 'water' ? '水' : '岩浆');
     const bits = s.fluids.map((f) => `${tag(f.name)} 最近 ${f.distance} 格 (${fmt(f.x)}, ${fmt(f.y)}, ${fmt(f.z)})`);
+    if (s.fluidsKnown === false) {
+      // 液体扫描不完整：已找到的条目照常保留，同时注明未知（不声称全部已加载区块没有其它液体）。
+      return [
+        bits.length > 0
+          ? `寻找液体（全已加载区块）：?（液体扫描不完整），已找到 ${bits.join('；')}`
+          : '寻找液体（全已加载区块）：?（液体扫描不完整）',
+      ];
+    }
+    if (s.fluids.length === 0) return [];
     // 与 prompts.ts / docs/RUNSCRIPT.md 使用同一口径「全已加载区块」，采样侧确实扫描全部已加载区块的源头。
     return [`寻找液体（全已加载区块）：${bits.join('；')}`];
   },

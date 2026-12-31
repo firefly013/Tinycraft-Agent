@@ -3,7 +3,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { renderSnapshot, snapshotFromBot, threatContextFromScan } from '../src/body/live_state.ts';
+import {
+  renderSnapshot,
+  sampleNearbyPlayers,
+  skyExposed,
+  snapshotFromBot,
+  threatContextFromScan,
+} from '../src/body/live_state.ts';
 import { ThreatTracker } from '../src/body/threat.ts';
 import { PERCEPTION_RADIUS } from '../src/shared/live_state.ts';
 
@@ -43,6 +49,7 @@ function fakeBot(): any {
       velocity: { x: 0.1, y: 0, z: 0.2 },
       onGround: true,
       height: 1.62,
+      eyeHeight: 1.62,
       metadata: [],
       effects: [{ id: 1, amplifier: 0, duration: 200 }],
     },
@@ -899,8 +906,13 @@ test('空 bot 也返回完整结构，不抛错', () => {
   const state = snapshotFromBot({}, null);
   assert.equal(state.body.health, null);
   assert.deepEqual(state.entities, []);
-  assert.equal(state.backpack.synced, true);
+  assert.equal(state.backpack.synced, false, '没有任何背包/装备数据的假 bot 不按已知空背包处理');
+  assert.equal(state.entitiesKnown, false);
+  assert.equal(state.blocksKnown, false);
+  assert.equal(state.fluidsKnown, false);
   assert.match(renderSnapshot(state), /## 世界快照/);
+  assert.match(renderSnapshot(state, ['held']), /装备：未同步/);
+  assert.match(renderSnapshot(state, ['backpack']), /背包：未同步/);
 });
 
 test('快照：缺失状态字段显示 ?，不显示满血/满饱食', () => {
@@ -1043,17 +1055,20 @@ test('快照：自身坐标不可读时不按原点伪造位置相关的采样',
   assert.equal(state.body.inWater, null, '位置未知不猜不在水里');
   assert.equal(state.environment.light, null);
   assert.equal(state.environment.lightConfidence, 'unknown');
-  assert.equal(state.samplingKnown, false, '位置不可读：世界采样未知（不是 0 个）');
+  assert.equal(state.entitiesKnown, false, '位置不可读：实体采样未知');
+  assert.equal(state.blocksKnown, false, '位置不可读：方块采样未知');
+  assert.equal(state.fluidsKnown, false, '位置不可读：液体采样未知');
   assert.deepEqual(state.entities, []);
   assert.equal(state.entitiesPower, null, '位置未知不把威胁当零');
   assert.deepEqual(state.blocks, []);
   assert.deepEqual(state.fluids, []);
   const text = renderSnapshot(state);
-  assert.match(text, /实体：\? 个，威胁总战力 \?/, '实体数量未知显示 ?');
-  assert.match(text, /关键方块：\?/, '关键方块未知显示 ?');
-  assert.match(text, /寻找液体（全已加载区块）：\?/, '液体扫描未知显示 ?');
+  assert.match(text, /实体：\? 个（实体采样不完整），威胁总战力 \?/, '实体数量未知显示 ?');
+  assert.match(text, /关键方块：\?（方块采样不完整）/, '关键方块未知显示 ?');
+  assert.match(text, /寻找液体（全已加载区块）：\?（液体扫描不完整）/, '液体扫描未知显示 ?');
   assert.doesNotMatch(text, /关键方块：0 个/);
   assert.doesNotMatch(text, /实体：0 个/);
+  assert.doesNotMatch(text, /位置未知，未扫描/);
 });
 
 test('快照耐久：组件 damage/max_damage 优先，removedComponents 不回退原始 getter', () => {
@@ -1103,4 +1118,539 @@ test('快照耐久：组件 damage/max_damage 优先，removedComponents 不回�
   assert.equal(fallback.held.mainHandDurabilityMax, 131);
   assert.equal(fallback.held.mainHand?.durabilityMax, 131);
   assert.equal(fallback.held.mainHandDurabilityMaxInvalid, true);
+});
+
+test('药水等级：任意 amplifier 完整准确显示（VI/IX 不截断成 V，超大等级写明确数字）', () => {
+  const bot = snapshotBot({});
+  bot.registry.effects = {
+    '1': { id: 1, displayName: 'Speed' },
+    '2': { id: 2, displayName: 'Slowness' },
+    '3': { id: 3, displayName: 'Strength' },
+  };
+  bot.entity.effects = [
+    { id: 1, amplifier: 0, duration: 200 }, // I
+    { id: 2, amplifier: 5, duration: 200 }, // VI（旧实现截成 V）
+    { id: 3, amplifier: 8, duration: 200 }, // IX
+  ];
+  assert.deepEqual(snapshotFromBot(bot, null, null).body.effects, [
+    'Speed I 10s',
+    'Slowness VI 10s',
+    'Strength IX 10s',
+  ]);
+
+  bot.entity.effects = [
+    { id: 1, amplifier: 9, duration: 100 }, // X
+    { id: 2, amplifier: 3999, duration: 100 }, // 4000 超出标准罗马数字 → 明确等级N
+  ];
+  assert.deepEqual(snapshotFromBot(bot, null, null).body.effects, ['Speed X 5s', 'Slowness 等级4000 5s']);
+});
+
+test('附近玩家：采样失败保留上次已知结果，不把读不到当无人（避免假 exit）', () => {
+  const bot = snapshotBot({
+    '20': { id: 20, name: 'player', username: 'Steve', position: { x: 5, y: 64, z: 0 } },
+  });
+  assert.deepEqual(sampleNearbyPlayers(bot), [{ name: 'Steve', distance: 5 }]);
+
+  // 实体表读取抛错：返回上次成功结果（条件不会收到缺席观测而发 exit）。
+  Object.defineProperty(bot, 'entities', {
+    configurable: true,
+    get() {
+      throw new Error('entities unreadable');
+    },
+  });
+  assert.deepEqual(sampleNearbyPlayers(bot), [{ name: 'Steve', distance: 5 }]);
+
+  // 自身坐标读不到同样是未知，不返回空列表。
+  const positionBroken = snapshotBot({
+    '20': { id: 20, name: 'player', username: 'Alex', position: { x: 5, y: 64, z: 0 } },
+  });
+  assert.deepEqual(sampleNearbyPlayers(positionBroken), [{ name: 'Alex', distance: 5 }]);
+  Object.defineProperty(positionBroken, 'entity', {
+    configurable: true,
+    get() {
+      throw new Error('position unreadable');
+    },
+  });
+  assert.deepEqual(sampleNearbyPlayers(positionBroken), [{ name: 'Alex', distance: 5 }]);
+
+  // 从未成功采样过：返回空且不抛错。
+  const neverSampled = snapshotBot({});
+  Object.defineProperty(neverSampled, 'entity', {
+    configurable: true,
+    get() {
+      throw new Error('position unreadable');
+    },
+  });
+  assert.deepEqual(sampleNearbyPlayers(neverSampled), []);
+});
+
+test('天空暴露：扫描到真实遮挡/世界顶，读不到时返回未知', () => {
+  const feet = { x: 0, y: 64, z: 0 };
+  const botWith = (
+    blockAt: (pos: { x: number; y: number; z: number }) => unknown,
+    bounds: { minY?: unknown; height?: unknown } = { minY: -64, height: 384 },
+  ): Record<string, unknown> => ({ game: bounds, blockAt });
+
+  // 遮挡在第 11 格（旧实现只查 10 格会误判露天）。
+  assert.equal(
+    skyExposed(
+      botWith((pos) => (pos.y === 75 ? { name: 'stone', transparent: false } : { name: 'air', transparent: true })),
+      feet,
+    ),
+    false,
+  );
+
+  // 全透明一直扫到世界顶（-64 + 384 = 320 上界）→ 露天。
+  let topReads = 0;
+  assert.equal(
+    skyExposed(
+      botWith((pos) => {
+        topReads = Math.max(topReads, pos.y);
+        return { name: 'glass', transparent: true };
+      }),
+      feet,
+    ),
+    true,
+  );
+  assert.equal(topReads, 319, '扫到真实世界顶，不是固定 10 格上限');
+
+  // 世界顶下方有遮挡（y=319）→ 不露天。
+  assert.equal(
+    skyExposed(
+      botWith((pos) => (pos.y === 319 ? { name: 'bedrock', transparent: false } : { name: 'air', transparent: true })),
+      feet,
+    ),
+    false,
+  );
+
+  // 中途方块读不到（未加载/异常）→ 未知，不把空数据当露天。
+  assert.equal(
+    skyExposed(
+      botWith((pos) => (pos.y === 75 ? null : { name: 'air', transparent: true })),
+      feet,
+    ),
+    null,
+  );
+  assert.equal(
+    skyExposed(
+      botWith((pos) => {
+        if (pos.y === 75) throw new Error('chunk unloaded');
+        return { name: 'air', transparent: true };
+      }),
+      feet,
+    ),
+    null,
+  );
+  assert.equal(
+    skyExposed(
+      botWith(() => ({})),
+      feet,
+    ),
+    null,
+    '方块状态不可读（无 name/transparent）返回未知',
+  );
+  // 世界高度不可读 → 无法知道世界顶，返回未知。
+  assert.equal(
+    skyExposed(
+      botWith(() => ({ name: 'air', transparent: true }), {}),
+      feet,
+    ),
+    null,
+  );
+  assert.equal(
+    skyExposed(
+      botWith(() => ({ name: 'air', transparent: true })),
+      null,
+    ),
+    null,
+  );
+});
+
+test('光照可信度：天空扫描遇到未读方块时降级为 unknown，不声称 high', () => {
+  const bot = snapshotBot(
+    {},
+    {
+      blockAt: (pos: { x: number; y: number; z: number }) =>
+        pos.y === 75 ? null : { name: 'air', transparent: true, light: 0, skyLight: 15, position: pos },
+    },
+  );
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.environment.lightConfidence, 'unknown');
+  assert.match(renderSnapshot(state), /光照 15（可能过期）/);
+
+  const openBot = snapshotBot(
+    {},
+    {
+      blockAt: (pos: { x: number; y: number; z: number }) => ({
+        name: 'air',
+        transparent: true,
+        light: 0,
+        skyLight: 15,
+        position: pos,
+      }),
+    },
+  );
+  openBot.game.minY = -64;
+  openBot.game.height = 384;
+  assert.equal(snapshotFromBot(openBot, null, null).environment.lightConfidence, 'high');
+
+  // 时辰不可读也不声称 high，更不拿天光值冒充当前光照。
+  const noTime = snapshotBot(
+    {},
+    {
+      blockAt: (pos: { x: number; y: number; z: number }) => ({
+        name: 'air',
+        transparent: true,
+        light: 0,
+        skyLight: 15,
+        position: pos,
+      }),
+    },
+  );
+  noTime.game.minY = -64;
+  noTime.game.height = 384;
+  delete noTime.time;
+  const noTimeState = snapshotFromBot(noTime, null, null);
+  assert.equal(noTimeState.environment.light, null, '读不到时辰时光照未知，不用天光值猜白天');
+  assert.equal(noTimeState.environment.lightConfidence, 'unknown');
+});
+
+test('采样异常：entities 采样半途失败只标记 entitiesKnown=false，不把部分当完整', () => {
+  const bot = snapshotBot({});
+  const entities: Record<string, any> = {
+    '1': { id: 1, name: 'Bot', position: { x: 0, y: 64, z: 0 } },
+  };
+  Object.defineProperty(entities, '7', {
+    enumerable: true,
+    get() {
+      throw new Error('entity unreadable');
+    },
+  });
+  bot.entities = entities;
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.entitiesKnown, false);
+  assert.equal(state.blocksKnown, true, '方块采样本身完整，不受实体采样失败影响');
+  assert.equal(state.entitiesPower, null);
+  const text = renderSnapshot(state);
+  assert.match(text, /实体：\? 个（实体采样不完整），威胁总战力 \?/);
+  assert.doesNotMatch(text, /实体：0 个/);
+});
+
+test('采样异常：方块采样外层异常只标记 blocksKnown=false，不把空当 0 个', () => {
+  const bot = snapshotBot(
+    {},
+    {
+      blockAt: (pos: { x: number; y: number; z: number }) => {
+        if (pos.x === 1 && pos.y === 64 && pos.z === 0) {
+          return {
+            get name(): string {
+              throw new Error('block name unreadable');
+            },
+          };
+        }
+        return { name: 'air', transparent: true, light: 0, skyLight: 15, position: pos };
+      },
+    },
+  );
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.blocksKnown, false);
+  assert.equal(state.entitiesKnown, true, '实体采样本身完整，不受方块采样失败影响');
+  assert.deepEqual(state.blocks, []);
+  assert.match(renderSnapshot(state), /关键方块：\?/);
+  assert.doesNotMatch(renderSnapshot(state), /关键方块：0 个/);
+});
+
+test('采样异常：液体扫描异常只标记 fluidsKnown=false，不把空当没有液体', () => {
+  const bot = snapshotBot({});
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  bot.registry.blocksByName = { water: { id: 9 }, lava: { id: 11 } };
+  bot.world = {
+    getColumns() {
+      throw new Error('world unreadable');
+    },
+  };
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.fluidsKnown, false);
+  assert.equal(state.entitiesKnown, true);
+  assert.equal(state.blocksKnown, true);
+  assert.deepEqual(state.fluids, []);
+  assert.match(renderSnapshot(state), /寻找液体（全已加载区块）：\?（液体扫描不完整）/);
+});
+
+test('采样异常：方块采样 blockAt 返回 null 标 blocksKnown=false 且保留已采到条目', () => {
+  const bot = snapshotBot(
+    {},
+    {
+      blockAt: (pos: { x: number; y: number; z: number }) => {
+        if (pos.x === 1 && pos.y === 64 && pos.z === 0) return null; // 未加载/读不到
+        if (pos.x === 2 && pos.y === 64 && pos.z === 0) {
+          return { name: 'iron_ore', transparent: false, position: pos };
+        }
+        return { name: 'air', transparent: true, light: 0, skyLight: 15, position: pos };
+      },
+    },
+  );
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.blocksKnown, false, '任一格 blockAt 返回 null 不能声称方块采样完整');
+  assert.ok(
+    state.blocks.some((block) => block.name === 'iron_ore'),
+    '已采到的方块条目保留',
+  );
+  const text = renderSnapshot(state);
+  assert.match(text, /关键方块：\?（方块采样不完整，已列出 \d+ 条）/);
+  assert.match(text, /iron_ore/);
+  assert.doesNotMatch(text, /关键方块：0 个/);
+});
+
+test('采样异常：注册表缺失/无世界/无 getColumns/空列标 fluidsKnown=false，不声称没有液体', () => {
+  const base = (): any => {
+    const bot = snapshotBot({});
+    bot.game.minY = 0;
+    bot.world = {
+      getColumns: () => [
+        {
+          chunkX: 0,
+          chunkZ: 0,
+          column: { sections: [{ palette: [0] }], getBlockStateId: () => 0 },
+        },
+      ],
+    };
+    return bot;
+  };
+  // 注册表没有水/岩浆方块定义（含状态表缺省）
+  const noRegistry = base();
+  noRegistry.registry = {};
+  let state = snapshotFromBot(noRegistry, null, null);
+  assert.equal(state.fluidsKnown, false, '注册表缺失不能声称液体扫描完整');
+  assert.match(renderSnapshot(state), /寻找液体（全已加载区块）：\?（液体扫描不完整）/);
+
+  // 无 world
+  const noWorld = base();
+  noWorld.world = undefined;
+  state = snapshotFromBot(noWorld, null, null);
+  assert.equal(state.fluidsKnown, false, '没有世界不能声称液体扫描完整');
+
+  // world 无 getColumns
+  const noColumnsApi = base();
+  noColumnsApi.world = {};
+  state = snapshotFromBot(noColumnsApi, null, null);
+  assert.equal(state.fluidsKnown, false, '没有 getColumns 不能声称液体扫描完整');
+
+  // 空列（getColumns 返回空 / 列没有 sections）
+  const emptyColumns = base();
+  emptyColumns.world = { getColumns: () => [] };
+  state = snapshotFromBot(emptyColumns, null, null);
+  assert.equal(state.fluidsKnown, false, '空已加载列不能声称液体扫描完整');
+
+  const emptySectionColumn = base();
+  emptySectionColumn.world = {
+    getColumns: () => [{ chunkX: 0, chunkZ: 0, column: { sections: [], getBlockStateId: () => 0 } }],
+  };
+  state = snapshotFromBot(emptySectionColumn, null, null);
+  assert.equal(state.fluidsKnown, false, '空列不能证明覆盖完整');
+});
+
+test('采样异常：sampleLiveState 外层异常标记三类采样未知，保留已读事实', () => {
+  const bot = snapshotBot({});
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  Object.defineProperty(bot, 'inventory', {
+    configurable: true,
+    get() {
+      throw new Error('inventory unreadable');
+    },
+  });
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.body.health, 20, '异常前已读到的身体事实保留');
+  assert.equal(state.entitiesKnown, false, '异常后的半截快照不能声称实体采样已知');
+  assert.equal(state.blocksKnown, false, '异常后的半截快照不能声称方块采样已知');
+  assert.equal(state.fluidsKnown, false, '异常后的半截快照不能声称液体采样已知');
+  assert.equal(state.entitiesPower, null);
+  const text = renderSnapshot(state);
+  assert.match(text, /关键方块：\?/);
+  assert.match(text, /实体：\? 个（实体采样不完整），威胁总战力 \?/);
+});
+
+test('采样异常：缺少 blockAt 时方块采样未知，不把读不到当 0 个', () => {
+  const bot = snapshotBot({});
+  bot.game.minY = -64;
+  bot.game.height = 384;
+  bot.blockAt = undefined;
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.blocksKnown, false);
+  assert.deepEqual(state.blocks, []);
+  assert.match(renderSnapshot(state), /关键方块：\?（方块采样不完整）/);
+});
+
+test('采样标志拆分：仅实体未知时方块与液体照常渲染', () => {
+  const bot = loadedFluidBot([{ x: 20, y: 64, z: 0, stateId: WATER_SOURCE_STATE }]);
+  bot.entities['7'] = { id: 7, name: 'zombie', position: { x: Number.NaN, y: 64, z: 0 } };
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.entitiesKnown, false);
+  assert.equal(state.blocksKnown, true, '方块采样完整');
+  assert.equal(state.fluidsKnown, true, '液体扫描完整');
+  const text = renderSnapshot(state);
+  assert.match(text, /实体：\? 个（实体采样不完整/);
+  assert.match(text, /关键方块：0 个/, '方块类别已知：明确 0 个');
+  assert.match(text, /寻找液体（全已加载区块）：水 最近 20 格 \(20, 64, 0\)/, '液体类别已知：照常渲染');
+});
+
+test('采样标志拆分：仅方块未知时实体与液体照常渲染', () => {
+  const bot = loadedFluidBot([{ x: 20, y: 64, z: 0, stateId: WATER_SOURCE_STATE }]);
+  bot.entities['7'] = { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } };
+  const originalBlockAt = bot.blockAt;
+  bot.blockAt = (pos: { x: number; y: number; z: number }) => {
+    if (pos.x === 1 && pos.y === 64 && pos.z === 1) return null; // 采样网格中的某一格读不到
+    return originalBlockAt(pos);
+  };
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.blocksKnown, false);
+  assert.equal(state.entitiesKnown, true, '实体采样完整');
+  assert.equal(state.fluidsKnown, true, '液体扫描完整');
+  const text = renderSnapshot(state);
+  assert.match(text, /实体：1 个，威胁总战力/);
+  assert.match(text, /zombie#7/);
+  assert.match(text, /关键方块：\?（方块采样不完整）/);
+  assert.match(text, /寻找液体（全已加载区块）：水 最近 20 格 \(20, 64, 0\)/);
+});
+
+test('采样：液体扫描部分不完整时保留已找到液体并注明不完整', () => {
+  const bot = loadedFluidBot([{ x: 20, y: 64, z: 0, stateId: WATER_SOURCE_STATE }]);
+  const originalGetColumns = bot.world.getColumns;
+  bot.world.getColumns = () => [
+    ...originalGetColumns(),
+    {
+      chunkX: 0,
+      chunkZ: 0,
+      column: {
+        sections: [{ palette: [WATER_SOURCE_STATE] }],
+        getBlockStateId: () => {
+          throw new Error('column unreadable');
+        },
+      },
+    },
+  ];
+  const state = snapshotFromBot(bot, null, null);
+  assert.equal(state.fluidsKnown, false, '有列读不到不能声称液体扫描完整');
+  assert.deepEqual(state.fluids, [{ name: 'water', distance: 20, x: 20, y: 64, z: 0 }], '已找到的液体保留');
+  const text = renderSnapshot(state);
+  assert.match(text, /寻找液体（全已加载区块）：\?（液体扫描不完整），已找到 水 最近 20 格 \(20, 64, 0\)/);
+});
+
+test('背包同步：真实形态未同步时渲染未同步，收到窗包含 windowId=0 后恢复，重生重置', () => {
+  const listeners = new Map<string, Array<(...args: any[]) => void>>();
+  const bot = snapshotBot({
+    '20': { id: 20, name: 'player', username: 'Steve', position: { x: 5, y: 64, z: 0 } },
+  });
+  bot.inventory.slots[36] = { name: 'oak_log', count: 3, slot: 36 };
+  bot.inventory.slots[5] = { name: 'diamond_helmet', count: 1, slot: 5 };
+  bot._client = {
+    on: (name: string, handler: (...args: any[]) => void) => {
+      const list = listeners.get(name) ?? [];
+      list.push(handler);
+      listeners.set(name, list);
+    },
+    write: () => {},
+  };
+  const emitClient = (name: string, ...args: any[]) => {
+    for (const handler of listeners.get(name) ?? []) handler(...args);
+  };
+  const before = snapshotFromBot(bot, null, null);
+  assert.equal(before.held.synced, false, '真实形态在收到 window_items(0) 前未同步');
+  assert.equal(before.backpack.synced, false);
+  const beforeText = renderSnapshot(before);
+  assert.match(beforeText, /装备：未同步/);
+  assert.match(beforeText, /背包：未同步/);
+
+  emitClient('window_items', { windowId: 3 });
+  assert.equal(snapshotFromBot(bot, null, null).backpack.synced, false, '其它窗口不置为同步');
+
+  emitClient('window_items', { windowId: 0, items: [] });
+  const after = snapshotFromBot(bot, null, null);
+  assert.equal(after.held.synced, true);
+  assert.equal(after.backpack.synced, true);
+  const afterText = renderSnapshot(after);
+  assert.match(afterText, /护甲 \[inv:5\]diamond_helmet×1/);
+  assert.match(afterText, /背包：空位 35/);
+
+  emitClient('respawn');
+  assert.equal(snapshotFromBot(bot, null, null).backpack.synced, false, '重生后等待新同步');
+  emitClient('window_items', { windowId: 0 });
+  assert.equal(snapshotFromBot(bot, null, null).backpack.synced, true);
+});
+
+test('附近玩家采样：无关坏实体不阻断更新，玩家坏实体恢复后缓存能重新更新', () => {
+  // 1) 无关坏实体（僵尸坐标异常）不影响玩家列表更新。
+  const bot = snapshotBot({
+    '20': { id: 20, name: 'player', username: 'Steve', position: { x: 5, y: 64, z: 0 } },
+  });
+  assert.deepEqual(sampleNearbyPlayers(bot), [{ name: 'Steve', distance: 5 }]);
+  bot.entities['21'] = { id: 21, name: 'player', username: 'Alex', position: { x: 8, y: 64, z: 0 } };
+  bot.entities['99'] = { id: 99, name: 'zombie', position: { x: Number.NaN, y: 64, z: 0 } };
+  assert.deepEqual(
+    sampleNearbyPlayers(bot),
+    [
+      { name: 'Steve', distance: 5 },
+      { name: 'Alex', distance: 8 },
+    ],
+    '一个无关坏实体不能永久冻结附近玩家缓存',
+  );
+
+  // 2) 玩家自身坐标读不到时保留旧值；恢复后更新缓存；确认无玩家后缓存清空。
+  const playerBot = snapshotBot({
+    '20': { id: 20, name: 'player', username: 'Steve', position: { x: 5, y: 64, z: 0 } },
+  });
+  assert.deepEqual(sampleNearbyPlayers(playerBot), [{ name: 'Steve', distance: 5 }]);
+  playerBot.entities['21'] = { id: 21, name: 'player', username: 'Alex', position: { x: Number.NaN, y: 64, z: 0 } };
+  assert.deepEqual(sampleNearbyPlayers(playerBot), [{ name: 'Steve', distance: 5 }], '可能有玩家读不到时保留旧值');
+  playerBot.entities['21'].position = { x: 8, y: 64, z: 0 };
+  assert.deepEqual(
+    sampleNearbyPlayers(playerBot),
+    [
+      { name: 'Steve', distance: 5 },
+      { name: 'Alex', distance: 8 },
+    ],
+    '坏玩家实体恢复后成功采样并更新缓存',
+  );
+  delete playerBot.entities['20'];
+  delete playerBot.entities['21'];
+  assert.deepEqual(sampleNearbyPlayers(playerBot), [], '成功采样确认无玩家后清空缓存');
+  Object.defineProperty(playerBot, 'entities', {
+    configurable: true,
+    get() {
+      throw new Error('entities unreadable');
+    },
+  });
+  assert.deepEqual(sampleNearbyPlayers(playerBot), [], '之后的失败返回已更新的空缓存而不是旧玩家');
+});
+
+test('快照：战斗数值未知的威胁实体不给战力，威胁总战力为未知（null）', () => {
+  const bot = snapshotBot(
+    {
+      '30': {
+        id: 30,
+        name: 'mystery_hostile',
+        position: { x: 5, y: 64, z: 0 },
+        eyeHeight: 1.62,
+        attributes: { 'minecraft:follow_range': { value: 16 } },
+      },
+    },
+    { categories: { mystery_hostile: 'Hostile mobs' } },
+  );
+  const state = snapshotFromBot(bot, null, null);
+  const entity = state.entities.find((entry) => entry.id === 30);
+  assert.ok(entity != null);
+  assert.equal(entity.threat, true, '仍属于威胁集合');
+  assert.equal(entity.power, undefined, '战斗数值未知不给战力，不编造数值');
+  assert.equal(state.entitiesPower, null, '威胁实体缺战力 → 总战力未知');
+  assert.match(renderSnapshot(state), /威胁总战力 \?/);
 });

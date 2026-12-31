@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { BlockState } from '../../../src/utils/BlockState'
 import { MovementHelper } from '../../../src/pathing/movement/MovementHelper'
 
-// Ported from reference/baritone/src/test/java/baritone/pathing/movement/WaterloggedSolidTopTest.java
+// Ported from cabaletta/baritone src/test/java/baritone/pathing/movement/WaterloggedSolidTopTest.java
 describe('WaterloggedSolidTopTest', () => {
   const slab = (type: 'top' | 'bottom' | 'double', waterlogged: boolean) =>
     BlockState.fromName('quartz_slab', { type, waterlogged })

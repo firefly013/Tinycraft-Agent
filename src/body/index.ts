@@ -44,7 +44,7 @@ import { attachNavigator } from './navigator.ts';
 import { blockKnown, describeFindBlock, findNearestBlock } from './ores.ts';
 import { makePrimitives } from './primitives.ts';
 import { ObservationStore } from './slots.ts';
-import { MLG_FALL_VELOCITY, mlgWithBest, planMlg, readVelocityY } from './mlg.ts';
+import { mlgWithBest, planMlg, readVelocityY } from './mlg.ts';
 import { FallDistanceTracker } from './weapon_context.ts';
 import type { Primitive } from './primitives.ts';
 import {
@@ -64,15 +64,7 @@ import {
   PICKUP_REFLEX,
   REFLEXES,
 } from './reflexes.ts';
-import {
-  PICKUP_GIVE_UP_MS,
-  PICKUP_HARD_MS,
-  PICKUP_INTERVAL_MS,
-  PICKUP_RADIUS,
-  PICKUP_TIMEOUT_MS,
-  nearbyDrops,
-  pickupDrops,
-} from './pickup.ts';
+import { nearbyDrops, pickupDrops } from './pickup.ts';
 
 // CJS 互操作：mineflayer 及其插件是 `module.exports`，命名 import 在 Node ESM
 // 下运行时不可靠，统一走 createRequire。
@@ -657,6 +649,24 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
   /** 硬上限：比循环上限多 5 秒，让还在跑的 attack/pathfinder 真的被 abort。 */
   const KILLAURA_HARD_MS = KILLAURA_MAX_MS + 5_000;
   const DROP_PICKUP_MS = 5000;
+  /**
+   * 自动拾取反射的调用方策略参数（拾取核心不藏默认值）：扫描半径、扫描间隔、
+   * 拾取预算、反射硬上限与无进展后的静默时间。
+   */
+  const PICKUP_RADIUS = 8;
+  const PICKUP_INTERVAL_MS = 1_500;
+  const PICKUP_TIMEOUT_MS = 12_000;
+  const PICKUP_HARD_MS = 25_000;
+  const PICKUP_GIVE_UP_MS = 60_000;
+  /** 战斗/狩猎反射收尾的局部拾取显式参数（半径 12 格、预算 5 秒、最多 8 件）。 */
+  const combatDropPickup = {
+    radius: 12,
+    budgetMs: DROP_PICKUP_MS,
+    maxItems: 8,
+    range: 0.8,
+    waitMs: 800,
+    gotoTimeoutMs: 8_000,
+  };
   /** 自动战斗开关：false 时 KillAura 与危险判定都不做；手动 attack 工具仍可用。 */
   const combatEnabled = options.combat !== false;
   /** 战斗反射在跑时不再做扫描判定——裁决权在跑着的执行体手里。 */
@@ -1264,7 +1274,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     if (now - lastPickupAt < PICKUP_INTERVAL_MS) return;
     if (!scan.known) return; // 威胁未知：不按安全启动拾取
     if (scan.threats.length > 0) return;
-    const drops = nearbyDrops(bot, PICKUP_RADIUS, now);
+    const drops = nearbyDrops(bot, PICKUP_RADIUS);
     if (drops.length === 0) return;
     // begin 幂等：拾取活跃期间不重复武装；执行体收尾后，掉落仍在就下一轮扫描重新武装——
     // "附近有掉落"与"身体正在捡"由 enter/exit 分开表达（B13）。
@@ -1298,21 +1308,18 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     const previous = lastPhysicsPosition;
     if (positionKnown) lastPhysicsPosition = { x: position.x, y: position.y, z: position.z };
     const velocityY = readVelocityY(entity);
-    if (velocityY != null) {
-      // 速度可读：廉价快速退出——没在快速下落就别做落点/背包扫描。阈值只有 MLG_FALL_VELOCITY 一处定义。
-      if (velocityY > MLG_FALL_VELOCITY) {
-        conditions.end(MLG_REFLEX); // 着地/被打断 = 方案失效；end 幂等，不活跃时空操作
-        return;
-      }
-    } else if (!(positionKnown && previous != null && position.y < previous.y)) {
+    if (velocityY == null) {
       // 速度未知：不把 0 当"没在掉"。上一 tick 位置差在下降 = 下落证据；
-      // 连证据也没有时保持当前已武装状态，绝不静默清掉。
-      return;
+      // 连证据也没有时保持当前已武装状态，绝不静默清掉，也不猜"已在安全状态"。
+      const descending = positionKnown && previous != null && position.y < previous.y;
+      if (!descending) return;
     }
-    // 下落（速度可读在快速下落，或位置差在下降）：水、落点、背包的完整判定只在 planMlg 里回答一次。
+    // 速度可读（含 <=0 与上升）或位置差在下降：非坠落状态（着地/水/蛛网/梯子/悬浮/
+    // 缓降/骑乘/创造等）、落点、背包的单一完整判定只在 planMlg 里回答一次。
+    // 不再用快速下落速度阈值做检测门：真实 4 格坠落末速度只有约 -0.717。
     const plan = planMlg(bot);
     if (plan == null) {
-      conditions.end(MLG_REFLEX);
+      conditions.end(MLG_REFLEX); // 着地/被打断 = 方案失效；end 幂等，不活跃时空操作
       return;
     }
     // begin 幂等：同一次下坠不重复武装；L5 静默——摔死这件事模型来不及处理。
@@ -1345,7 +1352,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       const targets = threats.filter((target) => target.kind !== 'food' && targetInSameWaterLayer(target, wet));
       if (targets.length === 0) {
         if (!scan.known) return; // 扫描未完整且无已知目标：不启动局部拾取等非紧急活动
-        await pickupDrops(bot, context, { radius: 12, budgetMs: DROP_PICKUP_MS, threatTracker });
+        await pickupDrops(bot, context, { ...combatDropPickup, threatTracker });
         return;
       }
       const target = [...targets].sort((a, b) => mobPower(b) - mobPower(a) || a.distance - b.distance)[0];
@@ -1393,7 +1400,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       }
       await attackPromise.catch(() => undefined);
       if (fleeNow || context.signal.aborted) return;
-      await pickupDrops(bot, context, { radius: 12, budgetMs: DROP_PICKUP_MS, threatTracker });
+      await pickupDrops(bot, context, { ...combatDropPickup, threatTracker });
     }
   };
 
@@ -1554,7 +1561,7 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
       nav.ensureMovements('full');
     }
     if (context.signal.aborted || yieldToThreat) return;
-    await pickupDrops(bot, context, { radius: 12, budgetMs: DROP_PICKUP_MS, threatTracker });
+    await pickupDrops(bot, context, { ...combatDropPickup, threatTracker });
   };
 
   /** 反射分发：按名字选执行体；拾取与战斗执行体自带硬超时，避免 pathfinder 卡住锁死身体；其余靠 abort 信号收口。 */
@@ -1615,6 +1622,8 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
           budgetMs: PICKUP_TIMEOUT_MS,
           maxItems: 16,
           range: 0.5,
+          waitMs: 800,
+          gotoTimeoutMs: 8_000,
           threatTracker,
         });
       } finally {

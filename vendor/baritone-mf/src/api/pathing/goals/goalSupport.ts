@@ -4,7 +4,30 @@
 
 import { BlockPos } from '../../utils/BlockPos'
 import { Settings } from '../../Settings'
+import type { WorldLike } from '../../utils/WorldLike'
 import type { Goal, GoalJSON } from './Goal'
+
+/** Optional extension for goals whose isInGoal depends on the world (LOS, placement faces...). */
+export interface WorldAwareGoal extends Goal {
+  isInGoalWithWorld(x: number, y: number, z: number, world: WorldLike): boolean
+}
+
+/** Evaluates a goal against a world when it supports world-aware evaluation. */
+export function goalIsInGoal (
+  goal: Goal,
+  x: number,
+  y: number,
+  z: number,
+  world?: WorldLike | null
+): boolean {
+  if (world !== undefined && world !== null) {
+    const aware = goal as Partial<WorldAwareGoal>
+    if (typeof aware.isInGoalWithWorld === 'function') {
+      return aware.isInGoalWithWorld(x, y, z, world)
+    }
+  }
+  return goal.isInGoal(x, y, z)
+}
 
 // A Symbol.for-backed map keeps codec registrations shared between module copies in the
 // same thread. The built worker bundle carries its own goalSupport instance while a user's

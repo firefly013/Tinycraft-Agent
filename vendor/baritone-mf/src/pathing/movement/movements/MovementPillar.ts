@@ -48,11 +48,12 @@ export class MovementPillar extends Movement {
     if (MovementHelper.isFenceGate(toBreakBlock)) { // see issue #172
       return COST_INF
     }
+    const waterPenalty = context.waterPathPenalty(x, y, z, x, y + 1, z)
     let srcUp: BlockState | null = null
     if (MovementHelper.isWater(toBreak) && MovementHelper.isWater(fromState)) { // TODO should this also be allowed if toBreakBlock is air?
       srcUp = context.get(x, y + 1, z)
       if (MovementHelper.isWater(srcUp)) {
-        return LADDER_UP_ONE_COST // allow ascending pillars of water, but only if we're already in one
+        return LADDER_UP_ONE_COST + waterPenalty // allow ascending pillars of water, but only if we're already in one
       }
     }
     let placeCost = 0
@@ -98,9 +99,9 @@ export class MovementPillar extends Movement {
       }
     }
     if (ladder) {
-      return LADDER_UP_ONE_COST + hardness * 5
+      return LADDER_UP_ONE_COST + hardness * 5 + waterPenalty
     } else {
-      return JUMP_ONE_BLOCK_COST + placeCost + context.jumpPenalty + hardness
+      return JUMP_ONE_BLOCK_COST + placeCost + context.jumpPenalty + hardness + waterPenalty
     }
   }
 

@@ -24,6 +24,7 @@ function sighting(name: string, over: Partial<MobSighting> = {}): MobSighting {
     damage: 0,
     intervalSec: 1,
     explosive: false,
+    known: true,
     kind: 'food' as const,
     inWater: false,
     aggro: false,
@@ -137,7 +138,7 @@ test('狩猎过滤：候选层与路线预检走同一个入口，不合格目�
 
 test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡放行、被围栏隔开拒绝', async () => {
   const nearBot: ThreatBotLike = {
-    entity: { position: { x: 0, y: 64, z: 0 } },
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
   };
   const nearCow = sighting('cow', { distance: 2, position: { x: 2, y: 64, z: 0 } });
@@ -151,7 +152,7 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
   // 跨方块边界浮点位置：GoalNear 先把双方 floor 到方块坐标再判 3 格，7.4→7、10.9→10
   // 取整后相距 3 格，虽然原始浮点距离约 3.5，空成功路径仍应放行。
   const boundaryBot: ThreatBotLike = {
-    entity: { position: { x: 7.4, y: 64, z: 0 } },
+    entity: { position: { x: 7.4, y: 64, z: 0 }, eyeHeight: 1.62 },
     blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
   };
   const boundaryCow = sighting('cow', { distance: 3.5, position: { x: 10.9, y: 64, z: 0 } });
@@ -175,7 +176,7 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
   // 站在半高方块上（y 小数部分 >0.001、onGround=true、脚格非空）：pathfinder 起点节点 y+1；
   // 目标 (0,65,3) 从 floor 起点 (0,64,0) 算 3.16 格超范围，按真实起点 (0,65,0) 正好 3 格。
   const slabBot: ThreatBotLike = {
-    entity: { position: { x: 0.2, y: 64.5, z: 0.2 }, onGround: true },
+    entity: { position: { x: 0.2, y: 64.5, z: 0.2 }, onGround: true, eyeHeight: 1.62 },
     blockAt: (rawPos) => {
       const pos = rawPos as { x: number; y: number; z: number };
       if (pos.x === 0 && pos.y === 64 && pos.z === 0) return { name: 'stone_slab', boundingBox: 'block' };
@@ -190,7 +191,7 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
     '未着地不应用起点 y+1',
   );
   const airFeetBot: ThreatBotLike = {
-    entity: { position: { x: 0.2, y: 64.5, z: 0.2 }, onGround: true },
+    entity: { position: { x: 0.2, y: 64.5, z: 0.2 }, onGround: true, eyeHeight: 1.62 },
     blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
   };
   assert.equal(pathMeetsHuntRules(airFeetBot, [], elevatedCow), false, '脚格为空方块时不应用起点 y+1');
@@ -198,7 +199,7 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
   // 近战距离（GoalNear 半径 3）内但被围栏隔开：空路径不能当作“已到达”。
   // 近战距离（GoalNear 半径 3）内但被围栏隔开：空路径不能当作“已到达”。
   const fencedBot: ThreatBotLike = {
-    entity: { position: { x: 0, y: 64, z: 0 } },
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     blockAt: (rawPos) => {
       const pos = rawPos as { x: number; y: number; z: number };
       if (pos.x === 1 && pos.y === 64) return { name: 'oak_fence', boundingBox: 'block' };
@@ -223,7 +224,7 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
     '空路径但超出近战距离不可达',
   );
   const blockedBot: ThreatBotLike = {
-    entity: { position: { x: 0, y: 64, z: 0 } },
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     blockAt: () => null,
   };
   assert.equal(
@@ -243,9 +244,31 @@ test('狩猎预检：空路径按近身可达判断，近战距离内无阻挡�
   );
 });
 
+test('近身可达：自身或目标眼高读不到时拒绝，不按默认玩家眼高或身高系数猜', () => {
+  const nearCow = sighting('cow', { distance: 2, position: { x: 2, y: 64, z: 0 } });
+  const airBlockAt = () => ({ name: 'air', boundingBox: 'empty' });
+  const withoutSelfEye: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, height: 1.8 },
+    blockAt: airBlockAt,
+  };
+  assert.equal(pathMeetsHuntRules(withoutSelfEye, [], nearCow), false, '自身眼高未知 → 近身可达不合格');
+  const withSelfEye: ThreatBotLike = {
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
+    blockAt: airBlockAt,
+  };
+  assert.equal(pathMeetsHuntRules(withSelfEye, [], nearCow), true, '双方眼高已知时正常放行');
+  const unknownPrey = sighting('unknown_mob', {
+    distance: 2,
+    position: { x: 2, y: 64, z: 0 },
+    kind: 'food',
+    inWater: false,
+  });
+  assert.equal(pathMeetsHuntRules(withSelfEye, [], unknownPrey), false, '目标眼高未知 → 近身可达不合格');
+});
+
 test('路线预检：预检作废（取消/世界变化）与真实不可达可区分', async () => {
   const bot: ThreatBotLike = {
-    entity: { position: { x: 0, y: 64, z: 0 } },
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     blockAt: () => ({ name: 'air', boundingBox: 'empty' }),
   };
   const target = sighting('cow', { distance: 2, position: { x: 2, y: 64, z: 0 } });

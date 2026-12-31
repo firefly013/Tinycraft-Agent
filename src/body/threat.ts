@@ -18,7 +18,7 @@ import { createRequire } from 'node:module';
 import { dist3, finitePosition } from '../shared/live_state.ts';
 import { mobCombatStats } from './combat_math.ts';
 import { liquidKind } from './hazards.ts';
-import { normalizeItemName } from './items.ts';
+import { isInventorySynced, normalizeItemName, trackInventorySync } from './items.ts';
 import { readEntityAttribute, vanillaMobData, type VanillaMobAttackMode } from './vanilla_data.ts';
 
 const require = createRequire(import.meta.url);
@@ -44,6 +44,8 @@ export interface MobSighting {
   armorEnchantments?: Readonly<Record<string, number>>;
   /** 完整攻击方式档案（含主攻击与装备/属性修正）。 */
   attacks: readonly VanillaMobAttackMode[];
+  /** 战斗数值是否来自原版档案/实体实时读数；false 表示含未知占位估算（快照不给战力、扫描标记未知）。 */
+  known: boolean;
   kind: 'hostile' | 'food';
   inWater: boolean | null;
   aggro: boolean;
@@ -124,9 +126,6 @@ const LOS_MAX_DISTANCE = 128;
 
 /** 原版 TargetingConditions 的有效索敌距离下限（格）。 */
 const MIN_EFFECTIVE_RANGE = 2;
-
-/** 玩家默认眼高（mineflayer 的 PLAYER_EYEHEIGHT）。 */
-const PLAYER_EYE_HEIGHT = 1.62;
 
 /** 原版 1.21.4 协议里隐身效果的已知网络 id（mineflayer entity.effects 的键；14 是失明）。 */
 const VANILLA_INVISIBILITY_EFFECT_ID = 13;
@@ -306,59 +305,76 @@ function playerAttackable(bot: ThreatBotLike): boolean {
   return true;
 }
 
-function speciesFor(bot: ThreatBotLike, raw: ThreatEntityLike, locked: boolean): SpeciesInfo | null {
+interface SpeciesResolution {
+  species: SpeciesInfo | null;
+  /** 物种分类不可知（名字不在原版表、注册表也没给分类且未被锁定）。 */
+  unknown: boolean;
+}
+
+function resolveSpecies(bot: ThreatBotLike, raw: ThreatEntityLike, locked: boolean): SpeciesResolution {
   const name = typeof raw.name === 'string' ? raw.name : '';
-  if (name === '') return null;
+  if (name === '') return { species: null, unknown: true };
   const data = vanillaMobData(name);
   if (data != null) {
-    if (data.category === 'hostile') return { kind: 'hostile', genericHostile: true };
-    if (data.category === 'food') return { kind: 'food', genericHostile: false };
+    if (data.category === 'hostile') return { species: { kind: 'hostile', genericHostile: true }, unknown: false };
+    if (data.category === 'food') return { species: { kind: 'food', genericHostile: false }, unknown: false };
     // 中立/被动/其他：不进入通用敌对；被明确锁定玩家时按实际仇恨处理。
-    if (locked) return { kind: 'hostile', genericHostile: false };
-    return null;
+    if (locked) return { species: { kind: 'hostile', genericHostile: false }, unknown: false };
+    return { species: null, unknown: false };
   }
   const category = registryCategory(bot, raw);
-  if (category != null && category.toLowerCase().includes('hostile')) {
-    return { kind: 'hostile', genericHostile: true };
+  const categoryText = typeof category === 'string' ? category.trim().toLowerCase() : '';
+  if (categoryText !== '' && categoryText !== 'unknown' && categoryText !== 'mob') {
+    if (locked) return { species: { kind: 'hostile', genericHostile: false }, unknown: false };
+    if (categoryText.includes('hostile')) {
+      return { species: { kind: 'hostile', genericHostile: true }, unknown: false };
+    }
+    return { species: null, unknown: false };
   }
-  if (locked) return { kind: 'hostile', genericHostile: false };
+  if (locked) return { species: { kind: 'hostile', genericHostile: false }, unknown: false };
+  return { species: null, unknown: true };
+}
+
+/**
+ * 生物眼高：只认实体读数或原版数据表；读不到返回 null（未知），不拿身高乘系数或玩家默认眼高猜。
+ * 威胁视线与近身狩猎共用；调用方必须处理 null，不能直接与坐标相加。
+ */
+export function mobEyeHeight(raw: Pick<ThreatEntityLike, 'name' | 'eyeHeight' | 'height'>): number | null {
+  if (typeof raw.eyeHeight === 'number' && Number.isFinite(raw.eyeHeight)) return raw.eyeHeight;
+  const data = vanillaMobData(raw.name ?? '');
+  if (data?.eyeHeight != null && Number.isFinite(data.eyeHeight)) return data.eyeHeight;
   return null;
 }
 
-/** 生物眼高（实体读数优先，回退原版数据/身高，最后玩家默认眼高）；威胁视线与近身狩猎共用。 */
-export function mobEyeHeight(raw: Pick<ThreatEntityLike, 'name' | 'eyeHeight' | 'height'>): number {
-  if (typeof raw.eyeHeight === 'number' && Number.isFinite(raw.eyeHeight)) return raw.eyeHeight;
-  const data = vanillaMobData(raw.name ?? '');
-  if (data?.eyeHeight != null) return data.eyeHeight;
-  if (typeof raw.height === 'number' && Number.isFinite(raw.height)) return raw.height * 0.85;
-  return PLAYER_EYE_HEIGHT;
-}
-
-/** 玩家/机器人眼高（实体读数优先，回退身高比例/玩家默认）；威胁视线与近身狩猎共用。 */
-export function playerEyeHeight(entity: Partial<ThreatEntityLike> | undefined): number {
+/** 玩家/机器人眼高：只认实体读数 entity.eyeHeight（有限数字）；读不到返回 null（未知）。 */
+export function playerEyeHeight(entity: Partial<ThreatEntityLike> | undefined): number | null {
   if (entity != null && typeof entity.eyeHeight === 'number' && Number.isFinite(entity.eyeHeight)) {
     return entity.eyeHeight;
   }
-  if (entity != null && typeof entity.height === 'number' && Number.isFinite(entity.height)) {
-    return entity.height * 0.85;
-  }
-  return PLAYER_EYE_HEIGHT;
+  return null;
 }
 
-function isSneaking(bot: ThreatBotLike): boolean {
-  const ent = bot.entity as
-    { isCrouching?: unknown; isSneaking?: unknown; sneaking?: unknown; shiftKeyDown?: unknown } | undefined;
-  if (ent?.isCrouching === true || ent?.isSneaking === true || ent?.sneaking === true || ent?.shiftKeyDown === true) {
-    return true;
-  }
-  if (typeof bot.getControlState === 'function') {
-    try {
-      return bot.getControlState.call(bot, 'sneak') === true;
-    } catch {
-      // 控制状态读不到按未潜行处理（下方仍有真实方块/视线判定）。
+/**
+ * 潜行状态：实体字段或控制状态可读才给确定值；读取抛错/返回非布尔返回 null（未知），
+ * 不猜未潜行。缺少控制状态接口的简化 bot 仍按未潜行（实体字段全缺省）。
+ */
+function isSneaking(bot: ThreatBotLike): boolean | null {
+  try {
+    const ent = bot.entity as
+      { isCrouching?: unknown; isSneaking?: unknown; sneaking?: unknown; shiftKeyDown?: unknown } | undefined;
+    if (ent?.isCrouching === true || ent?.isSneaking === true || ent?.sneaking === true || ent?.shiftKeyDown === true) {
+      return true;
     }
+    if (typeof bot.getControlState === 'function') {
+      const state = bot.getControlState.call(bot, 'sneak');
+      if (typeof state === 'boolean') return state;
+      return null;
+    }
+    // 无控制状态接口的简化 bot：按未潜行（最大可见度，保守方向），不缩范围。
+    return false;
+  } catch {
+    return null;
   }
-  return false;
 }
 
 function effectNameIsInvisibility(value: unknown): boolean {
@@ -454,21 +470,32 @@ function isInvisible(bot: ThreatBotLike): boolean {
   return hasInvisibilityEffect(bot, ent?.effects);
 }
 
-function armorVisibilityScale(bot: ThreatBotLike): number {
-  const slots = bot.inventory?.slots;
-  if (Array.isArray(slots) && slots.length > 8) {
-    const armor = [slots[5], slots[6], slots[7], slots[8]];
-    return armor.filter((item) => item != null).length / armor.length;
+/**
+ * 隐身时护甲可见比例（原版 getVisibilityPercent 用）：背包已同步且护甲槽或 entity.equipment
+ * 可读时返回非空护甲件数/4；未同步或两者都读不到（槽位不足、装备槽无观测数据、读取抛错）
+ * 返回 null（未知），不把未知护甲当无甲（那会把可见度从 0.7 压到 0.07，漏掉本应可见的威胁）。
+ */
+export function armorVisibilityScale(bot: ThreatBotLike): number | null {
+  try {
+    // 背包还没收到服务端同步包时，slots 全 null 不是“无甲”；未同步一律未知。
+    if (!isInventorySynced(bot)) return null;
+    const slots = bot.inventory?.slots;
+    if (Array.isArray(slots) && slots.length > 8) {
+      const armor = [slots[5], slots[6], slots[7], slots[8]];
+      return armor.filter((item) => item != null).length / armor.length;
+    }
+    const equipment = (bot.entity as { equipment?: unknown } | undefined)?.equipment;
+    // mineflayer 1.21.4 的 bot.entity.equipment：0 主手、1 副手、2 靴、3 腿、4 胸、5 头（6 身）。
+    // prismarine-entity 初始化为稀疏长度 5 的数组：只有靴/腿/胸时 index 2–4 有值、index 5 缺省。
+    // 只要有任一槽位非空就算装备已观测，按实际槽位 2–5 计件；全空/无数组是未知，不是无甲。
+    if (Array.isArray(equipment) && equipment.some((entry) => entry != null)) {
+      const armor = [equipment[2], equipment[3], equipment[4], equipment[5]];
+      return armor.filter((item) => item != null).length / armor.length;
+    }
+  } catch {
+    // 装备/背包读取失败 = 未知，由上层标记扫描未知并采用保守可见度。
   }
-  const equipment = (bot.entity as { equipment?: unknown } | undefined)?.equipment;
-  // mineflayer 1.21.4 的 bot.entity.equipment：0 主手、1 副手、2 靴、3 腿、4 胸、5 头（6 身）。
-  // prismarine-entity 初始化为稀疏长度 5 的数组：只有靴/腿/胸时 index 2–4 有值、index 5 缺省。
-  // 只要有任一槽位非空就算装备已观测，按实际槽位 2–5 计件；全空/无数组才退回未知兜底。
-  if (Array.isArray(equipment) && equipment.some((entry) => entry != null)) {
-    const armor = [equipment[2], equipment[3], equipment[4], equipment[5]];
-    return armor.filter((item) => item != null).length / armor.length;
-  }
-  return 0;
+  return null;
 }
 
 function itemNameOf(value: unknown): string | null {
@@ -479,41 +506,80 @@ function itemNameOf(value: unknown): string | null {
 }
 
 /** 读取玩家头上戴的物品名：背包护甲槽优先，其次 mineflayer 1.21.4 六槽 entity.equipment 的 head 槽。 */
-function headItemName(bot: ThreatBotLike): string | null {
-  const slots = bot.inventory?.slots;
-  if (Array.isArray(slots) && slots.length > 5) {
-    const fromSlots = itemNameOf(slots[5]);
-    if (fromSlots != null) return fromSlots;
+function headItemName(bot: ThreatBotLike): { name: string | null; known: boolean } {
+  try {
+    // 背包未同步时 slots 的 null 不能说明没戴头盔；头部装备未知。
+    if (!isInventorySynced(bot)) return { name: null, known: false };
+    const slots = bot.inventory?.slots;
+    if (Array.isArray(slots) && slots.length > 5) {
+      return { name: itemNameOf(slots[5]), known: true };
+    }
+    const equipment = (bot.entity as { equipment?: unknown } | undefined)?.equipment;
+    if (Array.isArray(equipment)) return { name: itemNameOf(equipment[5]), known: true };
+    return { name: null, known: false };
+  } catch {
+    return { name: null, known: false };
   }
-  const equipment = (bot.entity as { equipment?: unknown } | undefined)?.equipment;
-  if (Array.isArray(equipment)) return itemNameOf(equipment[5]);
-  return null;
 }
 
-/** 原版 LivingEntity.getVisibilityPercent：潜行 ×0.8，隐身 ×0.7×护甲可见比例（下限 0.1），头颅 ×0.5。 */
-function playerVisibilityPercent(bot: ThreatBotLike, attackerName = ''): number {
+interface VisibilityPercent {
+  percent: number;
+  known: boolean;
+}
+
+/**
+ * 原版 LivingEntity.getVisibilityPercent：潜行 ×0.8，隐身 ×0.7×护甲可见比例（下限 0.1），头颅 ×0.5。
+ * 任一子项读不到时按“最大可见度”参与范围计算（绝不因未知缩小索敌范围），并返回 known=false；
+ * 上层把该目标计入扫描未知，不把未知当零威胁。
+ */
+function playerVisibilityPercent(bot: ThreatBotLike, attackerName = ''): VisibilityPercent {
   let percent = 1;
-  if (isSneaking(bot)) percent *= 0.8;
-  if (isInvisible(bot)) percent *= 0.7 * Math.max(0.1, armorVisibilityScale(bot));
-  const head = headItemName(bot);
-  if (head != null) {
-    const attacker = normalizeItemName(attackerName).toLowerCase();
-    if (MOB_HEAD_FOR_ATTACKER[attacker] === head) percent *= 0.5;
+  let known = true;
+  const sneaking = isSneaking(bot);
+  if (sneaking === null) known = false;
+  else if (sneaking) percent *= 0.8;
+  let invisible = false;
+  try {
+    invisible = isInvisible(bot);
+  } catch {
+    // 效果/元数据读取失败 = 未知，按最大可见度保守处理。
+    known = false;
   }
-  return percent;
+  if (invisible) {
+    const scale = armorVisibilityScale(bot);
+    if (scale === null) {
+      known = false;
+      percent *= 0.7; // 护甲可见比例取最大 1，未知不收紧范围
+    } else {
+      percent *= 0.7 * Math.max(0.1, scale);
+    }
+  }
+  const head = headItemName(bot);
+  if (!head.known) known = false;
+  else if (head.name != null) {
+    const attacker = normalizeItemName(attackerName).toLowerCase();
+    if (MOB_HEAD_FOR_ATTACKER[attacker] === head.name) percent *= 0.5;
+  }
+  return { percent, known };
+}
+
+function effectiveRangeInfo(bot: ThreatBotLike, entity: unknown): { range: number | null; visibilityKnown: boolean } {
+  if (entity == null || typeof entity !== 'object') return { range: null, visibilityKnown: false };
+  const raw = entity as ThreatEntityLike;
+  const name = typeof raw.name === 'string' ? normalizeItemName(raw.name) : '';
+  const visibility = playerVisibilityPercent(bot, name);
+  const range = followRangeFor(name, raw);
+  const effective = range == null ? null : Math.max(range * visibility.percent, MIN_EFFECTIVE_RANGE);
+  return { range: effective, visibilityKnown: visibility.known };
 }
 
 /**
  * 统一的有效索敌距离：max(follow_range × 目标可见度, 2.0)（TargetingConditions）；
  * 跟随距离未知返回 null（未知，不以 0 截断，由 128 格射线上限约束）。
+ * 可见度未知时按最大可见度计算上界（不缩小范围），未知标记由威胁扫描经 effectiveRangeInfo 读取。
  */
 export function effectiveFollowRange(bot: ThreatBotLike, entity: unknown): number | null {
-  if (entity == null || typeof entity !== 'object') return null;
-  const raw = entity as ThreatEntityLike;
-  const name = typeof raw.name === 'string' ? normalizeItemName(raw.name) : '';
-  const range = followRangeFor(name, raw);
-  if (range == null) return null;
-  return Math.max(range * playerVisibilityPercent(bot, name), MIN_EFFECTIVE_RANGE);
+  return effectiveRangeInfo(bot, entity).range;
 }
 
 /**
@@ -700,9 +766,8 @@ export function hasVanillaLineOfSight(
   const distance = Math.hypot(dx, dy, dz);
   if (distance > LOS_MAX_DISTANCE) return false;
   if (distance === 0) return true;
-  // 没有方块读取接口 = 调用方未提供世界（只读实体判定的简化 bot），没有遮挡可判；
-  // 有 blockAt 但读不到/抛错/形状未知才按未知（null）处理。
-  if (typeof bot.blockAt !== 'function') return true;
+  // 没有方块读取接口 = 世界不可读，无法判定有无遮挡：返回未知（null），不猜视线通畅。
+  if (typeof bot.blockAt !== 'function') return null;
 
   const absDx = Math.abs(dx);
   const absDy = Math.abs(dy);
@@ -791,6 +856,7 @@ interface TargetLegality {
   distance: number;
   selfPosition: { x: number; y: number; z: number };
   rawPosition: { x: number; y: number; z: number };
+  visibilityKnown: boolean;
 }
 
 /**
@@ -814,7 +880,7 @@ function targetLegality(
   if (selfPos == null || rawPos == null) return null;
   const distance = dist3(rawPos.x, rawPos.y, rawPos.z, selfPos.x, selfPos.y, selfPos.z);
   if (distance > LOS_MAX_DISTANCE) return null;
-  const range = effectiveFollowRange(bot, entity);
+  const { range, visibilityKnown } = effectiveRangeInfo(bot, entity);
   if (range != null && distance > range) return null;
   return {
     entity,
@@ -823,21 +889,35 @@ function targetLegality(
     distance,
     selfPosition: { x: selfPos.x, y: selfPos.y, z: selfPos.z },
     rawPosition: { x: rawPos.x, y: rawPos.y, z: rawPos.z },
+    visibilityKnown,
   };
 }
 
-/** 合法性 + 原版眼到眼视线：true 可锁定、false 不满足、null 视线被未知方块阻挡无法判定。 */
+interface ThreatState {
+  /** true 可锁定、false 不满足、null 判定不可知（未知方块/眼高/可见度）。 */
+  value: boolean | null;
+  known: boolean;
+}
+
+/**
+ * 合法性 + 原版眼到眼视线：true 可锁定、false 不满足、null 视线/眼高被未知时无法判定。
+ * 可见度读不到时按最大范围判定，同时把 known 置 false（不当成零威胁）。
+ */
 function targetThreatState(
   bot: ThreatBotLike,
   entity: ThreatEntityLike,
   species: SpeciesInfo,
   locked: boolean,
-): boolean | null {
+): ThreatState {
   const legal = targetLegality(bot, entity, species, locked);
-  if (legal == null) return false;
+  if (legal == null) return { value: false, known: true };
+  let known = legal.visibilityKnown;
+  const mobEye = mobEyeHeight(entity);
+  const selfEye = playerEyeHeight(bot.entity);
+  if (mobEye == null || selfEye == null) return { value: null, known: false };
   const from: SegmentPoint = {
     x: legal.rawPosition.x,
-    y: legal.rawPosition.y + mobEyeHeight(entity),
+    y: legal.rawPosition.y + mobEye,
     z: legal.rawPosition.z,
     ...(entity.dimension == null ? {} : { dimension: entity.dimension }),
   };
@@ -845,11 +925,13 @@ function targetThreatState(
   const selfDimension = botDimension(bot);
   const to: SegmentPoint = {
     x: legal.selfPosition.x,
-    y: legal.selfPosition.y + playerEyeHeight(self),
+    y: legal.selfPosition.y + selfEye,
     z: legal.selfPosition.z,
     ...(selfDimension == null ? {} : { dimension: selfDimension }),
   };
-  return hasVanillaLineOfSight(bot, from, to);
+  const los = hasVanillaLineOfSight(bot, from, to);
+  if (los === null) known = false;
+  return { value: los, known };
 }
 
 /**
@@ -864,16 +946,17 @@ export function canMobTargetPlayer(bot: ThreatBotLike, raw: unknown): boolean | 
   const entity = raw as ThreatEntityLike;
   if (isNonMobEntity(entity)) return false;
   const name = typeof entity.name === 'string' ? entity.name : '';
-  if (name === '') return false;
+  if (name === '') return null;
   const self = bot.entity;
-  if (finitePosition(self?.position) == null || finitePosition(entity.position) == null) return false;
+  if (finitePosition(self?.position) == null || finitePosition(entity.position) == null) return null;
   if (!playerAlive(bot) || !rawAlive(entity) || !playerAttackable(bot)) return false;
   if (!sameDimension(bot, entity)) return false;
   if (sameTeam(bot, entity)) return false;
   const locked = rawTargetsPlayer(bot, entity);
-  const species = speciesFor(bot, entity, locked);
-  if (species == null) return false;
-  return targetThreatState(bot, entity, species, locked);
+  const resolution = resolveSpecies(bot, entity, locked);
+  if (resolution.unknown) return null;
+  if (resolution.species == null) return false;
+  return targetThreatState(bot, entity, resolution.species, locked).value;
 }
 
 function buildSighting(
@@ -905,6 +988,7 @@ function buildSighting(
     armorToughness: stats.armorToughness,
     armorEnchantments: stats.armorEnchantments,
     attacks: stats.attacks,
+    known: stats.known,
     kind: species.kind,
     inWater,
     aggro,
@@ -942,17 +1026,23 @@ export function scanThreatContext(bot: ThreatBotLike, radius = Number.POSITIVE_I
     const distance = dist3(pos.x, pos.y, pos.z, selfPos.x, selfPos.y, selfPos.z);
     if (distance > LOS_MAX_DISTANCE && distance > radius) continue;
     const locked = rawTargetsPlayer(bot, raw);
-    const species = speciesFor(bot, raw, locked);
+    const resolution = resolveSpecies(bot, raw, locked);
+    if (resolution.unknown) {
+      // 物种不可知：不能静默当成零威胁。
+      known = false;
+      continue;
+    }
+    const species = resolution.species;
     if (species == null) continue;
     const state = targetThreatState(bot, raw, species, locked);
-    if (state === null) known = false;
+    if (!state.known || state.value === null) known = false;
     const inRadius = distance <= radius;
-    if (!inRadius && state !== true) continue;
-    const sighting = buildSighting(bot, raw, species, state === true, state === true);
-    // 候选/威胁的水中状态读不到同样记为未知（不能当成干燥层）。
-    if (sighting.inWater === null) known = false;
+    if (!inRadius && state.value !== true) continue;
+    const sighting = buildSighting(bot, raw, species, state.value === true, state.value === true);
+    // 候选/威胁的水中状态读不到或战斗数值未知同样记为未知（不能当成干燥层/完整已知）。
+    if (sighting.inWater === null || sighting.known === false) known = false;
     if (inRadius) candidates.push(sighting);
-    if (state === true) threats.push(sighting);
+    if (state.value === true) threats.push(sighting);
   }
   candidates.sort((a, b) => a.distance - b.distance);
   threats.sort((a, b) => a.distance - b.distance);
@@ -997,6 +1087,9 @@ export class ThreatTracker {
 
   constructor(bot: ThreatBotLike, options: ThreatTrackerOptions = {}) {
     this.bot = bot;
+    // 真实 mineflayer bot 在 wireBody 里同步构造本追踪器：此刻挂上背包同步事件跟踪，
+    // 早于首个登录/背包网络包到达，避免首帧把未同步的 46 个 null 当空背包。
+    trackInventorySync(bot);
     const unseen = options.unseenMs;
     this.unseenMs = typeof unseen === 'number' && Number.isFinite(unseen) && unseen >= 0 ? unseen : DEFAULT_UNSEEN_MS;
     this.now = options.now ?? Date.now;
@@ -1045,15 +1138,14 @@ export class ThreatTracker {
       let retained: MobSighting | null = null;
       if (raw != null && raw.name === entry.name && !isNonMobEntity(raw)) {
         const locked = rawTargetsPlayer(this.bot, raw);
-        const species = speciesFor(this.bot, raw, locked);
-        if (
-          species != null &&
-          species.kind === entry.kind &&
-          targetLegality(this.bot, raw, species, locked) != null &&
-          now - entry.lastSeen <= this.unseenMs
-        ) {
+        const resolution = resolveSpecies(this.bot, raw, locked);
+        if (resolution.unknown) known = false;
+        const species = resolution.species;
+        const legal = species == null ? null : targetLegality(this.bot, raw, species, locked);
+        if (legal != null && !legal.visibilityKnown) known = false;
+        if (species != null && species.kind === entry.kind && legal != null && now - entry.lastSeen <= this.unseenMs) {
           retained = buildSighting(this.bot, raw, species, true, true);
-          if (retained.inWater === null) known = false;
+          if (retained.inWater === null || retained.known === false) known = false;
         }
       }
       if (retained == null) {

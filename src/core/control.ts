@@ -70,14 +70,16 @@ export type Effect =
   | { kind: 'resume'; tool: string; args: unknown; checkpoint?: unknown }
   | { kind: 'resolve-tool'; text: string };
 
-/** 参数摘要：trace 里只留一小段，够还原“它要做什么”，不把蓝图整段写进日志。 */
-function argsHint(args: unknown): string {
+/** 参数完整写进 trace，不截断。没有参数时省略后缀。 */
+function argsSuffix(args: unknown): string {
   if (args == null) return '';
   try {
     const text = JSON.stringify(args);
     if (text == null || text === '{}' || text === 'null') return '';
-    return ` ${text.length > 160 ? `${text.slice(0, 160)}…` : text}`;
+    return ` ${text}`;
   } catch {
+    // 工具参数来自 JSON 请求，正常不会有循环引用或 BigInt；真出现时只省略参数，
+    // 不能让 trace 序列化失败影响控制转移本身。
     return '';
   }
 }
@@ -144,7 +146,7 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
             state: { ...state, body },
             effects: [{ kind: 'cancel-reflex' }],
             outcome: 'applied',
-            trace: note(now, 'claim', `model ${input.tool}${argsHint(input.args)} ← ${holder.name}（让位）`),
+            trace: note(now, 'claim', `model ${input.tool}${argsSuffix(input.args)} ← ${holder.name}（让位）`),
           };
         }
         return reject(state, now, `model ${input.tool} 被拒：身体是 ${holder.by} ${holder.name}`);
@@ -163,7 +165,7 @@ export function reduce(state: ControlState, input: Input, now: number): Reductio
         state: { ...state, body },
         effects: [],
         outcome: 'applied',
-        trace: note(now, 'claim', `model ${input.tool}`),
+        trace: note(now, 'claim', `model ${input.tool}${argsSuffix(input.args)}`),
       };
     }
 

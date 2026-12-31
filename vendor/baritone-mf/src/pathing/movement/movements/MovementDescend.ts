@@ -105,7 +105,7 @@ export class MovementDescend extends Movement {
     res.x = destX
     res.y = y - 1
     res.z = destZ
-    res.cost = totalCost
+    res.cost = totalCost + context.waterPathPenalty(x, y, z, destX, y - 1, destZ)
   }
 
   static dynamicFallCost (
@@ -135,6 +135,11 @@ export class MovementDescend extends Movement {
       const unprotectedFallHeight = fallHeight - (y - effectiveStartHeight)
       const tentativeCost = WALK_OFF_BLOCK_COST + FALL_N_BLOCKS_COST[unprotectedFallHeight]! + frontBreak + costSoFar
       if (reachedMinimum && MovementHelper.isWater(ontoBlock) && !MovementHelper.isWaterloggedSolidTop(ontoBlock)) {
+        // Water landings obey the same fall-height bound as solid landings: the water surface is
+        // the top of block newY, so a fall of `unprotectedFallHeight - 1` blocks is allowed.
+        if (unprotectedFallHeight > context.maxFallHeightNoWater + 1) {
+          return false
+        }
         if (!MovementHelper.canWalkThrough(context, destX, newY, destZ, ontoBlock)) {
           return false
         }
@@ -152,7 +157,7 @@ export class MovementDescend extends Movement {
         res.x = destX
         res.y = newY
         res.z = destZ
-        res.cost = tentativeCost
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY, destZ)
         return false
       }
       if (reachedMinimum && context.allowFallIntoLava && MovementHelper.isLava(ontoBlock)) {
@@ -160,7 +165,7 @@ export class MovementDescend extends Movement {
         res.x = destX
         res.y = newY
         res.z = destZ
-        res.cost = tentativeCost
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY, destZ)
         return false
       }
       if (unprotectedFallHeight <= 11 && MovementHelper.isClimbable(ontoBlock.getBlock())) {
@@ -185,7 +190,7 @@ export class MovementDescend extends Movement {
         res.x = destX
         res.y = newY + 1
         res.z = destZ
-        res.cost = tentativeCost
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY + 1, destZ)
         return false
       }
       if (reachedMinimum && context.hasWaterBucket && unprotectedFallHeight <= context.maxFallHeightBucket + 1) {
@@ -195,7 +200,8 @@ export class MovementDescend extends Movement {
         res.x = destX
         res.y = newY + 1 // this is the block we're falling onto, so dest is +1
         res.z = destZ
-        res.cost = tentativeCost + context.placeBucketCost()
+        res.cost = tentativeCost + context.placeBucketCost() +
+          context.waterPathPenalty(x, y, z, destX, newY + 1, destZ)
         return true
       } else {
         return false

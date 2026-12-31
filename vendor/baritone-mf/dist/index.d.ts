@@ -1,150 +1,7 @@
-import { EventEmitter } from 'node:events';
-import { Bot, Plugin } from 'mineflayer';
 import { Vec3 } from 'vec3';
 export { Vec3 } from 'vec3';
-
-type WorkerName = 'pathWorker' | 'packerWorker' | 'elytraWorker';
-/**
- * Locate a bundled worker entry (always emitted as ESM `.mjs` next to the
- * dual CJS/ESM main entry). Works from both build formats.
- */
-declare function resolveWorkerEntry(name: WorkerName): URL;
-
-/**
- * @author Brady
- * @since 8/2/2018
- */
-declare enum EventState {
-    /** Before the dispatching of what the event is targetting */
-    PRE = "PRE",
-    /** After the dispatching of what the event is targetting */
-    POST = "POST"
-}
-
-declare enum TickType {
-    /**
-     * When guarantees can be made about
-     * the game state and in-game variables.
-     */
-    IN = "IN",
-    /**
-     * No guarantees can be made about the game state.
-     * This probably means we are at the main menu.
-     */
-    OUT = "OUT"
-}
-/**
- * Called on and after each game tick and dispatched to all Baritone
- * instances.
- *
- * When {@link #state} is {@link EventState#PRE}, the event is being called just prior to when
- * the current in-game screen is ticked. When {@link #state} is {@link EventState#POST}, the
- * event is being called at the very end of the tick.
- */
-declare class TickEvent {
-    static readonly Type: typeof TickType;
-    private static overallTickCount;
-    private readonly state;
-    private readonly type;
-    private readonly count;
-    constructor(state: EventState, type: TickType, count: number);
-    getCount(): number;
-    getType(): TickType;
-    getState(): EventState;
-    static createNextProvider(): (state: EventState, type: TickType) => TickEvent;
-}
-declare namespace TickEvent {
-    type Type = TickType;
-}
-
-/**
- * @author Brady
- * @since 8/21/2018
- */
-declare class PlayerUpdateEvent {
-    /** The state of the event */
-    private readonly state;
-    constructor(state: EventState);
-    /** @return The state of the event */
-    getState(): EventState;
-}
-
-/**
- * @author Brady
- * @since 10/11/2018
- */
-interface ICancellable {
-    /** Cancels this event */
-    cancel(): void;
-    /** @return Whether or not this event has been cancelled */
-    isCancelled(): boolean;
-}
-
-/**
- * @author Brady
- * @since 8/1/2018
- */
-declare class Cancellable implements ICancellable {
-    /** Whether or not this event has been cancelled */
-    private cancelled;
-    cancel(): void;
-    isCancelled(): boolean;
-}
-
-/**
- * @author Brady
- * @since 8/1/2018
- */
-declare class ChatEvent extends Cancellable {
-    /** The message being sent */
-    private readonly message;
-    constructor(message: string);
-    /** @return The message being sent */
-    getMessage(): string;
-}
-
-declare enum ChunkEventType {
-    /** When the chunk is constructed. */
-    LOAD = "LOAD",
-    /** When the chunk is deconstructed. */
-    UNLOAD = "UNLOAD",
-    /**
-     * When the chunk is being populated with blocks, tile entities, etc.
-     * And it's a full chunk
-     */
-    POPULATE_FULL = "POPULATE_FULL",
-    /**
-     * When the chunk is being populated with blocks, tile entities, etc.
-     * And it's a partial chunk
-     */
-    POPULATE_PARTIAL = "POPULATE_PARTIAL"
-}
-/**
- * @author Brady
- * @since 8/2/2018
- */
-declare class ChunkEvent {
-    static readonly Type: typeof ChunkEventType;
-    /** The state of the event */
-    private readonly state;
-    /** The type of chunk event that occurred */
-    private readonly type;
-    /** The Chunk X position. */
-    private readonly x;
-    /** The Chunk Z position. */
-    private readonly z;
-    constructor(state: EventState, type: ChunkEventType, x: number, z: number);
-    getState(): EventState;
-    getType(): ChunkEventType;
-    getX(): number;
-    getZ(): number;
-    /** @return {@code true} if the event was fired after a chunk population */
-    isPostPopulate(): boolean;
-    static isPopulate(type: ChunkEventType): boolean;
-}
-declare namespace ChunkEvent {
-    type Type = ChunkEventType;
-}
+import { EventEmitter } from 'node:events';
+import { Bot, Plugin } from 'mineflayer';
 
 declare class DirectionAxis {
     static readonly X: DirectionAxis;
@@ -239,15 +96,328 @@ declare class BlockPos {
 }
 
 /**
- * @author Brady
+ * A better BlockPos that has fewer hash collisions (and slightly more performant offsets)
+ *
+ * Is it really faster to subclass BlockPos and calculate a hash in the constructor like this, taking everything into account?
+ * Yes. 20% faster actually. It's called BETTER BlockPos for a reason.
  */
-declare class Pair<A, B> {
-    private readonly a;
-    private readonly b;
-    constructor(a: A, b: B);
-    first(): A;
-    second(): B;
-    equals(o: unknown): boolean;
+declare class BetterBlockPos extends BlockPos {
+    static readonly ORIGIN: BetterBlockPos;
+    constructor(x: number, y: number, z: number);
+    constructor(pos: BlockPos);
+    /**
+     * Like constructor but returns null if pos is null, good if you just need to possibly censor coordinates
+     */
+    static from(pos: BlockPos | null): BetterBlockPos | null;
+    static longHash(pos: BetterBlockPos): bigint;
+    static longHash(x: number, y: number, z: number): bigint;
+    private static longHashRaw;
+    equals(o: BlockPos): boolean;
+    above(n?: number): BetterBlockPos;
+    below(n?: number): BetterBlockPos;
+    relative(dir: Direction, dist?: number): BetterBlockPos;
+    north(n?: number): BetterBlockPos;
+    south(n?: number): BetterBlockPos;
+    east(n?: number): BetterBlockPos;
+    west(n?: number): BetterBlockPos;
+    distanceSq(to: BetterBlockPos): number;
+    distanceTo(to: BetterBlockPos): number;
+    toString(): string;
+    static serializeToLong(x: number, y: number, z: number): bigint;
+    static deserializeFromLong(serialized: bigint): BetterBlockPos;
+}
+
+/**
+ * @author Brady
+ * @since 9/25/2018
+ */
+declare class Rotation {
+    /** The yaw angle of this Rotation */
+    private readonly yaw;
+    /** The pitch angle of this Rotation */
+    private readonly pitch;
+    constructor(yaw: number, pitch: number);
+    /**
+     * @return The yaw of this rotation
+     */
+    getYaw(): number;
+    /**
+     * @return The pitch of this rotation
+     */
+    getPitch(): number;
+    /**
+     * Adds the yaw/pitch of the specified rotations to this
+     * rotation's yaw/pitch, and returns the result.
+     */
+    add(other: Rotation): Rotation;
+    /**
+     * Subtracts the yaw/pitch of the specified rotations from this
+     * rotation's yaw/pitch, and returns the result.
+     */
+    subtract(other: Rotation): Rotation;
+    /**
+     * @return A copy of this rotation with the pitch clamped
+     */
+    clamp(): Rotation;
+    /**
+     * @return A copy of this rotation with the yaw normalized
+     */
+    normalize(): Rotation;
+    /**
+     * @return A copy of this rotation with the pitch clamped and the yaw normalized
+     */
+    normalizeAndClamp(): Rotation;
+    withYaw(yaw: number): Rotation;
+    withPitch(pitch: number): Rotation;
+    /**
+     * Is really close to
+     *
+     * @param other another rotation
+     * @return are they really close
+     */
+    isReallyCloseTo(other: Rotation): boolean;
+    yawIsReallyClose(other: Rotation): boolean;
+    equals(o: Rotation): boolean;
+    /**
+     * Clamps the specified pitch value between -90 and 90.
+     *
+     * @param pitch The input pitch
+     * @return The clamped pitch
+     */
+    static clampPitch(pitch: number): number;
+    /**
+     * Normalizes the specified yaw value between -180 and 180.
+     *
+     * @param yaw The input yaw
+     * @return The normalized yaw
+     */
+    static normalizeYaw(yaw: number): number;
+    /**
+     * Gets the distance between a starting yaw and an offset yaw.
+     * Distance can be negative if the offset yaw is behind of the starting yaw.
+     *
+     * @param yaw The initial yaw
+     * @param offsetYaw The offset yaw
+     * @return The distance between the yaws
+     */
+    static yawDistanceFromOffset(yaw: number, offsetYaw: number): number;
+    toString(): string;
+}
+
+declare class AABB {
+    readonly minX: number;
+    readonly minY: number;
+    readonly minZ: number;
+    readonly maxX: number;
+    readonly maxY: number;
+    readonly maxZ: number;
+    constructor(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number);
+    intersects(other: AABB): boolean;
+    contains(x: number, y: number, z: number): boolean;
+    getCenter(): Vec3;
+    /** Vanilla AABB#inflate(dx, dy, dz) (with Java's one-argument and Vec3 overloads). */
+    inflate(dx: number, dy?: number, dz?: number): AABB;
+    inflate(vec: Vec3): AABB;
+    /** Vanilla AABB#expandTowards: directional swept volume that handles negative motion. */
+    expandTowards(x: number, y: number, z: number): AABB;
+    expandTowards(vec: Vec3): AABB;
+    /** Vanilla AABB#move. */
+    move(x: number, y: number, z: number): AABB;
+    move(vec: Vec3): AABB;
+    /** Value equality matching Java AABB#equals (for SolverContext comparison). */
+    equals(other: AABB): boolean;
+}
+
+interface ItemLike {
+    readonly type: number;
+    readonly name: string;
+    readonly count: number;
+    readonly nbt?: unknown;
+    readonly enchantments?: readonly {
+        name: string;
+        level: number;
+    }[];
+    isEmpty(): boolean;
+    /** Damage taken (vanilla ItemStack#getDamageValue); 0 when the item has no durability. */
+    getDamageValue?(): number;
+    /** Max durability (vanilla ItemStack#getMaxDamage); 0 when the item has no durability. */
+    getMaxDamage?(): number;
+    /**
+     * Vanilla ItemStack#get(DataComponents): component data by name (e.g. 'fireworks').
+     * Adapters over 1.21.4 component-based item stacks expose the parsed component data;
+     * items that do not have the component return undefined.
+     */
+    getComponent?(name: string): unknown;
+}
+interface InventoryLike {
+    readonly items: readonly ItemLike[];
+    selected: number;
+    readonly offhand: readonly ItemLike[];
+    getItem(slot: number): ItemLike;
+}
+type EquipmentSlot = 'mainhand' | 'offhand' | 'feet' | 'legs' | 'chest' | 'head';
+interface FoodDataLike {
+    getFoodLevel(): number;
+}
+interface AbilitiesLike {
+    flying: boolean;
+    mayfly?: boolean;
+    instabuild?: boolean;
+}
+interface EffectInstanceLike {
+    getAmplifier(): number;
+}
+/**
+ * Effect identifiers are the mineflayer/minecraft-data effect names
+ * (e.g. 'haste', 'mining_fatigue', 'jump_boost', 'slow_falling', 'levitation',
+ * 'dolphins_grace', 'conduit_power'), matching the MobEffects constants used
+ * upstream.
+ */
+interface PlayerLike {
+    /** Vanilla Entity#getId; used to match attached firework rockets. */
+    getId?(): number;
+    position(): Vec3;
+    getX(): number;
+    getY(): number;
+    getZ(): number;
+    getDeltaMovement(): Vec3;
+    onGround(): boolean;
+    isInWater(): boolean;
+    isInLava(): boolean;
+    isSwimming(): boolean;
+    isUnderWater(): boolean;
+    isFallFlying(): boolean;
+    isCrouching(): boolean;
+    isSprinting(): boolean;
+    setSprinting(sprinting: boolean): void;
+    getYRot(): number;
+    getXRot(): number;
+    /** Vanilla LivingEntity#getYHeadRot; adapters without separate head yaw fall back to getYRot. */
+    getYHeadRot?(): number;
+    setYRot(yRot: number): void;
+    setXRot(xRot: number): void;
+    yRotO: number;
+    xRotO: number;
+    getEyeHeight(pose?: string): number;
+    getEyePosition(partialTicks?: number): Vec3;
+    getFoodData(): FoodDataLike;
+    getAirSupply(): number;
+    getMaxAirSupply(): number;
+    getAbilities(): AbilitiesLike;
+    getInventory(): InventoryLike;
+    onClimbable(): boolean;
+    isInWall(): boolean;
+    getBoundingBox(): AABB;
+    getFluidHeight(fluid: string): number;
+    horizontalCollision: boolean;
+    /** Vanilla LivingEntity#verticalCollision (optional for fakes). */
+    verticalCollision?: boolean;
+    blockPosition(): BlockPos;
+    getBlockX(): number;
+    getBlockY(): number;
+    getBlockZ(): number;
+    hasEffect(effect: string): boolean;
+    getEffect(effect: string): EffectInstanceLike | null;
+    getAttributeValue(attribute: string): number;
+    /** Vanilla LocalPlayer#getSpeed: MOVEMENT_SPEED attribute value, including the sprinting boost. */
+    getSpeed(): number;
+    getItemInHand(): ItemLike;
+    /** Upstream LocalPlayer#getItemBySlot(EquipmentSlot); adapters supply armor/offhand equipment. */
+    getItemBySlot?(slot: EquipmentSlot): ItemLike | null;
+    isHandsBusy(): boolean;
+    swing(): void;
+    isCreative(): boolean;
+    inventoryMenu: {
+        containerId: number;
+    };
+    containerMenu: {
+        containerId: number;
+    };
+    /** Entity#getId, used to compare the player entity against world entities. */
+    getId?(): number;
+    isAlive?(): boolean;
+    isSpectator?(): boolean;
+}
+
+interface EntityLike {
+    readonly position: Vec3;
+    getX(): number;
+    getY(): number;
+    getZ(): number;
+    blockPosition(): BlockPos;
+    getEyePosition(partialTicks?: number): Vec3;
+    getEyeHeight(pose?: string): number;
+    getBoundingBox(): AABB;
+    getName(): string;
+    /**
+     * Optional adapter classification adapting `entity instanceof net.minecraft.world.entity.Mob`
+     * (hostile and passive mobs; excludes players, items, projectiles, vehicles and immobile
+     * entities). Mineflayer adapters map the minecraft-data entity category/type here; return
+     * undefined when the adapter cannot classify the entity so callers can fall back to names.
+     */
+    isMob?(): boolean | undefined;
+    /**
+     * Optional adapter hook adapting EnderMan#isCreepy() (mineflayer stores the 1.21.4 `creepy`
+     * metadata entry at index 17). undefined when the adapter has no metadata for the entity.
+     */
+    isCreepy?(): boolean | undefined;
+    /** Registry id of this entity's type (vanilla EntityType key), e.g. "minecraft:zombie". */
+    getType?(): string;
+    /** Adapter category (mineflayer entity.kind, e.g. "Hostile mobs"); optional. */
+    getCategory?(): string | undefined;
+    /** Mirrors `entity instanceof LivingEntity` (players and mobs). */
+    isLiving?(): boolean;
+    isSneaking?(): boolean;
+    getWidth?(): number;
+    getHeight?(): number;
+    /** Entity#isAlive; adapters supply it, minimal test doubles default to alive. */
+    isAlive?(): boolean;
+    onGround?(): boolean;
+    distanceToSqr?(other: EntityLike | PlayerLike): number;
+    equals?(other: unknown): boolean;
+    getId?(): number;
+    /** ItemEntity#getItem; present on dropped item entities only (null otherwise). */
+    getItem?(): ItemLike | null;
+    isSpectator?(): boolean;
+    /** Vanilla ArmorStand#isMarker() (DATA_CLIENT_FLAGS bit 0x10): marker armor stands do not block building. */
+    isMarker?(): boolean;
+    /** Vanilla Entity#tickCount when the adapter tracks it. */
+    getTickCount?(): number | null;
+    /**
+     * For firework rocket entities: the entity id this rocket is attached to (vanilla
+     * FireworkRocketEntity#getBoostedEntity), or null when not attached.
+     */
+    getAttachedToTargetId?(): number | null;
+}
+
+declare enum HitResultType {
+    MISS = "MISS",
+    BLOCK = "BLOCK",
+    ENTITY = "ENTITY"
+}
+interface HitResult {
+    getType(): HitResultType;
+}
+declare class BlockHitResult implements HitResult {
+    private readonly location;
+    private readonly direction;
+    private readonly blockPos;
+    private readonly inside;
+    private readonly miss;
+    constructor(location: Vec3, direction: Direction, blockPos: BlockPos, inside?: boolean, miss?: boolean);
+    getType(): HitResultType;
+    getLocation(): Vec3;
+    getDirection(): Direction;
+    getBlockPos(): BlockPos;
+    isInside(): boolean;
+    isMiss(): boolean;
+}
+
+interface WorldBorderLike {
+    getMinX(): number;
+    getMaxX(): number;
+    getMinZ(): number;
+    getMaxZ(): number;
 }
 
 /** Java type names as exposed by SettingsUtil.settingTypeToString. */
@@ -351,6 +521,10 @@ declare class Settings {
     readonly jumpPenalty: Setting<number>;
     /** Walking on water uses up hunger really quick, so penalize it */
     readonly walkOnWaterOnePenalty: Setting<number>;
+    /** Additional path cost for any movement that enters, stays in, or leaves a water block.
+  0 preserves upstream behavior. Set it very high (e.g. 1000000) to strongly prefer dry routes while still allowing water when no dry route exists.
+  Values above 500000 are capped to 500000 so one penalized movement stays below the COST_INF sentinel. */
+    readonly waterPathCost: Setting<number>;
     /** Don't allow breaking blocks next to liquids.
   <p>
   Enable if you have mods adding custom fluid physics. */
@@ -1157,6 +1331,319 @@ declare class BlockState {
     toString(): string;
 }
 
+interface ChunkSnapshot {
+    chunkX: number;
+    chunkZ: number;
+    minY: number;
+    height: number;
+    /** index = ((y - minY) * 256) + (z * 16) + x, local x,z in [0,15] */
+    states: Uint16Array;
+}
+interface LoadedChunkSource {
+    readonly minY: number;
+    readonly height: number;
+    /** Block state at world coordinates, or null when the chunk is not loaded / out of range. */
+    getState(x: number, y: number, z: number): BlockState | null;
+    hasChunk(chunkX: number, chunkZ: number): boolean;
+}
+
+interface ClipOptions {
+    block: 'outline' | 'collider' | 'none';
+    fluid: 'none' | 'source' | 'any';
+}
+interface WorldLike extends LoadedChunkSource {
+    getBlockState(pos: BlockPos): BlockState;
+    getMinY(): number;
+    getMaxY(): number;
+    getHeight(): number;
+    /** Upstream Level#getSeaLevel(): actual dimension sea level from the server's level data. */
+    getSeaLevel?(): number;
+    isLoaded(x: number, z: number): boolean;
+    clip(start: Vec3, end: Vec3, options: ClipOptions): HitResult;
+    getWorldBorder?(): WorldBorderLike;
+    /** Upstream Level#dimensionType(); `ultraWarm()` is true in the nether. */
+    dimensionType?(): {
+        ultraWarm(): boolean;
+    };
+    /** Disconnect from the server (used by disconnectOnArrival). */
+    disconnect?(): void;
+    /** Loaded chunk column snapshot (upstream Level#getChunk(ChunkPos)); null when not loaded. */
+    getChunk?(chunkX: number, chunkZ: number): ChunkSnapshot | null;
+}
+
+type GameMode = 'survival' | 'creative' | 'adventure' | 'spectator';
+/** Mirrors Minecraft's ClickType enum's serialized names. */
+type ClickType = 'PICKUP' | 'QUICK_MOVE' | 'SWAP' | 'CLONE' | 'THROW' | 'QUICK_CRAFT' | 'PICKUP_ALL';
+/** Mirrors Minecraft's InteractionResult. */
+type InteractionResult = 'SUCCESS' | 'CONSUME' | 'PASS' | 'FAIL';
+type InteractionHand = 'main_hand' | 'off_hand';
+interface IPlayerController {
+    syncHeldItem(): void;
+    hasBrokenBlock(): boolean;
+    onPlayerDamageBlock(pos: BlockPos, side: Direction): boolean;
+    resetBlockRemoving(): void;
+    windowClick(windowId: number, slotId: number, mouseButton: number, clickType: ClickType, player: PlayerLike): void;
+    getGameType(): GameMode;
+    processRightClickBlock(player: PlayerLike, world: WorldLike, hand: InteractionHand, result: BlockHitResult): InteractionResult;
+    processRightClick(player: PlayerLike, world: WorldLike, hand: InteractionHand): InteractionResult;
+    clickBlock(loc: BlockPos, face: Direction): boolean;
+    setHittingBlock(hittingBlock: boolean): void;
+    setDestroyDelay(delay: number): void;
+    getBlockReachDistance(): number;
+}
+
+interface IBlockTypeAccess {
+    getBlock(x: number, y: number, z: number): BlockState | null;
+    getBlockPos(pos: BlockPos): BlockState | null;
+}
+
+interface ICachedRegion extends IBlockTypeAccess {
+    /** Block coordinates are on a 0..511 scale (regions are 512x512 blocks). */
+    isCached(blockX: number, blockZ: number): boolean;
+    getX(): number;
+    getZ(): number;
+}
+
+interface ICachedWorld {
+    getRegion(regionX: number, regionZ: number): ICachedRegion | null;
+    /** Queue a chunk snapshot for 2-bit packing and storage in this cached world. */
+    queueForPacking(chunk: ChunkSnapshot): void;
+    isCached(blockX: number, blockZ: number): boolean;
+    getLocationsOf(block: string, maximum: number, centerX: number, centerZ: number, maxRegionDistanceSq: number): BlockPos[];
+    reloadAllFromDisk(): void;
+    save(): void;
+}
+
+interface IWaypoint {
+    getName(): string;
+    getTag(): WaypointTag;
+    getCreationTimestamp(): number;
+    getLocation(): BetterBlockPos;
+}
+/**
+ * Tag indicating the source of a waypoint.
+ */
+declare class WaypointTag {
+    static readonly HOME: WaypointTag;
+    static readonly DEATH: WaypointTag;
+    static readonly BED: WaypointTag;
+    static readonly USER: WaypointTag;
+    private static readonly VALUES;
+    readonly name: string;
+    readonly names: readonly string[];
+    private constructor();
+    /** A name that can be passed to getByName to retrieve this tag. */
+    getName(): string;
+    static values(): readonly WaypointTag[];
+    static getByName(name: string): WaypointTag | null;
+    static getAllNames(): string[];
+    toString(): string;
+}
+
+interface IWaypointCollection {
+    addWaypoint(waypoint: IWaypoint): void;
+    removeWaypoint(waypoint: IWaypoint): void;
+    getMostRecentByTag(tag: WaypointTag): IWaypoint | null;
+    getByTag(tag: WaypointTag): Set<IWaypoint>;
+    getAllWaypoints(): Set<IWaypoint>;
+}
+
+interface IWorldData {
+    getCachedWorld(): ICachedWorld;
+    getWaypoints(): IWaypointCollection;
+}
+
+interface ITickableAimProcessor extends IAimProcessor {
+    tick(): void;
+    advance(ticks: number): void;
+    nextRotation(rotation: Rotation): Rotation;
+}
+
+interface IAimProcessor {
+    peekRotation(desired: Rotation): Rotation;
+    fork(): ITickableAimProcessor;
+}
+
+declare abstract class IPlayerContext$1 {
+    abstract player(): PlayerLike;
+    abstract playerController(): IPlayerController;
+    abstract world(): WorldLike;
+    abstract worldData(): IWorldData;
+    abstract objectMouseOver(): HitResult | null;
+    abstract viewerPos(): BetterBlockPos;
+    /** Entities visible to the player (upstream world().entitiesForRendering()). */
+    abstract entities(): Iterable<EntityLike>;
+    /** Optional per-bot settings accessor (upstream uses the static BaritoneAPI settings). */
+    settings?(): Settings;
+    /** Optional adapter hook for Minecraft#getCurrentServer().ip (used by ElytraCommand's 2b2t detection). */
+    currentServerIp?(): string | null;
+    /** Optional aim processor accessor used by RotationUtils (wired to LookBehavior in the adapters). */
+    aimProcessor?(): IAimProcessor;
+    entitiesStream(): Iterable<EntityLike>;
+    playerFeet(): BetterBlockPos;
+    playerFeetAsVec(): Vec3;
+    playerHead(): Vec3;
+    playerMotion(): Vec3;
+    playerRotations(): Rotation;
+    getSelectedBlock(): BlockPos | null;
+    isLookingAt(pos: BlockPos): boolean;
+}
+
+type WorkerName = 'pathWorker' | 'packerWorker' | 'elytraWorker';
+/**
+ * Locate a bundled worker entry (always emitted as ESM `.mjs` next to the
+ * dual CJS/ESM main entry). Works from both build formats.
+ */
+declare function resolveWorkerEntry(name: WorkerName): URL;
+
+/**
+ * @author Brady
+ * @since 8/2/2018
+ */
+declare enum EventState {
+    /** Before the dispatching of what the event is targetting */
+    PRE = "PRE",
+    /** After the dispatching of what the event is targetting */
+    POST = "POST"
+}
+
+declare enum TickType {
+    /**
+     * When guarantees can be made about
+     * the game state and in-game variables.
+     */
+    IN = "IN",
+    /**
+     * No guarantees can be made about the game state.
+     * This probably means we are at the main menu.
+     */
+    OUT = "OUT"
+}
+/**
+ * Called on and after each game tick and dispatched to all Baritone
+ * instances.
+ *
+ * When {@link #state} is {@link EventState#PRE}, the event is being called just prior to when
+ * the current in-game screen is ticked. When {@link #state} is {@link EventState#POST}, the
+ * event is being called at the very end of the tick.
+ */
+declare class TickEvent {
+    static readonly Type: typeof TickType;
+    private static overallTickCount;
+    private readonly state;
+    private readonly type;
+    private readonly count;
+    constructor(state: EventState, type: TickType, count: number);
+    getCount(): number;
+    getType(): TickType;
+    getState(): EventState;
+    static createNextProvider(): (state: EventState, type: TickType) => TickEvent;
+}
+declare namespace TickEvent {
+    type Type = TickType;
+}
+
+/**
+ * @author Brady
+ * @since 8/21/2018
+ */
+declare class PlayerUpdateEvent {
+    /** The state of the event */
+    private readonly state;
+    constructor(state: EventState);
+    /** @return The state of the event */
+    getState(): EventState;
+}
+
+/**
+ * @author Brady
+ * @since 10/11/2018
+ */
+interface ICancellable {
+    /** Cancels this event */
+    cancel(): void;
+    /** @return Whether or not this event has been cancelled */
+    isCancelled(): boolean;
+}
+
+/**
+ * @author Brady
+ * @since 8/1/2018
+ */
+declare class Cancellable implements ICancellable {
+    /** Whether or not this event has been cancelled */
+    private cancelled;
+    cancel(): void;
+    isCancelled(): boolean;
+}
+
+/**
+ * @author Brady
+ * @since 8/1/2018
+ */
+declare class ChatEvent extends Cancellable {
+    /** The message being sent */
+    private readonly message;
+    constructor(message: string);
+    /** @return The message being sent */
+    getMessage(): string;
+}
+
+declare enum ChunkEventType {
+    /** When the chunk is constructed. */
+    LOAD = "LOAD",
+    /** When the chunk is deconstructed. */
+    UNLOAD = "UNLOAD",
+    /**
+     * When the chunk is being populated with blocks, tile entities, etc.
+     * And it's a full chunk
+     */
+    POPULATE_FULL = "POPULATE_FULL",
+    /**
+     * When the chunk is being populated with blocks, tile entities, etc.
+     * And it's a partial chunk
+     */
+    POPULATE_PARTIAL = "POPULATE_PARTIAL"
+}
+/**
+ * @author Brady
+ * @since 8/2/2018
+ */
+declare class ChunkEvent {
+    static readonly Type: typeof ChunkEventType;
+    /** The state of the event */
+    private readonly state;
+    /** The type of chunk event that occurred */
+    private readonly type;
+    /** The Chunk X position. */
+    private readonly x;
+    /** The Chunk Z position. */
+    private readonly z;
+    constructor(state: EventState, type: ChunkEventType, x: number, z: number);
+    getState(): EventState;
+    getType(): ChunkEventType;
+    getX(): number;
+    getZ(): number;
+    /** @return {@code true} if the event was fired after a chunk population */
+    isPostPopulate(): boolean;
+    static isPopulate(type: ChunkEventType): boolean;
+}
+declare namespace ChunkEvent {
+    type Type = ChunkEventType;
+}
+
+/**
+ * @author Brady
+ */
+declare class Pair<A, B> {
+    private readonly a;
+    private readonly b;
+    constructor(a: A, b: B);
+    first(): A;
+    second(): B;
+    equals(o: unknown): boolean;
+}
+
 interface ChunkPosLike {
     readonly x: number;
     readonly z: number;
@@ -1201,83 +1688,6 @@ declare class PacketEvent<T = unknown> {
     getState(): EventState;
     getPacket(): T;
     cast<U>(): U;
-}
-
-/**
- * @author Brady
- * @since 9/25/2018
- */
-declare class Rotation {
-    /** The yaw angle of this Rotation */
-    private readonly yaw;
-    /** The pitch angle of this Rotation */
-    private readonly pitch;
-    constructor(yaw: number, pitch: number);
-    /**
-     * @return The yaw of this rotation
-     */
-    getYaw(): number;
-    /**
-     * @return The pitch of this rotation
-     */
-    getPitch(): number;
-    /**
-     * Adds the yaw/pitch of the specified rotations to this
-     * rotation's yaw/pitch, and returns the result.
-     */
-    add(other: Rotation): Rotation;
-    /**
-     * Subtracts the yaw/pitch of the specified rotations from this
-     * rotation's yaw/pitch, and returns the result.
-     */
-    subtract(other: Rotation): Rotation;
-    /**
-     * @return A copy of this rotation with the pitch clamped
-     */
-    clamp(): Rotation;
-    /**
-     * @return A copy of this rotation with the yaw normalized
-     */
-    normalize(): Rotation;
-    /**
-     * @return A copy of this rotation with the pitch clamped and the yaw normalized
-     */
-    normalizeAndClamp(): Rotation;
-    withYaw(yaw: number): Rotation;
-    withPitch(pitch: number): Rotation;
-    /**
-     * Is really close to
-     *
-     * @param other another rotation
-     * @return are they really close
-     */
-    isReallyCloseTo(other: Rotation): boolean;
-    yawIsReallyClose(other: Rotation): boolean;
-    equals(o: Rotation): boolean;
-    /**
-     * Clamps the specified pitch value between -90 and 90.
-     *
-     * @param pitch The input pitch
-     * @return The clamped pitch
-     */
-    static clampPitch(pitch: number): number;
-    /**
-     * Normalizes the specified yaw value between -180 and 180.
-     *
-     * @param yaw The input yaw
-     * @return The normalized yaw
-     */
-    static normalizeYaw(yaw: number): number;
-    /**
-     * Gets the distance between a starting yaw and an offset yaw.
-     * Distance can be negative if the offset yaw is behind of the starting yaw.
-     *
-     * @param yaw The initial yaw
-     * @param offsetYaw The offset yaw
-     * @return The distance between the yaws
-     */
-    static yawDistanceFromOffset(yaw: number, offsetYaw: number): number;
-    toString(): string;
 }
 
 declare enum RotationMoveEventType {
@@ -1582,6 +1992,7 @@ declare class GoalComposite implements Goal {
     constructor(...goals: Goal[]);
     constructor(goals: Goal[]);
     isInGoal(x: number | BlockPos, y?: number, z?: number): boolean;
+    isInGoalWithWorld(x: number, y: number, z: number, world: WorldLike): boolean;
     heuristic(x: number | BlockPos, y?: number, z?: number): number;
     heuristicAtGoal(): number;
     equals(o: unknown): boolean;
@@ -1708,6 +2119,7 @@ declare class JankyGoalComposite implements Goal {
     readonly fallback: Goal;
     constructor(primary: Goal, fallback: Goal);
     isInGoal(x: number, y: number, z: number): boolean;
+    isInGoalWithWorld(x: number, y: number, z: number, world: WorldLike): boolean;
     heuristic(x: number, y: number, z: number): number;
     heuristicAtGoal(): number;
     equals(o: unknown): boolean;
@@ -1721,6 +2133,45 @@ declare class GoalXZMaintainY extends GoalXZ {
     toJSON(): GoalJSON;
 }
 
+interface GoalPlaceBlockOptions {
+    /** Maximum block distance from the feet (node) to the target block. Default 3. */
+    range?: number;
+    /** Directions from the target to adjacent reference blocks to consider. Default all six. */
+    faces?: Direction[];
+    /** Require line of sight to the placement face. Default true. */
+    LOS?: boolean;
+    /** Optional bound world for direct isInGoal calls; A* / arrival checks pass the world explicitly. */
+    world?: WorldLike;
+}
+declare class GoalPlaceBlock implements Goal, IGoalRenderPos {
+    readonly x: number;
+    readonly y: number;
+    readonly z: number;
+    readonly range: number;
+    readonly rangeSq: number;
+    readonly LOS: boolean;
+    readonly faces: Direction[];
+    private readonly boundWorld;
+    constructor(pos: BlockPos, options?: GoalPlaceBlockOptions);
+    constructor(pos: BlockPos, world: WorldLike, options?: GoalPlaceBlockOptions);
+    constructor(x: number, y: number, z: number, options?: GoalPlaceBlockOptions);
+    getGoalPos(): BlockPos;
+    private withinRange;
+    isInGoal(x: number | BlockPos, y?: number, z?: number): boolean;
+    isInGoalWithWorld(x: number, y: number, z: number, world: WorldLike): boolean;
+    heuristic(x: number | BlockPos, y?: number, z?: number): number;
+    heuristicAtGoal(): number;
+    equals(o: unknown): boolean;
+    toString(): string;
+    toJSON(): GoalJSON;
+}
+
+/** Optional extension for goals whose isInGoal depends on the world (LOS, placement faces...). */
+interface WorldAwareGoal extends Goal {
+    isInGoalWithWorld(x: number, y: number, z: number, world: WorldLike): boolean;
+}
+/** Evaluates a goal against a world when it supports world-aware evaluation. */
+declare function goalIsInGoal(goal: Goal, x: number, y: number, z: number, world?: WorldLike | null): boolean;
 type GoalCodec = (json: GoalJSON) => Goal;
 declare function registerGoalCodec(type: string, fromJSON: GoalCodec): void;
 declare function goalFromJSON(json: GoalJSON): Goal;
@@ -1767,38 +2218,6 @@ interface Goal {
 interface GoalJSON {
     type: string;
     [k: string]: unknown;
-}
-
-/**
- * A better BlockPos that has fewer hash collisions (and slightly more performant offsets)
- *
- * Is it really faster to subclass BlockPos and calculate a hash in the constructor like this, taking everything into account?
- * Yes. 20% faster actually. It's called BETTER BlockPos for a reason.
- */
-declare class BetterBlockPos extends BlockPos {
-    static readonly ORIGIN: BetterBlockPos;
-    constructor(x: number, y: number, z: number);
-    constructor(pos: BlockPos);
-    /**
-     * Like constructor but returns null if pos is null, good if you just need to possibly censor coordinates
-     */
-    static from(pos: BlockPos | null): BetterBlockPos | null;
-    static longHash(pos: BetterBlockPos): bigint;
-    static longHash(x: number, y: number, z: number): bigint;
-    private static longHashRaw;
-    equals(o: BlockPos): boolean;
-    above(n?: number): BetterBlockPos;
-    below(n?: number): BetterBlockPos;
-    relative(dir: Direction, dist?: number): BetterBlockPos;
-    north(n?: number): BetterBlockPos;
-    south(n?: number): BetterBlockPos;
-    east(n?: number): BetterBlockPos;
-    west(n?: number): BetterBlockPos;
-    distanceSq(to: BetterBlockPos): number;
-    distanceTo(to: BetterBlockPos): number;
-    toString(): string;
-    static serializeToLong(x: number, y: number, z: number): bigint;
-    static deserializeFromLong(serialized: bigint): BetterBlockPos;
 }
 
 declare class MovementStatus {
@@ -1861,13 +2280,22 @@ declare enum PathCalculationResultType {
     CANCELLATION = "CANCELLATION",
     EXCEPTION = "EXCEPTION"
 }
+/**
+ * Why a FAILURE result happened:
+ * - exhausted: the search space was exhausted (proven no path under the current world view)
+ * - timeout: the search stopped on its primary/failure timeout without exhausting the graph
+ */
+type PathFailureReason = 'exhausted' | 'timeout';
 declare class PathCalculationResult {
     static readonly Type: typeof PathCalculationResultType;
     private readonly path;
     private readonly type;
-    constructor(type: PathCalculationResultType, path?: IPath | null);
+    private readonly failureReason;
+    constructor(type: PathCalculationResultType, path?: IPath | null, failureReason?: PathFailureReason | null);
     getPath(): IPath | null;
     getType(): PathCalculationResultType;
+    /** Set when getType() === FAILURE; null for other result types. */
+    getFailureReason(): PathFailureReason | null;
 }
 
 interface IPathFinder {
@@ -1903,30 +2331,10 @@ declare abstract class IPathingBehavior extends AbstractGameEventListener implem
      * IBaritone#getPathingBehavior().
      */
     abstract pathStart(): BetterBlockPos;
-}
-
-declare class AABB {
-    readonly minX: number;
-    readonly minY: number;
-    readonly minZ: number;
-    readonly maxX: number;
-    readonly maxY: number;
-    readonly maxZ: number;
-    constructor(minX: number, minY: number, minZ: number, maxX: number, maxY: number, maxZ: number);
-    intersects(other: AABB): boolean;
-    contains(x: number, y: number, z: number): boolean;
-    getCenter(): Vec3;
-    /** Vanilla AABB#inflate(dx, dy, dz) (with Java's one-argument and Vec3 overloads). */
-    inflate(dx: number, dy?: number, dz?: number): AABB;
-    inflate(vec: Vec3): AABB;
-    /** Vanilla AABB#expandTowards: directional swept volume that handles negative motion. */
-    expandTowards(x: number, y: number, z: number): AABB;
-    expandTowards(vec: Vec3): AABB;
-    /** Vanilla AABB#move. */
-    move(x: number, y: number, z: number): AABB;
-    move(vec: Vec3): AABB;
-    /** Value equality matching Java AABB#equals (for SolverContext comparison). */
-    equals(other: AABB): boolean;
+    /** Last failed search reason (proven exhausted vs timeout); null when unavailable/success. */
+    getLastCalcFailureReason(): PathFailureReason | null;
+    /** Whether the latest search tick ended in a retryable timeout. */
+    calcTimedOutLastTick(): boolean;
 }
 
 /**
@@ -2033,17 +2441,6 @@ interface ISelectionManager {
     shift(selection: ISelection, direction: Direction, blocks: number): ISelection | null;
 }
 
-interface ITickableAimProcessor extends IAimProcessor {
-    tick(): void;
-    advance(ticks: number): void;
-    nextRotation(rotation: Rotation): Rotation;
-}
-
-interface IAimProcessor {
-    peekRotation(desired: Rotation): Rotation;
-    fork(): ITickableAimProcessor;
-}
-
 interface ILookBehavior extends IBehavior {
     /**
      * Updates the current target to aim at the specified rotation on the next tick.
@@ -2077,345 +2474,6 @@ interface IInputOverrideHandler extends IBehavior {
     getBlockBreakHelper?(): {
         stopBreakingBlock(): void;
     };
-}
-
-interface ItemLike {
-    readonly type: number;
-    readonly name: string;
-    readonly count: number;
-    readonly nbt?: unknown;
-    readonly enchantments?: readonly {
-        name: string;
-        level: number;
-    }[];
-    isEmpty(): boolean;
-    /** Damage taken (vanilla ItemStack#getDamageValue); 0 when the item has no durability. */
-    getDamageValue?(): number;
-    /** Max durability (vanilla ItemStack#getMaxDamage); 0 when the item has no durability. */
-    getMaxDamage?(): number;
-    /**
-     * Vanilla ItemStack#get(DataComponents): component data by name (e.g. 'fireworks').
-     * Adapters over 1.21.4 component-based item stacks expose the parsed component data;
-     * items that do not have the component return undefined.
-     */
-    getComponent?(name: string): unknown;
-}
-interface InventoryLike {
-    readonly items: readonly ItemLike[];
-    selected: number;
-    readonly offhand: readonly ItemLike[];
-    getItem(slot: number): ItemLike;
-}
-type EquipmentSlot = 'mainhand' | 'offhand' | 'feet' | 'legs' | 'chest' | 'head';
-interface FoodDataLike {
-    getFoodLevel(): number;
-}
-interface AbilitiesLike {
-    flying: boolean;
-    mayfly?: boolean;
-    instabuild?: boolean;
-}
-interface EffectInstanceLike {
-    getAmplifier(): number;
-}
-/**
- * Effect identifiers are the mineflayer/minecraft-data effect names
- * (e.g. 'haste', 'mining_fatigue', 'jump_boost', 'slow_falling', 'levitation',
- * 'dolphins_grace', 'conduit_power'), matching the MobEffects constants used
- * upstream.
- */
-interface PlayerLike {
-    /** Vanilla Entity#getId; used to match attached firework rockets. */
-    getId?(): number;
-    position(): Vec3;
-    getX(): number;
-    getY(): number;
-    getZ(): number;
-    getDeltaMovement(): Vec3;
-    onGround(): boolean;
-    isInWater(): boolean;
-    isInLava(): boolean;
-    isSwimming(): boolean;
-    isUnderWater(): boolean;
-    isFallFlying(): boolean;
-    isCrouching(): boolean;
-    isSprinting(): boolean;
-    setSprinting(sprinting: boolean): void;
-    getYRot(): number;
-    getXRot(): number;
-    /** Vanilla LivingEntity#getYHeadRot; adapters without separate head yaw fall back to getYRot. */
-    getYHeadRot?(): number;
-    setYRot(yRot: number): void;
-    setXRot(xRot: number): void;
-    yRotO: number;
-    xRotO: number;
-    getEyeHeight(pose?: string): number;
-    getEyePosition(partialTicks?: number): Vec3;
-    getFoodData(): FoodDataLike;
-    getAirSupply(): number;
-    getMaxAirSupply(): number;
-    getAbilities(): AbilitiesLike;
-    getInventory(): InventoryLike;
-    onClimbable(): boolean;
-    isInWall(): boolean;
-    getBoundingBox(): AABB;
-    getFluidHeight(fluid: string): number;
-    horizontalCollision: boolean;
-    /** Vanilla LivingEntity#verticalCollision (optional for fakes). */
-    verticalCollision?: boolean;
-    blockPosition(): BlockPos;
-    getBlockX(): number;
-    getBlockY(): number;
-    getBlockZ(): number;
-    hasEffect(effect: string): boolean;
-    getEffect(effect: string): EffectInstanceLike | null;
-    getAttributeValue(attribute: string): number;
-    /** Vanilla LocalPlayer#getSpeed: MOVEMENT_SPEED attribute value, including the sprinting boost. */
-    getSpeed(): number;
-    getItemInHand(): ItemLike;
-    /** Upstream LocalPlayer#getItemBySlot(EquipmentSlot); adapters supply armor/offhand equipment. */
-    getItemBySlot?(slot: EquipmentSlot): ItemLike | null;
-    isHandsBusy(): boolean;
-    swing(): void;
-    isCreative(): boolean;
-    inventoryMenu: {
-        containerId: number;
-    };
-    containerMenu: {
-        containerId: number;
-    };
-    /** Entity#getId, used to compare the player entity against world entities. */
-    getId?(): number;
-    isAlive?(): boolean;
-    isSpectator?(): boolean;
-}
-
-interface EntityLike {
-    readonly position: Vec3;
-    getX(): number;
-    getY(): number;
-    getZ(): number;
-    blockPosition(): BlockPos;
-    getEyePosition(partialTicks?: number): Vec3;
-    getEyeHeight(pose?: string): number;
-    getBoundingBox(): AABB;
-    getName(): string;
-    /**
-     * Optional adapter classification adapting `entity instanceof net.minecraft.world.entity.Mob`
-     * (hostile and passive mobs; excludes players, items, projectiles, vehicles and immobile
-     * entities). Mineflayer adapters map the minecraft-data entity category/type here; return
-     * undefined when the adapter cannot classify the entity so callers can fall back to names.
-     */
-    isMob?(): boolean | undefined;
-    /**
-     * Optional adapter hook adapting EnderMan#isCreepy() (mineflayer stores the 1.21.4 `creepy`
-     * metadata entry at index 17). undefined when the adapter has no metadata for the entity.
-     */
-    isCreepy?(): boolean | undefined;
-    /** Registry id of this entity's type (vanilla EntityType key), e.g. "minecraft:zombie". */
-    getType?(): string;
-    /** Adapter category (mineflayer entity.kind, e.g. "Hostile mobs"); optional. */
-    getCategory?(): string | undefined;
-    /** Mirrors `entity instanceof LivingEntity` (players and mobs). */
-    isLiving?(): boolean;
-    isSneaking?(): boolean;
-    getWidth?(): number;
-    getHeight?(): number;
-    /** Entity#isAlive; adapters supply it, minimal test doubles default to alive. */
-    isAlive?(): boolean;
-    onGround?(): boolean;
-    distanceToSqr?(other: EntityLike | PlayerLike): number;
-    equals?(other: unknown): boolean;
-    getId?(): number;
-    /** ItemEntity#getItem; present on dropped item entities only (null otherwise). */
-    getItem?(): ItemLike | null;
-    isSpectator?(): boolean;
-    /** Vanilla ArmorStand#isMarker() (DATA_CLIENT_FLAGS bit 0x10): marker armor stands do not block building. */
-    isMarker?(): boolean;
-    /** Vanilla Entity#tickCount when the adapter tracks it. */
-    getTickCount?(): number | null;
-    /**
-     * For firework rocket entities: the entity id this rocket is attached to (vanilla
-     * FireworkRocketEntity#getBoostedEntity), or null when not attached.
-     */
-    getAttachedToTargetId?(): number | null;
-}
-
-declare enum HitResultType {
-    MISS = "MISS",
-    BLOCK = "BLOCK",
-    ENTITY = "ENTITY"
-}
-interface HitResult {
-    getType(): HitResultType;
-}
-declare class BlockHitResult implements HitResult {
-    private readonly location;
-    private readonly direction;
-    private readonly blockPos;
-    private readonly inside;
-    private readonly miss;
-    constructor(location: Vec3, direction: Direction, blockPos: BlockPos, inside?: boolean, miss?: boolean);
-    getType(): HitResultType;
-    getLocation(): Vec3;
-    getDirection(): Direction;
-    getBlockPos(): BlockPos;
-    isInside(): boolean;
-    isMiss(): boolean;
-}
-
-interface WorldBorderLike {
-    getMinX(): number;
-    getMaxX(): number;
-    getMinZ(): number;
-    getMaxZ(): number;
-}
-
-interface ChunkSnapshot {
-    chunkX: number;
-    chunkZ: number;
-    minY: number;
-    height: number;
-    /** index = ((y - minY) * 256) + (z * 16) + x, local x,z in [0,15] */
-    states: Uint16Array;
-}
-interface LoadedChunkSource {
-    readonly minY: number;
-    readonly height: number;
-    /** Block state at world coordinates, or null when the chunk is not loaded / out of range. */
-    getState(x: number, y: number, z: number): BlockState | null;
-    hasChunk(chunkX: number, chunkZ: number): boolean;
-}
-
-interface ClipOptions {
-    block: 'outline' | 'collider' | 'none';
-    fluid: 'none' | 'source' | 'any';
-}
-interface WorldLike extends LoadedChunkSource {
-    getBlockState(pos: BlockPos): BlockState;
-    getMinY(): number;
-    getMaxY(): number;
-    getHeight(): number;
-    /** Upstream Level#getSeaLevel(): actual dimension sea level from the server's level data. */
-    getSeaLevel?(): number;
-    isLoaded(x: number, z: number): boolean;
-    clip(start: Vec3, end: Vec3, options: ClipOptions): HitResult;
-    getWorldBorder?(): WorldBorderLike;
-    /** Upstream Level#dimensionType(); `ultraWarm()` is true in the nether. */
-    dimensionType?(): {
-        ultraWarm(): boolean;
-    };
-    /** Disconnect from the server (used by disconnectOnArrival). */
-    disconnect?(): void;
-    /** Loaded chunk column snapshot (upstream Level#getChunk(ChunkPos)); null when not loaded. */
-    getChunk?(chunkX: number, chunkZ: number): ChunkSnapshot | null;
-}
-
-type GameMode = 'survival' | 'creative' | 'adventure' | 'spectator';
-/** Mirrors Minecraft's ClickType enum's serialized names. */
-type ClickType = 'PICKUP' | 'QUICK_MOVE' | 'SWAP' | 'CLONE' | 'THROW' | 'QUICK_CRAFT' | 'PICKUP_ALL';
-/** Mirrors Minecraft's InteractionResult. */
-type InteractionResult = 'SUCCESS' | 'CONSUME' | 'PASS' | 'FAIL';
-type InteractionHand = 'main_hand' | 'off_hand';
-interface IPlayerController {
-    syncHeldItem(): void;
-    hasBrokenBlock(): boolean;
-    onPlayerDamageBlock(pos: BlockPos, side: Direction): boolean;
-    resetBlockRemoving(): void;
-    windowClick(windowId: number, slotId: number, mouseButton: number, clickType: ClickType, player: PlayerLike): void;
-    getGameType(): GameMode;
-    processRightClickBlock(player: PlayerLike, world: WorldLike, hand: InteractionHand, result: BlockHitResult): InteractionResult;
-    processRightClick(player: PlayerLike, world: WorldLike, hand: InteractionHand): InteractionResult;
-    clickBlock(loc: BlockPos, face: Direction): boolean;
-    setHittingBlock(hittingBlock: boolean): void;
-    setDestroyDelay(delay: number): void;
-    getBlockReachDistance(): number;
-}
-
-interface IBlockTypeAccess {
-    getBlock(x: number, y: number, z: number): BlockState | null;
-    getBlockPos(pos: BlockPos): BlockState | null;
-}
-
-interface ICachedRegion extends IBlockTypeAccess {
-    /** Block coordinates are on a 0..511 scale (regions are 512x512 blocks). */
-    isCached(blockX: number, blockZ: number): boolean;
-    getX(): number;
-    getZ(): number;
-}
-
-interface ICachedWorld {
-    getRegion(regionX: number, regionZ: number): ICachedRegion | null;
-    /** Queue a chunk snapshot for 2-bit packing and storage in this cached world. */
-    queueForPacking(chunk: ChunkSnapshot): void;
-    isCached(blockX: number, blockZ: number): boolean;
-    getLocationsOf(block: string, maximum: number, centerX: number, centerZ: number, maxRegionDistanceSq: number): BlockPos[];
-    reloadAllFromDisk(): void;
-    save(): void;
-}
-
-interface IWaypoint {
-    getName(): string;
-    getTag(): WaypointTag;
-    getCreationTimestamp(): number;
-    getLocation(): BetterBlockPos;
-}
-/**
- * Tag indicating the source of a waypoint.
- */
-declare class WaypointTag {
-    static readonly HOME: WaypointTag;
-    static readonly DEATH: WaypointTag;
-    static readonly BED: WaypointTag;
-    static readonly USER: WaypointTag;
-    private static readonly VALUES;
-    readonly name: string;
-    readonly names: readonly string[];
-    private constructor();
-    /** A name that can be passed to getByName to retrieve this tag. */
-    getName(): string;
-    static values(): readonly WaypointTag[];
-    static getByName(name: string): WaypointTag | null;
-    static getAllNames(): string[];
-    toString(): string;
-}
-
-interface IWaypointCollection {
-    addWaypoint(waypoint: IWaypoint): void;
-    removeWaypoint(waypoint: IWaypoint): void;
-    getMostRecentByTag(tag: WaypointTag): IWaypoint | null;
-    getByTag(tag: WaypointTag): Set<IWaypoint>;
-    getAllWaypoints(): Set<IWaypoint>;
-}
-
-interface IWorldData {
-    getCachedWorld(): ICachedWorld;
-    getWaypoints(): IWaypointCollection;
-}
-
-declare abstract class IPlayerContext {
-    abstract player(): PlayerLike;
-    abstract playerController(): IPlayerController;
-    abstract world(): WorldLike;
-    abstract worldData(): IWorldData;
-    abstract objectMouseOver(): HitResult | null;
-    abstract viewerPos(): BetterBlockPos;
-    /** Entities visible to the player (upstream world().entitiesForRendering()). */
-    abstract entities(): Iterable<EntityLike>;
-    /** Optional per-bot settings accessor (upstream uses the static BaritoneAPI settings). */
-    settings?(): Settings;
-    /** Optional adapter hook for Minecraft#getCurrentServer().ip (used by ElytraCommand's 2b2t detection). */
-    currentServerIp?(): string | null;
-    /** Optional aim processor accessor used by RotationUtils (wired to LookBehavior in the adapters). */
-    aimProcessor?(): IAimProcessor;
-    entitiesStream(): Iterable<EntityLike>;
-    playerFeet(): BetterBlockPos;
-    playerFeetAsVec(): Vec3;
-    playerHead(): Vec3;
-    playerMotion(): Vec3;
-    playerRotations(): Rotation;
-    getSelectedBlock(): BlockPos | null;
-    isLookingAt(pos: BlockPos): boolean;
 }
 
 interface IWorldProvider {
@@ -2768,7 +2826,7 @@ interface IBaritoneCommandHost extends IBaritone {
     getGameDirectory?(): string | undefined;
     /** Phase 2 hook: upstream BaritoneAPI.getProvider().getWorldScanner() used by `path` and `mine`. */
     getWorldScanner?(): {
-        repack(ctx: IPlayerContext): number;
+        repack(ctx: IPlayerContext$1): number;
     } | undefined;
 }
 
@@ -2930,8 +2988,8 @@ declare class BlockStateInterface {
     isLoaded(x: number, z: number): boolean;
     private getRegion;
     /** Fresh interface over the player's current world (upstream `new BlockStateInterface(ctx)`). */
-    static get(ctx: IPlayerContext, pos: BlockPos): BlockState;
-    static getBlock(ctx: IPlayerContext, pos: BlockPos): BlockDef;
+    static get(ctx: IPlayerContext$1, pos: BlockPos): BlockState;
+    static getBlock(ctx: IPlayerContext$1, pos: BlockPos): BlockDef;
 }
 
 interface IElytraProcess extends IBaritoneProcess {
@@ -2965,7 +3023,7 @@ interface IElytraProcess extends IBaritoneProcess {
  */
 declare class Behavior extends AbstractGameEventListener implements IBehavior {
     readonly baritone: IBaritone;
-    readonly ctx: IPlayerContext;
+    readonly ctx: IPlayerContext$1;
     constructor(baritone: IBaritone);
 }
 
@@ -2986,462 +3044,23 @@ declare class InventoryBehavior extends Behavior {
     throwawayWithInventory(select: boolean, desired: (stack: ItemLike) => boolean, allowInventory: boolean): boolean;
 }
 
-interface IBaritone {
-    getPathingBehavior(): IPathingBehavior;
-    getLookBehavior(): ILookBehavior;
-    getCustomGoalProcess(): ICustomGoalProcess;
-    getWorldProvider(): IWorldProvider;
-    getPathingControlManager(): IPathingControlManager;
-    getInputOverrideHandler(): IInputOverrideHandler;
-    getPlayerContext(): IPlayerContext;
-    getGameEventHandler(): IEventBus;
-    getCommandManager(): ICommandManager;
-    /** Main-thread BlockStateInterface refreshed at TickEvent IN (upstream Baritone#bsi). */
-    bsi: BlockStateInterface | null;
-    /** Per-bot settings (upstream's static Baritone.settings()). */
-    settings(): Settings;
-    /** Logging hooks replacing upstream Helper's static chat/console logging. */
-    logDirect(message: string): void;
-    logNotification(message: string, error?: boolean): void;
-    logDebug(message: string): void;
-    /**
-     * InventoryBehavior for this bot (wired by the concrete Baritone; optional so minimal test
-     * doubles without inventory behavior still satisfy IBaritone). Callers fail loudly when absent.
-     */
-    getInventoryBehavior?(): InventoryBehavior;
-    /** The selection manager for this Baritone instance. */
-    getSelectionManager(): ISelectionManager;
-    getGetToBlockProcess(): IGetToBlockProcess;
-    /** Mine process (Phase 2). */
-    getMineProcess(): IMineProcess;
-    getFollowProcess(): IFollowProcess;
-    getFarmProcess(): IFarmProcess;
-    getExploreProcess(): IExploreProcess;
-    getElytraProcess(): IElytraProcess;
-    /** Concrete Baritone exposes this like upstream (InventoryBehavior's stationary-move hook). */
-    getInventoryPauserProcess?(): {
-        stationaryForInventoryMove(): boolean;
-    };
-    /**
-     * BuilderProcess (Phase 3B). Optional until T18/core Baritone wires the process; once wired
-     * there, the implementation should implement this method and the optional marker can be
-     * removed.
-     */
-    getBuilderProcess(): IBuilderProcess;
-}
-
-/**
- * @author Brady
- * @since 7/31/2018
- */
-declare class GameEventHandler implements IEventBus {
-    private readonly baritone;
-    private readonly listeners;
-    constructor(baritone: IBaritone);
-    onTick(event: TickEvent): void;
-    onPostTick(event: TickEvent): void;
-    onPlayerUpdate(event: PlayerUpdateEvent): void;
-    onSendChatMessage(event: ChatEvent): void;
-    /**
-     * @param chunkSnapshot pre-captured snapshot for post-populate/unload events, so the
-     *   mineflayer chunk adapter can capture the column once and share it with the path worker.
-     *   When omitted the world is read directly (upstream world.getChunk).
-     */
-    onChunkEvent(event: ChunkEvent, chunkSnapshot?: ChunkSnapshot | null): void;
-    onBlockChange(event: BlockChangeEvent): void;
-    onWorldEvent(event: WorldEvent): void;
-    onSendPacket(event: PacketEvent): void;
-    onReceivePacket(event: PacketEvent): void;
-    onPlayerRotationMove(event: RotationMoveEvent): void;
-    onPlayerSprintState(event: SprintStateEvent): void;
-    onBlockInteract(event: BlockInteractEvent): void;
-    onPlayerDeath(): void;
-    onPathEvent(event: PathEvent): void;
-    registerEventListener(listener: IGameEventListener): void;
-    private dispatch;
-}
-
-declare const TargetMode: {
-    /**
-     * Rotation will be set client-side and is visual to the player
-     */
-    readonly CLIENT: "CLIENT";
-    /**
-     * Rotation will be set server-side and is silent to the player
-     */
-    readonly SERVER: "SERVER";
-    /**
-     * Rotation will remain unaffected on both the client and server
-     */
-    readonly NONE: "NONE";
-};
-type TargetMode = typeof TargetMode[keyof typeof TargetMode];
-declare class Target {
-    readonly rotation: Rotation;
-    readonly mode: TargetMode;
-    constructor(rotation: Rotation, mode: TargetMode);
-    static resolve(ctx: IPlayerContext, blockInteract: boolean, settings: Settings): TargetMode;
-}
-/**
- * Implementation of Xoroshiro256++, extended to produce double-precision floating point numbers,
- * and allow copies to be spawned via fork(), which start from the same state as the source object.
- *
- * @author Brady
- */
-declare class ForkableRandom {
-    private static readonly DOUBLE_UNIT;
-    private static readonly MASK64;
-    private static readonly SIGN64;
-    private static i64;
-    private static u64;
-    private static rotl;
-    private readonly s;
-    constructor(seedIn?: bigint | number);
-    private static fromState;
-    nextDouble(): number;
-    next(): bigint;
-    fork(): ForkableRandom;
-}
-declare abstract class AbstractAimProcessor implements ITickableAimProcessor {
-    protected readonly ctx: IPlayerContext;
-    protected readonly settingsProvider: () => Settings;
-    protected readonly rand: ForkableRandom;
-    protected randomYawOffset: number;
-    protected randomPitchOffset: number;
-    protected constructor(ctx: IPlayerContext, settingsProvider: () => Settings, rand: ForkableRandom, randomYawOffset: number, randomPitchOffset: number);
-    peekRotation(rotation: Rotation): Rotation;
-    tick(): void;
-    advance(ticks: number): void;
-    nextRotation(rotation: Rotation): Rotation;
-    fork(): ITickableAimProcessor;
-    protected abstract getPrevRotation(): Rotation;
-    /**
-     * Nudges the player's pitch to a regular level. (Between -20 and 10, increments are by 1)
-     */
-    private nudgeToLevel;
-    private calculateMouseMove;
-    private angleToMouse;
-    private mouseToAngle;
-    private sensitivity;
-}
-declare class AimProcessor extends AbstractAimProcessor {
-    constructor(ctx: IPlayerContext, settingsProvider?: () => Settings);
-    protected getPrevRotation(): Rotation;
-}
-/**
- * Entity-rotation sink implemented by the mineflayer physics extension. Keeps LookBehavior
- * independent from mineflayer while allowing force-sent rotations and the single-channel restore.
- */
-interface LookEntityOutput {
-    /** Set the entity rotation that will go out with this tick's packet (bypassing mineflayer's yaw clamp). */
-    setEntityRotation(yaw: number, pitch: number): void;
-    /** Set the entity rotation after the packet was sent (SERVER restore / smoothLook write-back). */
-    setEntityRotationDirect(yaw: number, pitch: number): void;
-    /** Rotation used to steer the next physics simulation (equivalent to RotationMoveEvent). */
-    setMovementTarget(rotation: Rotation | null): void;
-}
-interface LookBaritoneLike {
-    getPlayerContext(): IPlayerContext;
-    settings(): Settings;
-}
-declare class LookBehavior extends AbstractGameEventListener implements ILookBehavior {
-    readonly baritone: LookBaritoneLike;
-    readonly ctx: IPlayerContext;
-    /**
-     * The current look target, may be null.
-     */
-    private target;
-    /**
-     * The rotation known to the server. Returned by getEffectiveRotation() for use in IPlayerContext.
-     */
-    private serverRotation;
-    /**
-     * The last player rotation. Used to restore the player's angle when using free look.
-     */
-    private prevRotation;
-    private readonly processor;
-    private readonly smoothYawBuffer;
-    private readonly smoothPitchBuffer;
-    private output;
-    constructor(baritone: LookBaritoneLike);
-    /** Wire the mineflayer physics extension so rotations bypass mineflayer's clamp and steer physics. */
-    attachPhysicsExtension(output: LookEntityOutput | null): void;
-    updateTarget(rotation: Rotation, blockInteract: boolean): void;
-    getAimProcessor(): AimProcessor;
-    getTarget(): Target | null;
-    onTick(event: TickEvent): void;
-    onPlayerUpdate(event: PlayerUpdateEvent): void;
-    onSendPacket(event: PacketEvent): void;
-    onWorldEvent(_event: WorldEvent): void;
-    pig(): void;
-    getEffectiveRotation(): Rotation | null;
-    onPlayerRotationMove(event: RotationMoveEvent): void;
-    private setEntityRotation;
-    private setEntityRotationDirect;
-}
-
-type ToolSetPlayer = Pick<PlayerLike, 'getInventory' | 'hasEffect' | 'getEffect'>;
-type ToolSetSettings = Pick<Settings, 'considerPotionEffects' | 'autoTool' | 'useSwordToMine' | 'itemSaver' | 'itemSaverThreshold' | 'blocksToAvoidBreaking' | 'avoidBreakingMultiplier'>;
-/**
- * A cached list of the best tools on the hotbar for any block
- *
- * @author Avery, Brady, leijurv
- */
-declare class ToolSet {
-    /**
-     * A cache mapping a {@link BlockDef} to how long it will take to break
-     * with this toolset, given the optimum tool is used.
-     */
-    private readonly breakStrengthCache;
-    /**
-     * My buddy leijurv owned me so we have this to not create a new lambda instance.
-     */
-    private readonly backendCalculation;
-    private readonly player;
-    private readonly settings;
-    constructor(player: ToolSetPlayer, settings?: ToolSetSettings);
-    /**
-     * Using the best tool on the hotbar, how fast we can mine this block
-     *
-     * @param state the blockstate to be mined
-     * @return the speed of how fast we'll mine it. 1/(time in ticks)
-     */
-    getStrVsBlock(state: BlockState): number;
-    /**
-     * Evaluate the material cost of a possible tool.
-     * If all else is equal, we want to prefer the tool with the lowest material cost.
-     * i.e. we want to prefer a wooden pickaxe over a stone pickaxe, if all else is equal.
-     * @param itemStack a possibly empty ItemStack
-     * @return values from 0 up
-     */
-    getMaterialCost(itemStack: ItemLike): number;
-    hasSilkTouch(stack: ItemLike): boolean;
-    /**
-     * Calculate which tool on the hotbar is best for mining, depending on an override setting,
-     * related to auto tool movement cost, it will either return current selected slot, or the best slot.
-     *
-     * @param b the blockstate to be mined
-     * @return An int containing the index in the tools array that worked best
-     */
-    getBestSlot(b: BlockDef, preferSilkTouch: boolean, pathingCalculation?: boolean): number;
-    private getDamageValue;
-    private getMaxDamage;
-    private shouldSaveItem;
-    /**
-     * Calculate how effectively a block can be destroyed
-     *
-     * @param b the blockstate to be mined
-     * @return A double containing the destruction ticks with the best tool
-     */
-    getBestDestructionTime(b: BlockDef): number;
-    avoidanceMultiplier(b: BlockDef): number;
-    /**
-     * Calculates how long would it take to mine the specified block given the best tool
-     * in this toolset is used. A negative value is returned if the specified block is unbreakable.
-     *
-     * @param item  the item to mine it with
-     * @param state the blockstate to be mined
-     * @return how long it would take in ticks
-     */
-    static calculateSpeedVsBlock(item: ItemLike | null, state: BlockState): number;
-    /**
-     * Calculates any modifier to breaking time based on status effects.
-     *
-     * @return a double to scale block breaking speed.
-     */
-    potionAmplifier(): number;
-}
-
-declare class PrecomputedData {
-    private readonly settings;
-    private readonly flagsCache;
-    private readonly allowWalkOnMagmaBlocks;
-    private readonly allowVines;
-    private readonly assumeWalkOnLava;
-    private readonly allowWalkOnBottomSlab;
-    private readonly blocksToAvoid;
-    private readonly blocksToDisallowBreaking;
-    constructor(settings: Settings);
-    /** Upstream PrecomputedData.forCurrentSettings() with the bot's settings instance. */
-    static forCurrentSettings(settings: Settings): PrecomputedData;
-    private matchesCurrentSettings;
-    private fillData;
-    private flags;
-    canWalkOn(bsi: BlockStateInterface, x: number, y: number, z: number, state: BlockState): boolean;
-    canWalkThrough(bsi: BlockStateInterface, x: number, y: number, z: number, state: BlockState): boolean;
-    fullyPassable(bsi: BlockStateInterface, x: number, y: number, z: number, state: BlockState): boolean;
-    canPlaceAgainst(_bsi: BlockStateInterface, state: BlockState): boolean;
-    neverBreak(_bsi: BlockStateInterface, state: BlockState): boolean;
-}
-
-/**
- * @author Brady
- * @since 8/7/2018
- */
-declare class CalculationContext {
-    static readonly MINING_CACHE_BITS = 16;
-    readonly safeForThreadedUse: boolean;
-    readonly baritone: IBaritone;
-    readonly settings: Settings;
-    readonly world: WorldLike;
-    readonly worldData: IWorldData;
-    readonly bsi: BlockStateInterface;
-    readonly toolSet: ToolSet;
-    readonly hasWaterBucket: boolean;
-    readonly hasThrowaway: boolean;
-    readonly canSprint: boolean;
-    readonly placeBlockCost: number;
-    readonly allowBreak: boolean;
-    readonly allowBreakAnyway: readonly string[];
-    readonly allowParkour: boolean;
-    readonly allowParkourPlace: boolean;
-    readonly allowJumpAtBuildLimit: boolean;
-    readonly allowParkourAscend: boolean;
-    readonly assumeWalkOnWater: boolean;
-    allowFallIntoLava: boolean;
-    readonly frostWalker: number;
-    readonly allowDiagonalDescend: boolean;
-    readonly allowDiagonalAscend: boolean;
-    readonly allowDownward: boolean;
-    minFallHeight: number;
-    maxFallHeightNoWater: number;
-    readonly maxFallHeightBucket: number;
-    readonly waterWalkSpeed: number;
-    readonly breakBlockAdditionalCost: number;
-    backtrackCostFavoringCoefficient: number;
-    jumpPenalty: number;
-    readonly walkOnWaterOnePenalty: number;
-    readonly allowWalkOnMagmaBlocks: boolean;
-    readonly worldBorder: BetterWorldBorder;
-    readonly minY: number;
-    readonly maxY: number;
-    readonly precomputedData: PrecomputedData;
-    miningKeys: BigInt64Array | null;
-    miningKeysFalling: BigInt64Array | null;
-    miningVals: Float64Array | null;
-    miningValsFalling: Float64Array | null;
-    miningOwner: object | null;
-    constructor(baritone: IBaritone, forUseOnAnotherThread?: boolean);
-    private static frostWalkerLevel;
-    private static waterSpeedMultiplier;
-    claimSearchCaches(): void;
-    releaseSearchCaches(): void;
-    getBaritone(): IBaritone;
-    get(x: number, y: number, z: number): BlockState;
-    get(pos: BlockPos): BlockState;
+interface BreakGuardWorld {
+    /** Block state at world coordinates in this guard's view, or null when the chunk is not loaded. */
+    getBlockState(x: number, y: number, z: number): BlockState | null;
     isLoaded(x: number, z: number): boolean;
-    getBlock(x: number, y: number, z: number): BlockDef;
-    costOfPlacingAt(x: number, y: number, z: number, current: BlockState): number;
-    breakCostMultiplierAt(x: number, y: number, z: number, current: BlockState): number;
-    placeBucketCost(): number;
-    isPossiblyProtected(_x: number, _y: number, _z: number): boolean;
 }
-
-/**
- * The in-progress search surface PathingBehavior exposes: upstream AbstractNodeCostSearch on the
- * main thread, WorkerSearch (the path worker adapter) in this port.
- */
-interface InProgressSearch extends IPathFinder {
-    getStart(): BetterBlockPos;
-    cancel(): void;
+interface BreakGuardBlockInfo {
+    readonly name: string;
+    readonly stateId: number;
+    readonly state: BlockState;
 }
 /**
- * Minimal surface PathExecutor needs from PathingBehavior.
+ * Returns true when the block may be broken, false to treat it as protected/unbreakable.
  */
-interface PathingBehaviorLike {
-    readonly baritone: IBaritone;
-    readonly ctx: IPlayerContext;
-    getInProgress(): InProgressSearch | null;
-    secretInternalGetCalculationContext(): CalculationContext;
-}
-/**
- * Behavior to execute a precomputed path
- *
- * @author leijurv
- */
-declare class PathExecutor implements IPathExecutor {
-    private static readonly MAX_MAX_DIST_FROM_PATH;
-    private static readonly MAX_DIST_FROM_PATH;
-    /**
-     * Default value is equal to 10 seconds. It's find to decrease it, but it must be at least 5.5s (110 ticks).
-     * For more information, see issue #102.
-     */
-    private static readonly MAX_TICKS_AWAY;
-    private readonly path;
-    private pathPosition;
-    private ticksAway;
-    private ticksOnCurrent;
-    private currentMovementOriginalCostEstimate;
-    private costEstimateIndex;
-    private isFailed;
-    private recalcBP;
-    private toBreakSet;
-    private toPlaceSet;
-    private toWalkIntoSet;
-    private readonly behavior;
-    private readonly ctx;
-    private sprintNextTick;
-    private flight;
-    constructor(behavior: PathingBehaviorLike, path: IPath);
-    /**
-     * Tick this executor
-     *
-     * @return True if a movement just finished (and the player is therefore in a "stable" state, like,
-     * not sneaking out over lava), false otherwise
-     */
-    onTick(): boolean;
-    private closestPathPos;
-    private shouldPause;
-    private possiblyOffPath;
-    /**
-     * Regardless of current path position, snap to the current player feet if possible
-     *
-     * @return Whether or not it was possible to snap to the current player feet
-     */
-    snipsnapifpossible(): boolean;
-    private shouldSprintNextTick;
-    /**
-     * @return true if we're still in the air and this tick is handled
-     */
-    private fly;
-    private steer;
-    /**
-     * Sprint jump into a low ceiling (1x2 corridors, overhangs, etc.) for a bit of extra speed.
-     * The sprint jump boost applies on the first ticks of the jump, before we bonk our head on the ceiling.
-     * This runs after movement.update() has cleared and reasserted the forced inputs,
-     * so a jump forced here lasts exactly one tick.
-     */
-    private headHitJump;
-    private canStartHeadHitting;
-    private underHeadBonkCeiling;
-    private clearOfCeilingEntrance;
-    private clearOfLedgesAhead;
-    private overrideFall;
-    private static skipNow;
-    private sprintableAscend;
-    private canSprintFromDescendInto;
-    private onChangeInPathPosition;
-    private clearKeys;
-    private cancel;
-    private logDebug;
-    getPosition(): number;
-    trySplice(next: PathExecutor | null): PathExecutor;
-    private cutIfTooLong;
-    getPath(): IPath;
-    failed(): boolean;
-    finished(): boolean;
-    toBreak(): Set<BlockPos>;
-    toPlace(): Set<BlockPos>;
-    toWalkInto(): Set<BlockPos>;
-    isSprinting(): boolean;
-}
-
-declare abstract class PathBase extends IPath {
-    /** Per-bot settings replacing upstream's static BaritoneAPI.getSettings(). */
-    protected abstract settings(): Settings | null;
-    cutoffAtLoadedChunks(bsi0: unknown): IPath;
-    staticCutoff(destination: Goal): IPath;
-}
+type BreakGuard = (pos: BlockPos, blockInfo: BreakGuardBlockInfo, world: BreakGuardWorld) => boolean;
+/** Register (or clear with null) the process/thread-wide break guard. */
+declare function registerBreakGuard(guard: BreakGuard | null): void;
+declare function getRegisteredBreakGuard(): BreakGuard | null;
 
 type DimensionName = 'overworld' | 'nether' | 'end';
 interface DimensionInfo {
@@ -3627,6 +3246,8 @@ interface PathWorkerClientInit {
     createWorker?: (data: PathWorkerInitData) => PathWorkerLike;
     /** Injectable worker factory for the dedicated scan thread (defaults to pathWorker entry). */
     createScanWorker?: (data: PathWorkerInitData) => PathWorkerLike;
+    /** Injectable worker factory for the dedicated read-only preflight thread. */
+    createPreflightWorker?: (data: PathWorkerInitData) => PathWorkerLike;
 }
 interface PathSearchRequest {
     start: {
@@ -3687,7 +3308,28 @@ interface SearchOutcome {
     positions: BlockCoord[] | null;
     steps: PathStepDescriptor[] | null;
     numNodesConsidered: number;
+    /** Present on failure: 'exhausted' (proven no path) vs 'timeout' (search deadline). */
+    failureReason?: PathFailureReason;
+    /** Present on success: final path position satisfies the goal. */
+    reachedGoal?: boolean;
     error?: string;
+}
+interface PathPreflightHandlers {
+    /** Cancels the preflight search; the outcome resolves with status 'canceled'. */
+    signal?: AbortSignal;
+    onProgress?: (progress: SearchProgress) => void;
+}
+interface PathPreflightOutcome {
+    status: 'success' | 'noPath' | 'timeout' | 'canceled' | 'error';
+    positions: BlockCoord[] | null;
+    steps: PathStepDescriptor[] | null;
+    numNodesConsidered: number;
+    /** True only when the search reached the goal (successful result type SUCCESS_TO_GOAL). */
+    reachedGoal: boolean;
+    error?: string;
+}
+interface PreflightWorkerLike {
+    preflight(request: PathSearchRequest, handlers?: PathPreflightHandlers): Promise<PathPreflightOutcome>;
 }
 declare class PathWorkerClient {
     private readonly minY;
@@ -3696,6 +3338,7 @@ declare class PathWorkerClient {
     private readonly workerSetupModule;
     private readonly createWorker;
     private readonly createScanWorker;
+    private readonly createPreflightWorker;
     private worker;
     private scanWorker;
     private scanReady;
@@ -3703,9 +3346,17 @@ declare class PathWorkerClient {
     private readonly scanWaiters;
     /** Live scan-worker messages queued while its initial mirror replay is streaming. */
     private scanMessageQueue;
+    private preflightWorker;
+    private preflightReady;
+    private preflightStarting;
+    private readonly preflightWaiters;
+    private preflightMessageQueue;
+    private activePreflight;
+    private readonly preflightQueue;
     private terminated;
     private nextId;
     private nextScanId;
+    private nextPreflightId;
     private active;
     private readonly pendingScans;
     /** Replay state for the lazily created scan worker (kept in sync with world updates). */
@@ -3722,8 +3373,19 @@ declare class PathWorkerClient {
     private onScanWorkerFailure;
     private settleScanWaiters;
     private failScanWaiters;
+    private streamReplayToMirrorWorker;
     private streamReplayToScanWorker;
     private forwardToScanWorker;
+    private ensurePreflightWorker;
+    private beginPreflightWorker;
+    private onPreflightWorkerFailure;
+    private settlePreflightWaiters;
+    private failPreflightWaiters;
+    private forwardToPreflightWorker;
+    private settlePreflight;
+    private pumpPreflight;
+    private startPreflightTask;
+    private handlePreflightMessage;
     private failActive;
     chunkLoad(snapshot: ChunkSnapshot): void;
     chunkUnload(chunkX: number, chunkZ: number): void;
@@ -3739,10 +3401,516 @@ declare class PathWorkerClient {
      * fed asynchronously in batches; the returned promise waits for its mirror to catch up first.
      */
     scan(request: PathScanRequest): Promise<PathScanOutcome>;
+    /**
+     * Read-only route preflight: runs A* on a dedicated replay worker using the same world mirror
+     * snapshot semantics, without setting a goal, touching the main path search/process/input, or
+     * mutating any current path. Returns success/noPath/timeout/canceled (plus error for engine
+     * failures, never masquerading as noPath). Requests are serialized among themselves; an
+     * AbortSignal cancels its request (queued or running) via the shared cancel flag.
+     */
+    preflight(request: PathSearchRequest, handlers?: PathPreflightHandlers): Promise<PathPreflightOutcome>;
     search(request: PathSearchRequest, handlers?: PathSearchHandlers): Promise<SearchOutcome>;
     /** Cancel the active search by setting its shared flag (no-op when nothing is active). */
     cancel(): void;
     terminate(): Promise<void>;
+}
+
+type PreflightPathResult = PathPreflightOutcome;
+interface PreflightPathOptions {
+    /**
+     * Explicit settings snapshot or Settings instance for this preflight (defaults to the current
+     * baritone settings snapshot). Does not mutate the live Settings.
+     */
+    settings?: Settings | SettingsSnapshot;
+    /** Cancels the preflight; resolves with status 'canceled'. */
+    signal?: AbortSignal;
+    /** Defaults to settings.primaryTimeoutMS. */
+    primaryTimeoutMS?: number;
+    /** Defaults to settings.failureTimeoutMS. */
+    failureTimeoutMS?: number;
+    /** Defaults to PathingBehavior.pathStart() (feet / supporting block). */
+    start?: {
+        x: number;
+        y: number;
+        z: number;
+    };
+    /** Optional previous path for favoring; read-only, does not modify any live path. */
+    previousPath?: ReadonlyArray<{
+        x: number;
+        y: number;
+        z: number;
+    }> | null;
+}
+declare function preflightPath(baritone: IBaritone, goal: Goal, options?: PreflightPathOptions): Promise<PathPreflightOutcome>;
+
+interface IBaritone {
+    getPathingBehavior(): IPathingBehavior;
+    getLookBehavior(): ILookBehavior;
+    getCustomGoalProcess(): ICustomGoalProcess;
+    getWorldProvider(): IWorldProvider;
+    getPathingControlManager(): IPathingControlManager;
+    getInputOverrideHandler(): IInputOverrideHandler;
+    getPlayerContext(): IPlayerContext$1;
+    getGameEventHandler(): IEventBus;
+    getCommandManager(): ICommandManager;
+    /** Main-thread BlockStateInterface refreshed at TickEvent IN (upstream Baritone#bsi). */
+    bsi: BlockStateInterface | null;
+    /** Per-bot settings (upstream's static Baritone.settings()). */
+    settings(): Settings;
+    /** Optional pre-break guard for this instance (falls back to registerBreakGuard on main thread). */
+    getBreakGuard?(): BreakGuard | null;
+    /** Optional read-only route preflight (concrete Baritone exposes this). */
+    preflightPath?(goal: Goal, options?: PreflightPathOptions): Promise<PreflightPathResult>;
+    /** Logging hooks replacing upstream Helper's static chat/console logging. */
+    logDirect(message: string): void;
+    logNotification(message: string, error?: boolean): void;
+    logDebug(message: string): void;
+    /**
+     * InventoryBehavior for this bot (wired by the concrete Baritone; optional so minimal test
+     * doubles without inventory behavior still satisfy IBaritone). Callers fail loudly when absent.
+     */
+    getInventoryBehavior?(): InventoryBehavior;
+    /** The selection manager for this Baritone instance. */
+    getSelectionManager(): ISelectionManager;
+    getGetToBlockProcess(): IGetToBlockProcess;
+    /** Mine process (Phase 2). */
+    getMineProcess(): IMineProcess;
+    getFollowProcess(): IFollowProcess;
+    getFarmProcess(): IFarmProcess;
+    getExploreProcess(): IExploreProcess;
+    getElytraProcess(): IElytraProcess;
+    /** Concrete Baritone exposes this like upstream (InventoryBehavior's stationary-move hook). */
+    getInventoryPauserProcess?(): {
+        stationaryForInventoryMove(): boolean;
+    };
+    /**
+     * BuilderProcess (Phase 3B). Optional until T18/core Baritone wires the process; once wired
+     * there, the implementation should implement this method and the optional marker can be
+     * removed.
+     */
+    getBuilderProcess(): IBuilderProcess;
+}
+
+/**
+ * @author Brady
+ * @since 7/31/2018
+ */
+declare class GameEventHandler implements IEventBus {
+    private readonly baritone;
+    private readonly listeners;
+    constructor(baritone: IBaritone);
+    onTick(event: TickEvent): void;
+    onPostTick(event: TickEvent): void;
+    onPlayerUpdate(event: PlayerUpdateEvent): void;
+    onSendChatMessage(event: ChatEvent): void;
+    /**
+     * @param chunkSnapshot pre-captured snapshot for post-populate/unload events, so the
+     *   mineflayer chunk adapter can capture the column once and share it with the path worker.
+     *   When omitted the world is read directly (upstream world.getChunk).
+     */
+    onChunkEvent(event: ChunkEvent, chunkSnapshot?: ChunkSnapshot | null): void;
+    onBlockChange(event: BlockChangeEvent): void;
+    onWorldEvent(event: WorldEvent): void;
+    onSendPacket(event: PacketEvent): void;
+    onReceivePacket(event: PacketEvent): void;
+    onPlayerRotationMove(event: RotationMoveEvent): void;
+    onPlayerSprintState(event: SprintStateEvent): void;
+    onBlockInteract(event: BlockInteractEvent): void;
+    onPlayerDeath(): void;
+    onPathEvent(event: PathEvent): void;
+    registerEventListener(listener: IGameEventListener): void;
+    private dispatch;
+}
+
+declare const TargetMode: {
+    /**
+     * Rotation will be set client-side and is visual to the player
+     */
+    readonly CLIENT: "CLIENT";
+    /**
+     * Rotation will be set server-side and is silent to the player
+     */
+    readonly SERVER: "SERVER";
+    /**
+     * Rotation will remain unaffected on both the client and server
+     */
+    readonly NONE: "NONE";
+};
+type TargetMode = typeof TargetMode[keyof typeof TargetMode];
+declare class Target {
+    readonly rotation: Rotation;
+    readonly mode: TargetMode;
+    constructor(rotation: Rotation, mode: TargetMode);
+    static resolve(ctx: IPlayerContext$1, blockInteract: boolean, settings: Settings): TargetMode;
+}
+/**
+ * Implementation of Xoroshiro256++, extended to produce double-precision floating point numbers,
+ * and allow copies to be spawned via fork(), which start from the same state as the source object.
+ *
+ * @author Brady
+ */
+declare class ForkableRandom {
+    private static readonly DOUBLE_UNIT;
+    private static readonly MASK64;
+    private static readonly SIGN64;
+    private static i64;
+    private static u64;
+    private static rotl;
+    private readonly s;
+    constructor(seedIn?: bigint | number);
+    private static fromState;
+    nextDouble(): number;
+    next(): bigint;
+    fork(): ForkableRandom;
+}
+declare abstract class AbstractAimProcessor implements ITickableAimProcessor {
+    protected readonly ctx: IPlayerContext$1;
+    protected readonly settingsProvider: () => Settings;
+    protected readonly rand: ForkableRandom;
+    protected randomYawOffset: number;
+    protected randomPitchOffset: number;
+    protected constructor(ctx: IPlayerContext$1, settingsProvider: () => Settings, rand: ForkableRandom, randomYawOffset: number, randomPitchOffset: number);
+    peekRotation(rotation: Rotation): Rotation;
+    tick(): void;
+    advance(ticks: number): void;
+    nextRotation(rotation: Rotation): Rotation;
+    fork(): ITickableAimProcessor;
+    protected abstract getPrevRotation(): Rotation;
+    /**
+     * Nudges the player's pitch to a regular level. (Between -20 and 10, increments are by 1)
+     */
+    private nudgeToLevel;
+    private calculateMouseMove;
+    private angleToMouse;
+    private mouseToAngle;
+    private sensitivity;
+}
+declare class AimProcessor extends AbstractAimProcessor {
+    constructor(ctx: IPlayerContext$1, settingsProvider?: () => Settings);
+    protected getPrevRotation(): Rotation;
+}
+/**
+ * Entity-rotation sink implemented by the mineflayer physics extension. Keeps LookBehavior
+ * independent from mineflayer while allowing force-sent rotations and the single-channel restore.
+ */
+interface LookEntityOutput {
+    /** Set the entity rotation that will go out with this tick's packet (bypassing mineflayer's yaw clamp). */
+    setEntityRotation(yaw: number, pitch: number): void;
+    /** Set the entity rotation after the packet was sent (SERVER restore / smoothLook write-back). */
+    setEntityRotationDirect(yaw: number, pitch: number): void;
+    /** Rotation used to steer the next physics simulation (equivalent to RotationMoveEvent). */
+    setMovementTarget(rotation: Rotation | null): void;
+}
+interface LookBaritoneLike {
+    getPlayerContext(): IPlayerContext$1;
+    settings(): Settings;
+}
+declare class LookBehavior extends AbstractGameEventListener implements ILookBehavior {
+    readonly baritone: LookBaritoneLike;
+    readonly ctx: IPlayerContext$1;
+    /**
+     * The current look target, may be null.
+     */
+    private target;
+    /**
+     * The rotation known to the server. Returned by getEffectiveRotation() for use in IPlayerContext.
+     */
+    private serverRotation;
+    /**
+     * The last player rotation. Used to restore the player's angle when using free look.
+     */
+    private prevRotation;
+    private readonly processor;
+    private readonly smoothYawBuffer;
+    private readonly smoothPitchBuffer;
+    private output;
+    constructor(baritone: LookBaritoneLike);
+    /** Wire the mineflayer physics extension so rotations bypass mineflayer's clamp and steer physics. */
+    attachPhysicsExtension(output: LookEntityOutput | null): void;
+    updateTarget(rotation: Rotation, blockInteract: boolean): void;
+    getAimProcessor(): AimProcessor;
+    getTarget(): Target | null;
+    onTick(event: TickEvent): void;
+    onPlayerUpdate(event: PlayerUpdateEvent): void;
+    onSendPacket(event: PacketEvent): void;
+    onWorldEvent(_event: WorldEvent): void;
+    pig(): void;
+    getEffectiveRotation(): Rotation | null;
+    onPlayerRotationMove(event: RotationMoveEvent): void;
+    private setEntityRotation;
+    private setEntityRotationDirect;
+}
+
+type ToolSetPlayer = Pick<PlayerLike, 'getInventory' | 'hasEffect' | 'getEffect'>;
+type ToolSetSettings = Pick<Settings, 'considerPotionEffects' | 'autoTool' | 'useSwordToMine' | 'itemSaver' | 'itemSaverThreshold' | 'blocksToAvoidBreaking' | 'avoidBreakingMultiplier'>;
+/**
+ * A cached list of the best tools on the hotbar for any block
+ *
+ * @author Avery, Brady, leijurv
+ */
+declare class ToolSet {
+    /**
+     * A cache mapping a {@link BlockDef} to how long it will take to break
+     * with this toolset, given the optimum tool is used.
+     */
+    private readonly breakStrengthCache;
+    /**
+     * My buddy leijurv owned me so we have this to not create a new lambda instance.
+     */
+    private readonly backendCalculation;
+    private readonly player;
+    private readonly settings;
+    constructor(player: ToolSetPlayer, settings?: ToolSetSettings);
+    /**
+     * Using the best tool on the hotbar, how fast we can mine this block
+     *
+     * @param state the blockstate to be mined
+     * @return the speed of how fast we'll mine it. 1/(time in ticks)
+     */
+    getStrVsBlock(state: BlockState): number;
+    /**
+     * Evaluate the material cost of a possible tool.
+     * If all else is equal, we want to prefer the tool with the lowest material cost.
+     * i.e. we want to prefer a wooden pickaxe over a stone pickaxe, if all else is equal.
+     * @param itemStack a possibly empty ItemStack
+     * @return values from 0 up
+     */
+    getMaterialCost(itemStack: ItemLike): number;
+    hasSilkTouch(stack: ItemLike): boolean;
+    /**
+     * Calculate which tool on the hotbar is best for mining, depending on an override setting,
+     * related to auto tool movement cost, it will either return current selected slot, or the best slot.
+     *
+     * @param b the blockstate to be mined
+     * @return An int containing the index in the tools array that worked best
+     */
+    getBestSlot(b: BlockDef, preferSilkTouch: boolean, pathingCalculation?: boolean): number;
+    private getDamageValue;
+    private getMaxDamage;
+    private shouldSaveItem;
+    /**
+     * Calculate how effectively a block can be destroyed
+     *
+     * @param b the blockstate to be mined
+     * @return A double containing the destruction ticks with the best tool
+     */
+    getBestDestructionTime(b: BlockDef): number;
+    avoidanceMultiplier(b: BlockDef): number;
+    /**
+     * Calculates how long would it take to mine the specified block given the best tool
+     * in this toolset is used. A negative value is returned if the specified block is unbreakable.
+     *
+     * @param item  the item to mine it with
+     * @param state the blockstate to be mined
+     * @return how long it would take in ticks
+     */
+    static calculateSpeedVsBlock(item: ItemLike | null, state: BlockState): number;
+    /**
+     * Calculates any modifier to breaking time based on status effects.
+     *
+     * @return a double to scale block breaking speed.
+     */
+    potionAmplifier(): number;
+}
+
+declare class PrecomputedData {
+    private readonly settings;
+    private readonly flagsCache;
+    private readonly allowWalkOnMagmaBlocks;
+    private readonly allowVines;
+    private readonly assumeWalkOnLava;
+    private readonly allowWalkOnBottomSlab;
+    private readonly blocksToAvoid;
+    private readonly blocksToDisallowBreaking;
+    constructor(settings: Settings);
+    /** Upstream PrecomputedData.forCurrentSettings() with the bot's settings instance. */
+    static forCurrentSettings(settings: Settings): PrecomputedData;
+    private matchesCurrentSettings;
+    private fillData;
+    private flags;
+    canWalkOn(bsi: BlockStateInterface, x: number, y: number, z: number, state: BlockState): boolean;
+    canWalkThrough(bsi: BlockStateInterface, x: number, y: number, z: number, state: BlockState): boolean;
+    fullyPassable(bsi: BlockStateInterface, x: number, y: number, z: number, state: BlockState): boolean;
+    canPlaceAgainst(_bsi: BlockStateInterface, state: BlockState): boolean;
+    neverBreak(_bsi: BlockStateInterface, state: BlockState): boolean;
+}
+
+/**
+ * @author Brady
+ * @since 8/7/2018
+ */
+declare class CalculationContext {
+    static readonly MINING_CACHE_BITS = 16;
+    readonly safeForThreadedUse: boolean;
+    readonly baritone: IBaritone;
+    readonly settings: Settings;
+    readonly world: WorldLike;
+    readonly worldData: IWorldData;
+    readonly bsi: BlockStateInterface;
+    readonly toolSet: ToolSet;
+    readonly hasWaterBucket: boolean;
+    readonly hasThrowaway: boolean;
+    readonly canSprint: boolean;
+    readonly placeBlockCost: number;
+    readonly allowBreak: boolean;
+    readonly allowBreakAnyway: readonly string[];
+    readonly allowParkour: boolean;
+    readonly allowParkourPlace: boolean;
+    readonly allowJumpAtBuildLimit: boolean;
+    readonly allowParkourAscend: boolean;
+    readonly assumeWalkOnWater: boolean;
+    allowFallIntoLava: boolean;
+    readonly frostWalker: number;
+    readonly allowDiagonalDescend: boolean;
+    readonly allowDiagonalAscend: boolean;
+    readonly allowDownward: boolean;
+    minFallHeight: number;
+    maxFallHeightNoWater: number;
+    readonly maxFallHeightBucket: number;
+    readonly waterWalkSpeed: number;
+    readonly waterPathCost: number;
+    readonly breakGuard: BreakGuard | null;
+    readonly breakGuardWorld: BreakGuardWorld;
+    readonly breakBlockAdditionalCost: number;
+    backtrackCostFavoringCoefficient: number;
+    jumpPenalty: number;
+    readonly walkOnWaterOnePenalty: number;
+    readonly allowWalkOnMagmaBlocks: boolean;
+    readonly worldBorder: BetterWorldBorder;
+    readonly minY: number;
+    readonly maxY: number;
+    readonly precomputedData: PrecomputedData;
+    miningKeys: BigInt64Array | null;
+    miningKeysFalling: BigInt64Array | null;
+    miningVals: Float64Array | null;
+    miningValsFalling: Float64Array | null;
+    miningOwner: object | null;
+    constructor(baritone: IBaritone, forUseOnAnotherThread?: boolean);
+    private static frostWalkerLevel;
+    private static waterSpeedMultiplier;
+    claimSearchCaches(): void;
+    releaseSearchCaches(): void;
+    getBaritone(): IBaritone;
+    get(x: number, y: number, z: number): BlockState;
+    get(pos: BlockPos): BlockState;
+    isLoaded(x: number, z: number): boolean;
+    getBlock(x: number, y: number, z: number): BlockDef;
+    costOfPlacingAt(x: number, y: number, z: number, current: BlockState): number;
+    breakCostMultiplierAt(x: number, y: number, z: number, current: BlockState): number;
+    placeBucketCost(): number;
+    /** Extra cost for a movement entering, staying in, or leaving a water block. */
+    waterPathPenalty(x: number, y: number, z: number, destX: number, destY: number, destZ: number): number;
+    /** Whether the configured break guard allows breaking the given block in this context's world. */
+    canBreakAt(x: number, y: number, z: number, state: BlockState): boolean;
+    isPossiblyProtected(_x: number, _y: number, _z: number): boolean;
+}
+
+/**
+ * The in-progress search surface PathingBehavior exposes: upstream AbstractNodeCostSearch on the
+ * main thread, WorkerSearch (the path worker adapter) in this port.
+ */
+interface InProgressSearch extends IPathFinder {
+    getStart(): BetterBlockPos;
+    cancel(): void;
+}
+/**
+ * Minimal surface PathExecutor needs from PathingBehavior.
+ */
+interface PathingBehaviorLike {
+    readonly baritone: IBaritone;
+    readonly ctx: IPlayerContext$1;
+    getInProgress(): InProgressSearch | null;
+    secretInternalGetCalculationContext(): CalculationContext;
+}
+/**
+ * Behavior to execute a precomputed path
+ *
+ * @author leijurv
+ */
+declare class PathExecutor implements IPathExecutor {
+    private static readonly MAX_MAX_DIST_FROM_PATH;
+    private static readonly MAX_DIST_FROM_PATH;
+    /**
+     * Default value is equal to 10 seconds. It's find to decrease it, but it must be at least 5.5s (110 ticks).
+     * For more information, see issue #102.
+     */
+    private static readonly MAX_TICKS_AWAY;
+    private readonly path;
+    private pathPosition;
+    private ticksAway;
+    private ticksOnCurrent;
+    private currentMovementOriginalCostEstimate;
+    private costEstimateIndex;
+    private isFailed;
+    private recalcBP;
+    private toBreakSet;
+    private toPlaceSet;
+    private toWalkIntoSet;
+    private readonly behavior;
+    private readonly ctx;
+    private sprintNextTick;
+    private flight;
+    constructor(behavior: PathingBehaviorLike, path: IPath);
+    /**
+     * Tick this executor
+     *
+     * @return True if a movement just finished (and the player is therefore in a "stable" state, like,
+     * not sneaking out over lava), false otherwise
+     */
+    onTick(): boolean;
+    private closestPathPos;
+    private shouldPause;
+    private possiblyOffPath;
+    /**
+     * Regardless of current path position, snap to the current player feet if possible
+     *
+     * @return Whether or not it was possible to snap to the current player feet
+     */
+    snipsnapifpossible(): boolean;
+    private shouldSprintNextTick;
+    /**
+     * @return true if we're still in the air and this tick is handled
+     */
+    private fly;
+    private steer;
+    /**
+     * Sprint jump into a low ceiling (1x2 corridors, overhangs, etc.) for a bit of extra speed.
+     * The sprint jump boost applies on the first ticks of the jump, before we bonk our head on the ceiling.
+     * This runs after movement.update() has cleared and reasserted the forced inputs,
+     * so a jump forced here lasts exactly one tick.
+     */
+    private headHitJump;
+    private canStartHeadHitting;
+    private underHeadBonkCeiling;
+    private clearOfCeilingEntrance;
+    private clearOfLedgesAhead;
+    private overrideFall;
+    private static skipNow;
+    private sprintableAscend;
+    private canSprintFromDescendInto;
+    private onChangeInPathPosition;
+    private clearKeys;
+    cancel(): void;
+    private logDebug;
+    getPosition(): number;
+    trySplice(next: PathExecutor | null): PathExecutor;
+    private cutIfTooLong;
+    getPath(): IPath;
+    failed(): boolean;
+    finished(): boolean;
+    toBreak(): Set<BlockPos>;
+    toPlace(): Set<BlockPos>;
+    toWalkInto(): Set<BlockPos>;
+    isSprinting(): boolean;
+}
+
+declare abstract class PathBase extends IPath {
+    /** Per-bot settings replacing upstream's static BaritoneAPI.getSettings(). */
+    protected abstract settings(): Settings | null;
+    /** World view for world-aware goal checks when this path has one. */
+    protected goalWorld(): WorldLike | null;
+    cutoffAtLoadedChunks(bsi0: unknown): IPath;
+    staticCutoff(destination: Goal): IPath;
 }
 
 /**
@@ -3773,6 +3941,7 @@ declare class PathingControlManager implements IPathingControlManager {
     mostRecentCommand(): PathingCommand | null;
     preTick(): void;
     private postTick;
+    private goalWorld;
     forceRevalidate(newGoal: Goal): boolean;
     revalidateGoal(newGoal: Goal): boolean;
     private goalsEqual;
@@ -3806,6 +3975,7 @@ declare class RemotePath extends PathBase {
     private readonly context;
     constructor(positions: readonly BlockCoord[], steps: readonly PathStepDescriptor[], goal: Goal, numNodes: number, context: CalculationContext);
     protected settings(): Settings | null;
+    protected goalWorld(): WorldLike;
     movements(): IMovement[];
     positions(): BetterBlockPos[];
     getGoal(): Goal;
@@ -3831,6 +4001,9 @@ declare class PathingBehavior extends Behavior implements IPathingBehavior, Path
     private pausedThisTick;
     private cancelRequested;
     private calcFailedLastTickValue;
+    private calcTimedOutLastTickValue;
+    private pendingCalcTimeout;
+    private lastCalcFailureReasonValue;
     private inProgress;
     private expectedSegmentStart;
     private readonly toDispatch;
@@ -3865,8 +4038,21 @@ declare class PathingBehavior extends Behavior implements IPathingBehavior, Path
     cancelSegmentIfSafe(): boolean;
     cancelEverything(): boolean;
     calcFailedLastTick(): boolean;
+    /**
+     * Why the last failed search stopped: 'exhausted' (proven no path) or 'timeout' (search
+     * deadline; non-terminal and retryable). Null after a successful search or before any failure.
+     */
+    getLastCalcFailureReason(): PathFailureReason | null;
+    /** True after a search timed out, until the next tick's event dispatch consumes it. */
+    calcTimedOutLastTick(): boolean;
     softCancelIfSafe(): void;
     secretInternalSegmentCancel(): void;
+    /**
+     * Executor-side break guard rejected the block currently being mined. Stop the active
+     * movement (failed executor makes tickPath start a fresh search) without emitting CANCELED or
+     * dropping the goal process. When no executor is active, only stop the forced dig input.
+     */
+    cancelForBreakGuard(): void;
     forceCancel(): void;
     secretInternalGetCalculationContext(): CalculationContext;
     estimatedTicksToGoal(): number | null;
@@ -3891,6 +4077,12 @@ declare class WaypointBehavior extends Behavior {
     onPlayerDeath(): void;
 }
 
+interface BlockBreakHelperHooks {
+    /** Guard provider; defaults to the process/thread registered guard. */
+    getGuard?(): BreakGuard | null;
+    /** Called after a denied dig attempt has stopped the current break. */
+    onGuardDenied?(pos: BlockPos): void;
+}
 /**
  * @author Brady
  * @since 8/25/2018
@@ -3899,9 +4091,18 @@ declare class BlockBreakHelper {
     private static readonly BASE_BREAK_DELAY;
     private readonly ctx;
     private readonly settings?;
+    private readonly hooks;
     private wasHitting;
     private breakDelayTimer;
-    constructor(ctx: IPlayerContext, settings?: Settings);
+    constructor(ctx: IPlayerContext$1, settings?: Settings, hooks?: BlockBreakHelperHooks);
+    private resolveGuard;
+    private guardWorld;
+    /**
+     * Re-evaluates the guard against the live world immediately before a dig action. A guard error
+     * fails closed (the block is treated as protected).
+     */
+    private canDigAt;
+    private denyBreak;
     stopBreakingBlock(): void;
     tick(isLeftClick: boolean): void;
 }
@@ -3911,7 +4112,7 @@ declare class BlockPlaceHelper {
     private readonly ctx;
     private readonly settings?;
     private rightClickTimer;
-    constructor(playerContext: IPlayerContext, settings?: Settings);
+    constructor(playerContext: IPlayerContext$1, settings?: Settings);
     tick(rightClickRequested: boolean): void;
 }
 
@@ -3922,11 +4123,14 @@ interface InputBotLike {
     controlState?: Partial<Record<ControlKey, boolean>>;
 }
 interface InputBaritoneLike {
-    getPlayerContext(): IPlayerContext;
+    getPlayerContext(): IPlayerContext$1;
     settings(): Settings;
     getPathingBehavior(): {
         isPathing(): boolean;
+        cancelForBreakGuard?(): void;
     };
+    getBreakGuard?(): BreakGuard | null;
+    logDebug?(message: string): void;
 }
 /**
  * An interface with the game's control system allowing the ability to
@@ -3938,7 +4142,7 @@ interface InputBaritoneLike {
  */
 declare class InputOverrideHandler extends AbstractGameEventListener implements IInputOverrideHandler {
     readonly baritone: InputBaritoneLike;
-    readonly ctx: IPlayerContext;
+    readonly ctx: IPlayerContext$1;
     private explicitBot;
     /**
      * Maps inputs to whether or not we are forcing their state down.
@@ -3959,6 +4163,7 @@ declare class InputOverrideHandler extends AbstractGameEventListener implements 
      */
     private deferredBlockActions;
     constructor(baritone: InputBaritoneLike, bot?: InputBotLike);
+    private handleGuardDenied;
     /** Late-bind the mineflayer bot (tickDriver calls this during wiring). */
     setBot(bot: InputBotLike): void;
     /** Split block action ticking out of onTick into tickBlockActions() (used by tickDriver). */
@@ -4008,7 +4213,7 @@ declare class InputOverrideHandler extends AbstractGameEventListener implements 
  */
 declare abstract class BaritoneProcessHelper implements IBaritoneProcess {
     protected readonly baritone: IBaritone;
-    protected readonly ctx: IPlayerContext;
+    protected readonly ctx: IPlayerContext$1;
     constructor(baritone: IBaritone);
     abstract isActive(): boolean;
     abstract onTick(calcFailed: boolean, isSafeToCancel: boolean): ReturnType<IBaritoneProcess['onTick']>;
@@ -4427,7 +4632,7 @@ interface IWorldScanner {
      * @param maxSearchRadius The maximum chunk search radius
      * @return The matching block positions
      */
-    scanChunkRadius(ctx: IPlayerContext, filter: BlockOptionalMetaLookup, max: number, yLevelThreshold: number, maxSearchRadius: number): BlockPos[];
+    scanChunkRadius(ctx: IPlayerContext$1, filter: BlockOptionalMetaLookup, max: number, yLevelThreshold: number, maxSearchRadius: number): BlockPos[];
     /**
      * Scans a single chunk for the specified blocks.
      *
@@ -4439,14 +4644,14 @@ interface IWorldScanner {
      *                        is negative, then this condition doesn't apply.
      * @return The matching block positions
      */
-    scanChunk(ctx: IPlayerContext, filter: BlockOptionalMetaLookup, pos: ChunkPos, max: number, yLevelThreshold: number): BlockPos[];
+    scanChunk(ctx: IPlayerContext$1, filter: BlockOptionalMetaLookup, pos: ChunkPos, max: number, yLevelThreshold: number): BlockPos[];
     /**
      * Overload of {@link #repack(IPlayerContext, int)} where the value of the {@code range} parameter is {@code 40}.
      *
      * @param ctx The player, describing the origin
      * @return The amount of chunks successfully queued for repacking
      */
-    repack(ctx: IPlayerContext): number;
+    repack(ctx: IPlayerContext$1): number;
     /**
      * Queues the chunks in a square formation around the specified player, using the specified
      * range, which represents 1/2 the square's dimensions, where the player is in the center.
@@ -4455,16 +4660,16 @@ interface IWorldScanner {
      * @param range The range to repack
      * @return The amount of chunks successfully queued for repacking
      */
-    repack(ctx: IPlayerContext, range: number): number;
+    repack(ctx: IPlayerContext$1, range: number): number;
 }
 
 declare class FasterWorldScanner implements IWorldScanner {
     static readonly INSTANCE: FasterWorldScanner;
     private constructor();
-    scanChunkRadius(ctx: IPlayerContext, filter: WorldScanFilter, max: number, _yLevelThreshold: number, maxSearchRadius: number): BlockPos[];
-    scanChunk(ctx: IPlayerContext, filter: WorldScanFilter, pos: ChunkPos, max: number, _yLevelThreshold: number): BlockPos[];
-    repack(ctx: IPlayerContext): number;
-    repack(ctx: IPlayerContext, range: number): number;
+    scanChunkRadius(ctx: IPlayerContext$1, filter: WorldScanFilter, max: number, _yLevelThreshold: number, maxSearchRadius: number): BlockPos[];
+    scanChunk(ctx: IPlayerContext$1, filter: WorldScanFilter, pos: ChunkPos, max: number, _yLevelThreshold: number): BlockPos[];
+    repack(ctx: IPlayerContext$1): number;
+    repack(ctx: IPlayerContext$1, range: number): number;
     static getChunkRange(centerX: number, centerZ: number, chunkRadius: number): ChunkPos[];
     private scanChunksInternal;
     private scanChunkInternal;
@@ -4807,7 +5012,7 @@ declare class WorldProvider implements IWorldProvider {
 interface MineflayerPlayerContextOptions {
     getWorldBorder?: () => WorldBorderLike;
 }
-declare class MineflayerPlayerContext extends IPlayerContext {
+declare class MineflayerPlayerContext extends IPlayerContext$1 {
     private readonly baritone;
     private readonly bot;
     private readonly playerImpl;
@@ -4903,14 +5108,21 @@ interface BaritonePluginOptions {
      * ExampleBaritoneControl per settings). Default: false (programmatic command entry only).
      */
     chatControl?: boolean;
-    /** Module specifier imported by the path worker at startup (for custom goal codecs). */
+    /** Module specifier imported by the path worker at startup (for custom goal codecs / break guard). */
     workerSetupModule?: string;
+    /**
+     * Main-thread pre-break guard used by main-thread search contexts and by actual block-break
+     * execution. The path worker reads a guard registered by `workerSetupModule` through
+     * registerBreakGuard (functions cannot cross workerData).
+     */
+    canBreak?: BreakGuard;
 }
 interface ResolvedBaritonePluginOptions {
     dataDir: string;
     logger?: LoggerSink;
     chatControl: boolean;
     workerSetupModule?: string;
+    canBreak?: BreakGuard;
 }
 
 interface PackerWorkerLike {
@@ -5001,6 +5213,13 @@ declare class Baritone extends EventEmitter implements IBaritone, IBaritoneComma
     getInventoryBehavior(): InventoryBehavior;
     getWaypointBehavior(): WaypointBehavior;
     settings(): Settings;
+    /** Pre-break guard configured for this instance, falling back to the registered guard. */
+    getBreakGuard(): BreakGuard | null;
+    /**
+     * Read-only route preflight using the path worker/A* without touching the live goal, path,
+     * process or inputs. Defaults to the current settings snapshot; see PreflightPathOptions.
+     */
+    preflightPath(goal: Goal, options?: PreflightPathOptions): Promise<PreflightPathResult>;
     private registerProcess;
     settingsFile(name?: string): string;
     saveSettings(): void;
@@ -5479,7 +5698,7 @@ declare class PathManager {
 }
 declare class ElytraBehavior {
     readonly baritone: IBaritone;
-    readonly ctx: IPlayerContext;
+    readonly ctx: IPlayerContext$1;
     readonly clearLines: Pair<Vec3, Vec3>[];
     readonly blockedLines: Pair<Vec3, Vec3>[];
     simulationLine: Vec3[] | null;
@@ -5614,7 +5833,7 @@ declare class ElytraProcess extends BaritoneProcessHelper implements IBaritonePr
     onBlockChange(event: BlockChangeEvent): void;
     onReceivePacket(event: PacketEvent): void;
     onPostTick(event: TickEvent): void;
-    get playerContext(): IPlayerContext;
+    get playerContext(): IPlayerContext$1;
     private logDirectColored;
     isInBounds(pos: BlockPos): boolean;
     isSafeBlockName(name: string): boolean;
@@ -5727,7 +5946,7 @@ declare class DefaultCommands {
 
 declare abstract class Command implements ICommand {
     protected readonly baritone: IBaritoneCommandHost;
-    protected readonly ctx: IPlayerContext;
+    protected readonly ctx: IPlayerContext$1;
     protected readonly names: readonly string[];
     protected constructor(baritone: IBaritoneCommandHost, ...names: string[]);
     getNames(): readonly string[];
@@ -5744,4 +5963,6 @@ declare abstract class Command implements ICommand {
 
 declare const VERSION = "0.1.0";
 
-export { BackfillProcess, Baritone, type BaritonePluginOptions, BetterBlockPos, BlockOptionalMeta, BlockOptionalMetaLookup, BlockPos, BlockState, Blocks, BuilderCalculationContext, BuilderProcess, CachedChunk, CachedRegion, CachedWorld, Color, Command, CommandManager, CustomGoalProcess, DefaultCommands, ElytraProcess, ExploreProcess, FarmProcess, FollowProcess, GameEventHandler, GetToBlockProcess, type Goal, GoalAdjacent, GoalAxis, GoalBlock, GoalBreak, GoalBreakFromAbove, GoalComposite, GoalGetToBlock, GoalInverted, type GoalJSON, GoalNear, GoalPlace, GoalRunAway, GoalRunAwayNoGoal, GoalStrictDirection, GoalThreeBlocks, GoalTwoBlocks, GoalXZ, GoalXZMaintainY, GoalYLevel, type IBaritone, type IBuilderProcess, type IElytraProcess, type IExploreProcess, type IFarmProcess, type IFollowProcess, type IGameEventListener, type IGetToBlockProcess, type IMineProcess, IPlayerContext, type ISchematic, InventoryBehavior, InventoryPauserProcess, JankyGoalComposite, type LogLevel, type LogRecord, type LoggerListener, type LoggerSink, LookBehavior, MineProcess, PathEvent, type PathWorkerSearchLike, PathingBehavior, type PathingBehaviorOptions, PathingCommand, PathingCommandContext, PathingCommandType, Placement, RemotePath, type ResolvedBaritonePluginOptions, SETTINGS_DEFAULT_NAME, type SchematicMirror, type SchematicRotation, Selection, SelectionManager, SelectionSchematic, Setting, type SettingOptions, type SettingType, Settings, SettingsUtil, TickEvent, TickType, VERSION, Vec3i, WaypointBehavior, type WorkerName, WorldProvider, baritone, createBaritonePlugin, getBaritone, getGoalSettings, goalFromJSON, registerGoalCodec, resolveWorkerEntry, setGoalSettings, withGoalSettings };
+type IPlayerContext = IPlayerContext$1;
+
+export { BackfillProcess, Baritone, type BaritonePluginOptions, BetterBlockPos, BlockOptionalMeta, BlockOptionalMetaLookup, BlockPos, BlockState, Blocks, type BreakGuard, type BreakGuardBlockInfo, type BreakGuardWorld, BuilderCalculationContext, BuilderProcess, CachedChunk, CachedRegion, CachedWorld, Color, Command, CommandManager, CustomGoalProcess, DefaultCommands, ElytraProcess, ExploreProcess, FarmProcess, FollowProcess, GameEventHandler, GetToBlockProcess, type Goal, GoalAdjacent, GoalAxis, GoalBlock, GoalBreak, GoalBreakFromAbove, GoalComposite, GoalGetToBlock, GoalInverted, type GoalJSON, GoalNear, GoalPlace, GoalPlaceBlock, type GoalPlaceBlockOptions, GoalRunAway, GoalRunAwayNoGoal, GoalStrictDirection, GoalThreeBlocks, GoalTwoBlocks, GoalXZ, GoalXZMaintainY, GoalYLevel, type IBaritone, type IBuilderProcess, type IElytraProcess, type IExploreProcess, type IFarmProcess, type IFollowProcess, type IGameEventListener, type IGetToBlockProcess, type IMineProcess, type IPlayerContext, type ISchematic, InventoryBehavior, InventoryPauserProcess, JankyGoalComposite, type LogLevel, type LogRecord, type LoggerListener, type LoggerSink, LookBehavior, MineProcess, PathEvent, type PathFailureReason, type PathPreflightHandlers, type PathPreflightOutcome, type PathWorkerSearchLike, PathingBehavior, type PathingBehaviorOptions, PathingCommand, PathingCommandContext, PathingCommandType, Placement, type PreflightPathOptions, type PreflightPathResult, type PreflightWorkerLike, RemotePath, type ResolvedBaritonePluginOptions, SETTINGS_DEFAULT_NAME, type SchematicMirror, type SchematicRotation, Selection, SelectionManager, SelectionSchematic, Setting, type SettingOptions, type SettingType, Settings, SettingsUtil, TickEvent, TickType, VERSION, Vec3i, WaypointBehavior, type WorkerName, type WorldAwareGoal, WorldProvider, baritone, createBaritonePlugin, getBaritone, getGoalSettings, getRegisteredBreakGuard, goalFromJSON, goalIsInGoal, preflightPath, registerBreakGuard, registerGoalCodec, resolveWorkerEntry, setGoalSettings, withGoalSettings };

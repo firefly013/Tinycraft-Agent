@@ -3,7 +3,8 @@
 import { Path } from './Path'
 import { PathNode } from './PathNode'
 import { BetterBlockPos } from '../../api/utils/BetterBlockPos'
-import { PathCalculationResult, PathCalculationResultType } from '../../api/utils/PathCalculationResult'
+import { PathCalculationResult, PathCalculationResultType, type PathFailureReason } from '../../api/utils/PathCalculationResult'
+import { goalIsInGoal } from '../../api/pathing/goals/goalSupport'
 import type { IPath } from '../../api/pathing/calc/IPath'
 import type { IPathFinder } from '../../api/pathing/calc/IPathFinder'
 import type { Goal } from '../../api/pathing/goals/Goal'
@@ -48,6 +49,9 @@ export abstract class AbstractNodeCostSearch implements IPathFinder {
   private isFinishedFlag = false
 
   protected cancelRequested = false
+
+  /** Set by calculate0 when a search stops without a path: exhausted vs timeout. */
+  protected failureReason: PathFailureReason | null = null
 
   /**
    * Optional shared cancellation flag (Int32Array of length 1 over a SharedArrayBuffer),
@@ -121,7 +125,11 @@ export abstract class AbstractNodeCostSearch implements IPathFinder {
         return new PathCalculationResult(PathCalculationResultType.CANCELLATION)
       }
       if (path === null) {
-        return new PathCalculationResult(PathCalculationResultType.FAILURE)
+        return new PathCalculationResult(
+          PathCalculationResultType.FAILURE,
+          null,
+          this.failureReason ?? 'exhausted'
+        )
       }
       let previousLength = path.length()
       path = path.cutoffAtLoadedChunks(this.context.bsi)
@@ -137,7 +145,7 @@ export abstract class AbstractNodeCostSearch implements IPathFinder {
         this.logDebug('Static cutoff ' + previousLength + ' to ' + path.length())
       }
       const dest = path.getDest()
-      if (this.goal.isInGoal(dest.x, dest.y, dest.z)) {
+      if (goalIsInGoal(this.goal, dest.x, dest.y, dest.z, this.context.world)) {
         return new PathCalculationResult(PathCalculationResultType.SUCCESS_TO_GOAL, path)
       } else {
         return new PathCalculationResult(PathCalculationResultType.SUCCESS_SEGMENT, path)

@@ -1,6 +1,5 @@
 // Ported from Baritone (LGPL-3.0): src/main/java/baritone/pathing/calc/PathNode.java
 
-import { COST_INF } from '../../api/pathing/movement/ActionCosts'
 import { maybeCensor } from '../../api/pathing/goals/goalSupport'
 import type { Goal } from '../../api/pathing/goals/Goal'
 
@@ -39,7 +38,9 @@ export class PathNode {
 
   constructor (x: number, y: number, z: number, goal: Goal) {
     this.previous = null
-    this.cost = COST_INF
+    // +Infinity (not COST_INF) so valid routes whose accumulated cost exceeds the per-movement
+    // COST_INF sentinel (e.g. crossing many high-waterPathCost cells) can still relax nodes.
+    this.cost = Number.POSITIVE_INFINITY
     this.estimatedCostToGoal = goal.heuristic(x, y, z)
     if (Number.isNaN(this.estimatedCostToGoal)) {
       throw new Error(

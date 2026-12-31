@@ -39,11 +39,12 @@ export class MovementDownward extends Movement {
     }
     const down: BlockState = context.get(x, y - 1, z)
     const downBlock: BlockDef = down.getBlock()
+    const waterPenalty = context.waterPathPenalty(x, y, z, x, y - 1, z)
     if (downBlock.name === 'ladder' || downBlock.name === 'vine') {
-      return LADDER_DOWN_ONE_COST
+      return LADDER_DOWN_ONE_COST + waterPenalty
     } else {
       // we're standing on it, while it might be block falling, it'll be air by the time we get here in the movement
-      return FALL_N_BLOCKS_COST[1]! + MovementHelper.getMiningDurationTicks(context, x, y - 1, z, down, false)
+      return FALL_N_BLOCKS_COST[1]! + MovementHelper.getMiningDurationTicks(context, x, y - 1, z, down, false) + waterPenalty
     }
   }
 

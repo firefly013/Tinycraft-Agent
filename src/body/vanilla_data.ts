@@ -28,8 +28,16 @@
  * 完整生物攻击档案在 VANILLA_MOB_ATTACKS：每个敌对/中立/可攻击 horse 类生物给出主攻击与全部
  * 攻击方式、普通难度伤害、攻击周期、原版 damage type（`damageType`）、是否远程/爆炸/特殊。
  * 没有档案的已知生物：有 attack_damage 属性的按 mob_attack 近战兜底（被动攻击生物），没有攻击
- * 属性的无攻击（0 伤害，含 horse/donkey/mule/skeleton_horse/zombie_horse 等）；未知物种保留
- * 明确标注的保守非原版兜底。
+ * 属性的无攻击（0 伤害，含 horse/donkey/mule/skeleton_horse/zombie_horse 等）。
+ *
+ * 数值口径（区分事实数据与近似估计）：
+ * - 表内普通数值均取自 1.21.4 jar 字节码/datagen 核对（事实数据）；
+ * - 明确标注的近似（不是 jar 原始数值）：Vex 无固定冷却，1s 为近似周期，攻击方式标
+ *   known=false；史莱姆/岩浆怪档案值是典型体型参考，实体 metadata[16] 可读时按真实体型公式
+ *   覆盖，读不到时 combat_math 标为 known=false（未知），不按典型值当已知安全；无档案已知
+ *   生物或读不到实时 attack_speed 时的 1s 周期在 combat_math 中同样标 known=false。
+ * - 未知物种（表中没有）没有原版档案：combat_math 只保留非原版非零占位估算并标 known=false，
+ *   禁止用来判定“打得过”，也绝不按零威胁/安全处理。
  */
 import { normalizeItemName } from './items.ts';
 
@@ -134,6 +142,11 @@ export interface VanillaMobAttackMode {
    * 装备可读时只有匹配武器类别的远程模式保留；未知主手物品保守保留全部档案模式。
    */
   weapon?: VanillaAttackWeapon;
+  /**
+   * false 表示该攻击方式含非原版确定的估算来源（未知物种占位、未知体型、1s 近似周期等），
+   * 缺省视为已知；调用方不得据此判定可打/安全。
+   */
+  known?: boolean;
   /** 机制来源与附带效果（点燃、凋零、药水效果等；不进入单次伤害公式）。 */
   note?: string;
 }
@@ -1011,6 +1024,7 @@ interface MobAttackInput {
   special?: boolean;
   binaryExplosive?: boolean;
   weapon?: VanillaAttackWeapon;
+  known?: boolean;
   note?: string;
 }
 
@@ -1030,6 +1044,7 @@ function makeAttackMode(input: MobAttackInput): VanillaMobAttackMode {
     damageType: input.damageType,
     ranged: input.ranged === true,
     special: input.special === true,
+    known: input.known !== false,
   };
   if (input.binaryExplosive === true) mode.binaryExplosive = true;
   if (input.weapon != null) mode.weapon = input.weapon;
@@ -1303,7 +1318,7 @@ const MOB_ATTACK_INPUTS: Readonly<Record<string, MobAttackInputs>> = {
       damage: 2,
       intervalSec: 1,
       damageType: 'mob_attack',
-      note: 'MagmaCube：攻击伤害 = 体型 + 2（getAttackDamage = super + 2，自然 3/4/6）、护甲 3×size；实体 metadata[16] 可读时按真实体型：生命 size²、伤害 size+2、护甲 3×size，读不到时取典型 2/20（已知局限）；落地攻击间隔 rand(20)+10t',
+      note: 'MagmaCube：攻击伤害 = 体型 + 2（getAttackDamage = super + 2，自然 3/4/6）、护甲 3×size；实体 metadata[16] 可读时按真实体型：生命 size²、伤害 size+2、护甲 3×size，读不到时战斗数值标为未知（known=false，不按典型值当安全）；档案数值是典型体型参考；落地攻击间隔 rand(20)+10t',
     },
   },
   phantom: {
@@ -1397,7 +1412,7 @@ const MOB_ATTACK_INPUTS: Readonly<Record<string, MobAttackInputs>> = {
       damage: 2,
       intervalSec: 1,
       damageType: 'mob_attack',
-      note: 'Slime：攻击伤害 = 体型（isDealsDamage 要求非 tiny，体型 ≤1 不造成伤害，自然 2/4）；实体 metadata[16] 可读时按真实体型：生命 size²、伤害 size（size≤1 为 0），读不到时取典型 2/20（已知局限）；落地攻击间隔 rand(20)+10t',
+      note: 'Slime：攻击伤害 = 体型（isDealsDamage 要求非 tiny，体型 ≤1 不造成伤害，自然 2/4）；实体 metadata[16] 可读时按真实体型：生命 size²、伤害 size（size≤1 为 0），读不到时战斗数值标为未知（known=false，不按典型值当安全）；档案数值是典型体型参考；落地攻击间隔 rand(20)+10t',
     },
   },
   spider: {
@@ -1432,7 +1447,8 @@ const MOB_ATTACK_INPUTS: Readonly<Record<string, MobAttackInputs>> = {
       damage: 4,
       intervalSec: 1,
       damageType: 'mob_attack',
-      note: 'VexChargeAttackGoal 接触 doHurtTarget 4；无固定冷却，按 1s 保守周期',
+      known: false,
+      note: 'VexChargeAttackGoal 接触 doHurtTarget 4；无固定冷却，1s 是近似估计周期（非原版数值，known=false，不可据此判可打）',
     },
   },
   vindicator: {

@@ -788,4 +788,71 @@ describe('PathingBehavior', () => {
     ])
     expect(current!.getPath().movements().every(m => m instanceof MovementTraverse)).toBe(true)
   })
+
+  it('distinguishes a proven-exhausted failure (CALC_FAILED) from a search timeout (state query only)', async () => {
+    // exhausted / legacy failures still dispatch CALC_FAILED
+    {
+      const env = makeEnv()
+      tick(env)
+      startGoal(env, new GoalBlock(1, 64, 0))
+      env.worker.resolve(0, {
+        status: 'failure',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 3,
+        failureReason: 'exhausted'
+      })
+      await flush()
+      expect(env.behavior.getLastCalcFailureReason()).toBe('exhausted')
+      tick(env, 1)
+      expect(env.events).toContain(PathEvent.CALC_FAILED)
+      expect(env.behavior.calcFailedLastTick()).toBe(false) // reset on end-of-tick dispatch
+      expect(env.behavior.calcTimedOutLastTick()).toBe(false)
+    }
+
+    // timeout: no CALC_FAILED, recorded as a non-terminal timeout queryable by callers
+    {
+      const env = makeEnv()
+      tick(env)
+      startGoal(env, new GoalBlock(1, 64, 0))
+      env.worker.resolve(0, {
+        status: 'failure',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 3,
+        failureReason: 'timeout'
+      })
+      await flush()
+      expect(env.behavior.getLastCalcFailureReason()).toBe('timeout')
+      expect(env.behavior.calcFailedLastTick()).toBe(false)
+      expect(env.behavior.calcTimedOutLastTick()).toBe(true)
+      tick(env, 1)
+      expect(env.events).not.toContain(PathEvent.CALC_FAILED)
+      expect(env.behavior.calcFailedLastTick()).toBe(false)
+      expect(env.behavior.calcTimedOutLastTick()).toBe(false) // reset after dispatch tick
+    }
+  })
+
+  it('cancelForBreakGuard cancels the current path and replans on the next tick', async () => {
+    const env = makeEnv()
+    tick(env)
+    expect(startGoal(env, new GoalBlock(2, 64, 0))).toBe(true)
+    env.worker.resolve(0, success([[0, 64, 0], [1, 64, 0]], [eastStep(0)]))
+    await flush()
+    tick(env, 1)
+    expect(env.behavior.getCurrent()).not.toBeNull()
+    const clearedBefore = env.inputs.cleared
+    const stoppedBefore = env.inputs.stoppedBreaking
+
+    env.behavior.cancelForBreakGuard()
+    expect(env.inputs.cleared).toBeGreaterThan(clearedBefore)
+    expect(env.inputs.stoppedBreaking).toBeGreaterThan(stoppedBefore)
+
+    // Next tick observes the failed current executor and starts a fresh search from the player.
+    const requestsBefore = env.worker.requests.length
+    tick(env, 2)
+    expect(env.behavior.getCurrent()).toBeNull()
+    expect(env.worker.requests).toHaveLength(requestsBefore + 1)
+    expect(env.events).not.toContain(PathEvent.CANCELED)
+  })
 })

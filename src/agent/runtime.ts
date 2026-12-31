@@ -17,6 +17,7 @@ import type {
 } from '@earendil-works/pi-durable';
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
 import { createCompactionSummaryHook, resolveCompactionSettings } from './compaction.ts';
+import type { CompactionObservation } from './compaction.ts';
 import { rulesSection, systemSection, tailHook } from './loop.ts';
 
 export interface RuntimeOptions {
@@ -43,6 +44,8 @@ export interface RuntimeOptions {
   compaction?: CompactionSettings;
   /** 压缩摘要失败上报出口；不给写控制台错误。 */
   onCompactionError?: (error: Error) => void;
+  /** 摘要成功产出、真正发生压缩时回调（请求日志翻页与 compact.info 日志的单点）。 */
+  onCompact?: (observation: CompactionObservation) => void;
   /** 执行环境（编码工具需要；不给则这些工具执行时报错）。 */
   env?: HarnessOptions['env'];
   /** 扩展名，只影响日志与选择。 */
@@ -63,8 +66,15 @@ export interface AgentRuntime {
  */
 export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime> {
   const modelInfo = options.models.getModel(options.model.provider, options.model.modelId);
-  const derived = resolveCompactionSettings(modelInfo?.contextWindow);
-  const compaction: CompactionSettings = { ...derived, ...(options.compaction ?? {}) };
+  const explicit = options.compaction;
+  const compaction: CompactionSettings =
+    explicit != null &&
+    (explicit.enabled === false ||
+      (explicit.reserveTokens !== undefined &&
+        explicit.keepRecentTokens !== undefined &&
+        explicit.backgroundTokens !== undefined))
+      ? { ...explicit }
+      : { ...resolveCompactionSettings(modelInfo?.contextWindow), ...(explicit ?? {}) };
   const sections: PromptSection[] = [
     systemSection(options.systemPrompt),
     ...(options.rules == null ? [] : [rulesSection(options.rules)]),
@@ -76,8 +86,8 @@ export async function openRuntime(options: RuntimeOptions): Promise<AgentRuntime
       models: options.models,
       model: options.model,
       ...(options.thinkingLevel == null ? {} : { thinkingLevel: options.thinkingLevel }),
-      reserveTokens: compaction.reserveTokens ?? derived.reserveTokens ?? 4_096,
       ...(options.onCompactionError == null ? {} : { onError: options.onCompactionError }),
+      ...(options.onCompact == null ? {} : { onCompact: options.onCompact }),
     }),
   ];
 

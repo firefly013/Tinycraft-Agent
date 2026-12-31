@@ -120,6 +120,7 @@ export class MovementAscend extends Movement {
       return COST_INF
     }
     totalCost += MovementHelper.getMiningDurationTicks(context, destX, y + 2, destZ, true)
+    totalCost += context.waterPathPenalty(x, y, z, destX, y + 1, destZ)
     return totalCost
   }
 

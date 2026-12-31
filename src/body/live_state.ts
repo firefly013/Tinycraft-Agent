@@ -16,8 +16,8 @@ import {
 } from './combat_math.ts';
 import { isInWaterAt, isNonMobEntity, scanThreatContext, type MobSighting, type ThreatScan } from './threat.ts';
 import { vanillaMobData } from './vanilla_data.ts';
-import { readItemIdentity } from './items.ts';
-import { nearestBlocksLoaded, type LoadedBlockFilter } from './ores.ts';
+import { isInventorySynced, readItemIdentity } from './items.ts';
+import { scanLoadedBlocks, type LoadedBlockFilter } from './ores.ts';
 import {
   KEY_BLOCK_SET,
   PERCEPTION_RADIUS,
@@ -45,7 +45,35 @@ const { Vec3 } = require('vec3') as { Vec3: new (x: number, y: number, z: number
  */
 const Vec3Of = (p: { x: number; y: number; z: number }): unknown => new Vec3(p.x, p.y, p.z);
 
-const ROMAN = ['I', 'II', 'III', 'IV', 'V'] as const;
+const ROMAN_PAIRS: ReadonlyArray<readonly [number, string]> = [
+  [1000, 'M'],
+  [900, 'CM'],
+  [500, 'D'],
+  [400, 'CD'],
+  [100, 'C'],
+  [90, 'XC'],
+  [50, 'L'],
+  [40, 'XL'],
+  [10, 'X'],
+  [9, 'IX'],
+  [5, 'V'],
+  [4, 'IV'],
+  [1, 'I'],
+];
+
+/** 正整数转罗马数字；超出 1–3999 返回 null（由调用方明确写“等级N”，不截断）。 */
+function romanNumeral(value: number): string | null {
+  if (!Number.isInteger(value) || value <= 0 || value > 3999) return null;
+  let remaining = value;
+  let out = '';
+  for (const [amount, symbol] of ROMAN_PAIRS) {
+    while (remaining >= amount) {
+      out += symbol;
+      remaining -= amount;
+    }
+  }
+  return out;
+}
 
 /**
  * 药水效果。mineflayer 只给 `{id, amplifier, duration}` —— **没有名字**，
@@ -80,8 +108,13 @@ function effectsOf(bot: Record<string, unknown>, entity: Record<string, unknown>
     const name = str(e.name) ?? str(entry?.displayName) ?? str(entry?.name) ?? (id != null ? `effect#${id}` : null);
     if (name == null) continue;
     const amplifier = num(e.amplifier);
-    // 协议里 amplifier 0 = I 级，所以罗马数字下标就是 amplifier 本身。
-    const level = amplifier != null && amplifier >= 0 ? ` ${ROMAN[Math.min(amplifier, ROMAN.length - 1)]}` : '';
+    // 协议里 amplifier 0 = I 级：等级 = amplifier + 1，任意等级都完整显示（VI、IX…不截断）。
+    let level = '';
+    if (amplifier != null && amplifier >= 0) {
+      const levelNumber = amplifier + 1;
+      const roman = Number.isInteger(amplifier) ? romanNumeral(levelNumber) : null;
+      level = roman != null ? ` ${roman}` : ` 等级${levelNumber}`;
+    }
     const ticks = num(e.duration);
     out.push(`${name}${level}${ticks != null ? ` ${Math.round(ticks / 20)}s` : ''}`);
   }
@@ -144,11 +177,12 @@ export interface SampleContext {
   goal?: string | null;
   currentAction?: string | null;
   /**
-   * 背包数据是否已经同步过（**默认 true**，兼容老调用方）。
+   * 显式覆盖背包是否已同步；省略时走真实 bot 的协议同步信号（`isInventorySynced(bot)`）：
+   * 真实 mineflayer bot 收到 `window_items`(windowId=0) 前为未同步，简化假 bot 显式给出
+   * slots/装备数组时视为已知。为 false 时渲染层写"未同步"，不把空清单当成空背包。
    *
    * 真机 2026-10-18：进程重启后第一份快照读成 `Backpack: empty` / `Held: main empty`，
    * 而玩家数据里 dirt×11 好端端躺着——模型据此以为自己丢了全部家当、从零重采。
-   * 这个字段为 false 时，渲染层必须写"还没同步上来（**不是空的**）"。
    */
   inventorySynced?: boolean;
   /** 身体扫描/追踪器共享的同一次威胁上下文；缺失时快照自己单次扫描一次。 */
@@ -188,7 +222,9 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     entities: [],
     entitiesPower: null,
     selfPower: null,
-    samplingKnown: false,
+    entitiesKnown: false,
+    blocksKnown: false,
+    fluidsKnown: false,
     blocks: [],
     fluids: [],
     screenshot: { ref: null, unavailableReason: 'no vision data yet' },
@@ -202,7 +238,6 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     const position = finitePosition(pos);
     const feet =
       position == null ? null : { x: Math.floor(position.x), y: Math.floor(position.y), z: Math.floor(position.z) };
-    empty.samplingKnown = feet != null;
 
     const hasBlockAt = typeof (bot as { blockAt?: unknown }).blockAt === 'function';
     empty.body = {
@@ -235,7 +270,7 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     const usedDurability = mainHandIdentity?.durabilityUsed ?? null;
     const maxDurability = mainHandIdentity?.durabilityMax ?? null;
     const rawMax = num(heldItem?.maxDurability);
-    const inventorySynced = ctx.inventorySynced !== false;
+    const inventorySynced = ctx.inventorySynced ?? isInventorySynced(bot);
     empty.held = {
       synced: inventorySynced,
       mainHand: mainHandIdentity == null ? null : { ...mainHandIdentity, slot: heldIndex, held: true },
@@ -303,8 +338,12 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     };
 
     const threatContext = feet == null ? null : (ctx.threatContext ?? buildThreatContext(bot));
-    const seen = feet != null && threatContext != null ? sampleEntities(bot, feet, threatContext) : [];
-    let powerKnown = threatContext != null && threatContext.threatsKnown;
+    const sampled =
+      feet != null && threatContext != null
+        ? sampleEntities(bot, feet, threatContext)
+        : { entities: [] as LiveEntity[], known: false, playersKnown: false };
+    const seen = sampled.entities;
+    let powerKnown = threatContext != null && threatContext.threatsKnown && sampled.known;
     let powerSum = 0;
     for (const entity of seen) {
       if (entity.threat !== true) continue;
@@ -313,21 +352,29 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
     }
     empty.entitiesPower = powerKnown ? Math.round(powerSum * 10) / 10 : null;
     empty.entities = seen;
+    empty.entitiesKnown = feet != null && sampled.known;
 
-    const found = feet == null ? [] : sampleBlocks(bot, feet);
-    empty.blocks = found;
+    const sampledBlocks = feet == null ? { blocks: [] as LiveBlock[], known: false } : sampleBlocks(bot, feet);
+    empty.blocks = sampledBlocks.blocks;
+    empty.blocksKnown = sampledBlocks.known;
 
     // 造黑曜石/传送门要的水和岩浆通常离得远，关键方块里看不见；
     // 直接扫描**全已加载区块**找最近源头（不先用半径/最近 N 个液体方块预筛，
     // 否则近处流动液体可能挡住真正的水源，见下方 fluids 文案）。
     // 桶只从源方块取液体：流动的水/岩浆舀不起来，所以只报 level 0 的源头。
     empty.fluids = [];
+    let fluidsKnown = feet != null;
     if (feet != null) {
       for (const fluid of ['water', 'lava'] as const) {
         try {
-          const nearest = nearestBlocksLoaded(bot as any, fluid, 1, fluidSourceFilter(bot, fluid))[0];
-          const bp = nearest?.position;
-          if (bp == null) continue;
+          const scan = scanLoadedBlocks(bot as any, fluid, 1, fluidSourceFilter(bot, fluid));
+          if (!scan.known) fluidsKnown = false;
+          const nearest = scan.blocks[0];
+          const bp = finitePosition(nearest?.position);
+          if (bp == null) {
+            if (nearest != null) fluidsKnown = false;
+            continue;
+          }
           empty.fluids.push({
             name: fluid,
             distance: Math.round(dist3(bp.x, bp.y, bp.z, feet.x, feet.y, feet.z) * 10) / 10,
@@ -336,10 +383,13 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
             z: bp.z,
           });
         } catch {
-          // 扫描失败不影响快照。
+          // 液体扫描异常 = 液体扫描未知，不把空结果当“没有液体”。
+          fluidsKnown = false;
         }
       }
     }
+    // 三类世界采样各自记录完整性，渲染层按类别如实展示已采到的条目与未知说明。
+    empty.fluidsKnown = fluidsKnown;
 
     empty.screenshot = screenshotOf(ctx.vision);
 
@@ -350,7 +400,10 @@ export function sampleLiveState(ctx: SampleContext): LiveState {
       posture: postureOf(bot),
     };
   } catch {
-    // 半截快照也照常返回：调用方看到的是 null/unknown，而不是一次异常。
+    // 半截快照也照常返回，但三类世界采样都标未知（保留已读字段，不把未采样/部分当完整或 0）。
+    empty.entitiesKnown = false;
+    empty.blocksKnown = false;
+    empty.fluidsKnown = false;
   }
   return empty;
 }
@@ -464,51 +517,76 @@ function lightOf(
     // （半夜也是 15），判断"这里暗不暗"还得看白天黑夜：夜里天光不照亮。
     const blockLight = num(block?.light);
     const skyLight = num(block?.skyLight);
-    if (blockLight == null && skyLight == null) return { light: null, lightConfidence: 'unknown' };
-    const sky = isNightNow(bot) ? 0 : skyLight;
-    const light =
-      blockLight != null && sky != null
-        ? Math.max(blockLight, sky)
-        : blockLight != null
-          ? blockLight
-          : sky != null
-            ? sky
-            : null;
+    // 读不到时辰就不能判断天光贡献（不能把 skyLight 当天光直接冒充当前光照）。
+    const night = isNightNow(bot);
+    if (night == null) return { light: null, lightConfidence: 'unknown' };
+    let light: number | null;
+    if (night) {
+      // 夜里天光贡献为 0，只由方块光决定；方块光读不到就是未知。
+      light = blockLight;
+    } else {
+      // 白天：方块光与天光取大；天光读不到时无法确定总亮度（方块光再高也可能被天光盖过）。
+      light = skyLight == null ? null : blockLight == null ? skyLight : Math.max(blockLight, skyLight);
+    }
     if (light == null) return { light: null, lightConfidence: 'unknown' };
     const exposed = skyExposed(bot, feet);
+    // 露天状态不可读时如实降级（不能把未读方块当成露天）。
     return { light, lightConfidence: exposed == null ? 'unknown' : 'high' };
   } catch {
     return { light: null, lightConfidence: 'unknown' };
   }
 }
 
-/** 是否夜里（与 edges 的 isNight 同一套阈值）。 */
-function isNightNow(bot: Record<string, unknown>): boolean {
+/** 是否夜里（与 edges 的 isNight 同一套阈值）；时间不可读返回 null（未知）。 */
+function isNightNow(bot: Record<string, unknown>): boolean | null {
   const timeOfDay = num((bot['time'] as { timeOfDay?: unknown } | undefined)?.timeOfDay);
-  return timeOfDay != null && timeOfDay >= 12542 && timeOfDay < 23460;
+  if (timeOfDay == null) return null;
+  return timeOfDay >= 12542 && timeOfDay < 23460;
+}
+
+/** 方块是否阻挡天光：air/可透方块为 false，实心遮挡为 true，读不到为 null（未知）。 */
+function skyBlockState(block: unknown): boolean | null {
+  if (typeof block === 'string') {
+    const name = block.toLowerCase().replace(/^minecraft:/, '');
+    if (name === '') return null;
+    return !(name === 'air' || name === 'cave_air' || name === 'void_air');
+  }
+  if (block == null || typeof block !== 'object') return null;
+  const b = block as { name?: unknown; transparent?: unknown };
+  const rawName = typeof b.name === 'string' ? b.name.toLowerCase().replace(/^minecraft:/, '') : null;
+  if (rawName === 'air' || rawName === 'cave_air' || rawName === 'void_air') return false;
+  if (b.transparent === true) return false;
+  if (b.transparent === false) return true;
+  if (rawName != null && rawName !== '') return true;
+  return null;
 }
 
 /**
- * 头顶是否露天。**读不到任何柱状数据时返回 null**（无法判断），
- * 不要像以前那样把"没数据"当成露天——那会把置信度抬到 high。
+ * 头顶是否露天：从脚上方一直扫描到真实遮挡或世界顶（bot.game.minY + bot.game.height）。
+ * 不设固定扫描高度上限；中途读不到方块（未加载/异常）、世界高度不可读或方块状态不可读时
+ * 返回 null（未知），不把“没数据”当成露天。扫描受真实世界高度约束。
  */
-function skyExposed(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): boolean | null {
+export function skyExposed(
+  record: Record<string, unknown>,
+  feet: { x: number; y: number; z: number } | null | undefined,
+): boolean | null {
   try {
-    const blockAt = (bot as { blockAt?: (p: unknown) => unknown }).blockAt;
+    if (feet == null) return null;
+    const blockAt = (record as { blockAt?: (p: unknown) => unknown }).blockAt;
     if (typeof blockAt !== 'function') return null;
-    let sawData = false;
-    for (let y = 1; y <= 10; y++) {
-      const above = blockAt.call(bot, Vec3Of({ x: feet.x, y: feet.y + y, z: feet.z })) as {
-        name?: unknown;
-        transparent?: unknown;
-      } | null;
-      if (above == null) continue;
-      sawData = true;
-      if (above.name === 'air' || above.name === 'cave_air') continue;
-      if (above.transparent === true) continue;
-      return false;
+    const game = record['game'] as { minY?: unknown; height?: unknown } | null | undefined;
+    const minY = num(game?.minY);
+    const height = num(game?.height);
+    if (minY == null || height == null || height <= 0) return null;
+    const maxY = minY + height;
+    for (let y = feet.y + 1; y < maxY; y++) {
+      const above = blockAt.call(record, Vec3Of({ x: feet.x, y, z: feet.z }));
+      if (above == null) return null;
+      const state = skyBlockState(above);
+      if (state === null) return null;
+      if (state) return false;
     }
-    return sawData ? true : null;
+    return true;
   } catch {
     return null;
   }
@@ -583,9 +661,30 @@ function mobPowerFor(
   registry: unknown,
 ): number | undefined {
   if (identity.nonMob) return undefined;
-  if (sighting != null) return mobPower(sighting);
+  if (sighting != null) {
+    // 战斗数值含未知占位估算（物种/体型/周期未知等）时不给战力，不编造数值。
+    if (sighting.known === false) return undefined;
+    return mobPower(sighting);
+  }
   if (vanillaMobData(identity.name) == null) return undefined;
-  return mobPowerFromStats(mobCombatStats(identity.name, raw, registry));
+  const stats = mobCombatStats(identity.name, raw, registry);
+  if (stats.known === false) return undefined;
+  return mobPowerFromStats(stats);
+}
+
+/** 这条实体是否可能是玩家（读不到身份字段时保守按“可能是”处理）。 */
+function entityCouldBePlayer(raw: Record<string, unknown>): boolean {
+  try {
+    if (str(raw['username']) != null) return true;
+    for (const field of ['name', 'type', 'kind'] as const) {
+      const value = str(raw[field]);
+      if (value != null && value.toLowerCase() === 'player') return true;
+    }
+    return false;
+  } catch {
+    // 身份字段读取抛错：不能排除它是玩家，按可能影响玩家集合处理。
+    return true;
+  }
 }
 
 /**
@@ -594,18 +693,36 @@ function mobPowerFor(
  * 感知半径内的实体全部列出；半径外但属于威胁集合的实体也按真实实体列出（按 id 去重），
  * 威胁范围不被感知半径截断。`threat` 只在实体属于威胁集合时为 true；
  * `entitiesPower` 汇总只取 threat === true 的实体。
+ * `known` 是实体列表完整性；`playersKnown` 只关心附近玩家列表：跳过的坏实体若明确不是
+ * 玩家（名字/类型可读且非 player），不影响玩家列表完整性。
  */
 function sampleEntities(
   bot: Record<string, unknown>,
   feet: { x: number; y: number; z: number },
   threatContext?: EntityThreatContext,
-): LiveEntity[] {
+): { entities: LiveEntity[]; known: boolean; playersKnown: boolean } {
   const out: LiveEntity[] = [];
   const seenIds = new Set<number>();
+  let known = true;
+  let playersKnown = true;
+  const markSkipped = (raw: unknown): void => {
+    known = false;
+    if (raw == null || typeof raw !== 'object' || entityCouldBePlayer(raw as Record<string, unknown>)) {
+      playersKnown = false;
+    }
+  };
   try {
     const entities = (bot as { entities?: Record<string, unknown> }).entities ?? {};
     const selfId = (bot as { entity?: { id?: unknown } }).entity?.id;
-    for (const raw of Object.values(entities)) {
+    const keys = Object.keys(entities);
+    for (const key of keys) {
+      let raw: unknown;
+      try {
+        raw = entities[key];
+      } catch {
+        markSkipped(null);
+        continue;
+      }
       const e = raw as {
         id?: unknown;
         name?: unknown;
@@ -615,65 +732,96 @@ function sampleEntities(
         username?: unknown;
         position?: { x: number; y: number; z: number } | null;
         health?: unknown;
-      };
-      if (e == null || e.id === selfId) continue;
-      const position = finitePosition(e.position);
-      if (position == null) continue;
-      const id = Number(e.id);
-      if (!Number.isFinite(id)) continue;
-      const d = dist3(position.x, position.y, position.z, feet.x, feet.y, feet.z);
-      const threatSighting = threatContext?.threats.get(id);
-      if (d > PERCEPTION_RADIUS && threatSighting == null) continue;
-      if (seenIds.has(id)) continue;
-      seenIds.add(id);
-      const identity = entityIdentity(e as Record<string, unknown>);
-      const sighting = identity.nonMob ? undefined : (threatSighting ?? threatContext?.candidates.get(id));
-      const isThreat = !identity.nonMob && threatSighting != null;
-      const power =
-        threatContext == null
-          ? undefined
-          : mobPowerFor(identity, e as Record<string, unknown>, sighting, bot['registry']);
-      out.push({
-        id,
-        name: identity.name,
-        kind: str(e.kind ?? e.type),
-        distance: Math.round(d * 10) / 10,
-        x: position.x,
-        y: position.y,
-        z: position.z,
-        // mineflayer 不给实体填 `health`（entities.js 里零命中）→ 恒为 null，
-        // 渲染时会省略 `hp`。留字段是为了将来有来源时不必改结构。
-        health: num(e.health),
-        ...(power === undefined ? {} : { power }),
-        ...(isThreat ? { threat: true } : {}),
-        ...(identity.tag === undefined ? {} : { tag: identity.tag }),
-      });
+      } | null;
+      if (e == null) continue;
+      try {
+        if (selfId != null && e.id === selfId) continue;
+        const position = finitePosition(e.position);
+        if (position == null) {
+          // 实体存在但坐标读不到：跳过该条，同时整个实体采样不再宣称完整可知。
+          markSkipped(raw);
+          continue;
+        }
+        const id = Number(e.id);
+        if (!Number.isFinite(id)) {
+          markSkipped(raw);
+          continue;
+        }
+        const d = dist3(position.x, position.y, position.z, feet.x, feet.y, feet.z);
+        const threatSighting = threatContext?.threats.get(id);
+        if (d > PERCEPTION_RADIUS && threatSighting == null) continue;
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+        const identity = entityIdentity(e as Record<string, unknown>);
+        const sighting = identity.nonMob ? undefined : (threatSighting ?? threatContext?.candidates.get(id));
+        const isThreat = !identity.nonMob && threatSighting != null;
+        const power =
+          threatContext == null
+            ? undefined
+            : mobPowerFor(identity, e as Record<string, unknown>, sighting, bot['registry']);
+        out.push({
+          id,
+          name: identity.name,
+          kind: str(e.kind ?? e.type),
+          distance: Math.round(d * 10) / 10,
+          x: position.x,
+          y: position.y,
+          z: position.z,
+          // mineflayer 不给实体填 `health`（entities.js 里零命中）→ 恒为 null，
+          // 渲染时会省略 `hp`。留字段是为了将来有来源时不必改结构。
+          health: num(e.health),
+          ...(power === undefined ? {} : { power }),
+          ...(isThreat ? { threat: true } : {}),
+          ...(identity.tag === undefined ? {} : { tag: identity.tag }),
+        });
+      } catch {
+        // 单条实体读取失败：跳过它并保留其它实体，同时按它是否可能是玩家影响完整性。
+        markSkipped(raw);
+      }
     }
   } catch {
-    // 感知失败不影响快照其余部分。
+    // 感知半途失败：保留已采到的部分，同时标记未知（不把部分/空当完整结果）。
+    known = false;
+    playersKnown = false;
   }
   out.sort((a, b) => a.distance - b.distance);
-  return out;
+  return { entities: out, known, playersKnown };
 }
+
+/**
+ * 最近一次成功的附近玩家采样（按 bot 生命周期回收）。采样失败时返回上次结果，
+ * 避免把“读不到”误报成“没有玩家”而触发假的 player.near exit。
+ */
+const nearbyPlayersCache = new WeakMap<object, Array<{ name: string; distance: number }>>();
 
 /**
  * 感知半径内的玩家（排除自己）：`player.near` 条件的数据源。
  *
  * 与快照走**同一份实体采样**（sampleEntities）——不另开 `bot.players` 路径，
  * 同一件事不会出现两套真源（A5 末条）。距离/名字/坐标都来自同一次遍历。
+ * 只被“可能是玩家的坏实体”阻断（返回上次成功结果，不产生假的离开事件）；
+ * 一路成功（包括确认无玩家）就更新缓存，坏实体恢复后能重新更新。
  */
 export function sampleNearbyPlayers(bot: unknown): Array<{ name: string; distance: number }> {
+  const cacheKey = bot != null && typeof bot === 'object' ? (bot as object) : null;
+  const cached = cacheKey == null ? undefined : nearbyPlayersCache.get(cacheKey);
   try {
     const entity = (bot as { entity?: { position?: { x: number; y: number; z: number } } }).entity;
     const position = finitePosition(entity?.position);
-    if (position == null) return [];
+    if (position == null) return cached ?? [];
+    const rawEntities = (bot as { entities?: unknown }).entities;
+    if (rawEntities == null || typeof rawEntities !== 'object') return cached ?? [];
     const feet = { x: Math.floor(position.x), y: Math.floor(position.y), z: Math.floor(position.z) };
-    return sampleEntities(bot as Record<string, unknown>, feet)
-      .filter((sampled) => sampled.tag === 'player')
-      .map((sampled) => ({ name: sampled.name, distance: sampled.distance }));
+    const sampled = sampleEntities(bot as Record<string, unknown>, feet);
+    if (!sampled.playersKnown) return cached ?? [];
+    const players = sampled.entities
+      .filter((entry) => entry.tag === 'player')
+      .map((entry) => ({ name: entry.name, distance: entry.distance }));
+    if (cacheKey != null) nearbyPlayersCache.set(cacheKey, players);
+    return players;
   } catch {
-    // 采样失败不影响调用方：本轮当作没有玩家靠近。
-    return [];
+    // 采样失败 = 未知：保留上次已知玩家（不误发 exit），从未采样成功则空。
+    return cached ?? [];
   }
 }
 
@@ -734,11 +882,15 @@ function mergeVeins(cells: readonly LiveBlock[]): LiveBlock[] {
  * 只读 `KEY_BLOCK_SET` 里的名字；空间剪枝只跳过必然在球外的格。
  * 采样结果里矿石做 26 邻域同名矿脉合并（mergeVeins，A4），非矿关键方块逐格保留。
  */
-function sampleBlocks(bot: Record<string, unknown>, feet: { x: number; y: number; z: number }): LiveBlock[] {
+function sampleBlocks(
+  bot: Record<string, unknown>,
+  feet: { x: number; y: number; z: number },
+): { blocks: LiveBlock[]; known: boolean } {
   const out: LiveBlock[] = [];
+  let known = true;
   try {
     const blockAt = (bot as { blockAt?: (p: unknown) => unknown }).blockAt;
-    if (typeof blockAt !== 'function') return out;
+    if (typeof blockAt !== 'function') return { blocks: [], known: false };
     const r = Math.ceil(PERCEPTION_RADIUS);
     const r2 = PERCEPTION_RADIUS * PERCEPTION_RADIUS;
     // 剪枝（只跳过"必然会被最后那行 `d <= PERCEPTION_RADIUS` 丢掉"的迭代）：
@@ -762,17 +914,32 @@ function sampleBlocks(bot: Record<string, unknown>, feet: { x: number; y: number
           } catch {
             block = null;
           }
-          const name = str(block?.name);
-          if (name == null || !KEY_BLOCK_SET.has(name)) continue;
+          if (block == null) {
+            // 未加载/读不到这一格：保留其它已采到的方块，但不能声称方块采样完整。
+            known = false;
+            continue;
+          }
+          let name: string | null = null;
+          try {
+            name = str(block.name);
+          } catch {
+            name = null;
+          }
+          if (name == null) {
+            known = false;
+            continue;
+          }
+          if (!KEY_BLOCK_SET.has(name)) continue;
           const d = dist3(x, y, z, feet.x, feet.y, feet.z);
           if (d <= PERCEPTION_RADIUS) out.push({ name, distance: Math.round(d * 10) / 10, x, y, z });
         }
       }
     }
   } catch {
-    // 同上，失败不牵连。
+    // 方块采样异常：保留已采到的部分，但标记未知（不把空/部分当完整结果）。
+    known = false;
   }
-  return mergeVeins(out);
+  return { blocks: mergeVeins(out), known };
 }
 
 /** 最近一帧截图及其拍摄时朝向/颜色统计；没拍到就写明确的 unavailableReason。 */

@@ -35,7 +35,7 @@ import {
   registry,
   snapshotSettings,
   worldHeight
-} from "../chunk-BUN6GPND.mjs";
+} from "../chunk-CXX6TP6Y.mjs";
 import {
   Direction,
   Mth
@@ -556,10 +556,19 @@ var CachedRegion = class _CachedRegion {
 };
 
 // src/api/pathing/goals/goalSupport.ts
+function goalIsInGoal(goal, x, y, z, world) {
+  if (world !== void 0 && world !== null) {
+    const aware = goal;
+    if (typeof aware.isInGoalWithWorld === "function") {
+      return aware.isInGoalWithWorld(x, y, z, world);
+    }
+  }
+  return goal.isInGoal(x, y, z);
+}
 var CODECS_KEY = /* @__PURE__ */ Symbol.for("baritone-mf.goalCodecs");
 function goalCodecs() {
-  const host = globalThis;
-  const existing = host[CODECS_KEY];
+  const host2 = globalThis;
+  const existing = host2[CODECS_KEY];
   if (existing instanceof Map) {
     return existing;
   }
@@ -567,7 +576,7 @@ function goalCodecs() {
     throw new Error("Global goal codec registry is not a Map");
   }
   const codecs = /* @__PURE__ */ new Map();
-  host[CODECS_KEY] = codecs;
+  host2[CODECS_KEY] = codecs;
   return codecs;
 }
 function registerGoalCodec(type, fromJSON) {
@@ -1172,6 +1181,9 @@ var GoalComposite = class _GoalComposite {
     }
     return false;
   }
+  isInGoalWithWorld(x, y, z, world) {
+    return this.goalList.some((goal) => goalIsInGoal(goal, x, y, z, world));
+  }
   heuristic(x, y, z) {
     const [px, py, pz] = resolvePosition(x, y, z);
     let min = Number.MAX_VALUE;
@@ -1700,6 +1712,9 @@ var JankyGoalComposite = class _JankyGoalComposite {
   isInGoal(x, y, z) {
     return this.primary.isInGoal(x, y, z) || this.fallback.isInGoal(x, y, z);
   }
+  isInGoalWithWorld(x, y, z, world) {
+    return goalIsInGoal(this.primary, x, y, z, world) || goalIsInGoal(this.fallback, x, y, z, world);
+  }
   heuristic(x, y, z) {
     const [px, py, pz] = resolvePosition(x, y, z);
     return this.primary.heuristic(px, py, pz);
@@ -1749,6 +1764,256 @@ var GoalXZMaintainY = class extends GoalXZ {
 };
 registerGoalCodec("GoalXZMaintainY", (json) => {
   return new GoalXZMaintainY(jsonNumber(json, "x"), jsonNumber(json, "z"));
+});
+
+// src/api/pathing/goals/GoalPlaceBlock.ts
+import { Vec3 } from "vec3";
+
+// src/api/utils/HitResult.ts
+var BlockHitResult = class {
+  constructor(location, direction, blockPos, inside = false, miss = false) {
+    this.location = location;
+    this.direction = direction;
+    this.blockPos = blockPos;
+    this.inside = inside;
+    this.miss = miss;
+  }
+  location;
+  direction;
+  blockPos;
+  inside;
+  miss;
+  getType() {
+    return "BLOCK" /* BLOCK */;
+  }
+  getLocation() {
+    return this.location;
+  }
+  getDirection() {
+    return this.direction;
+  }
+  getBlockPos() {
+    return this.blockPos;
+  }
+  isInside() {
+    return this.inside;
+  }
+  isMiss() {
+    return this.miss;
+  }
+};
+var MissHitResult = class {
+  constructor(location) {
+    this.location = location;
+  }
+  location;
+  getType() {
+    return "MISS" /* MISS */;
+  }
+  getLocation() {
+    return this.location;
+  }
+};
+
+// src/api/pathing/goals/GoalPlaceBlock.ts
+var DEFAULT_RANGE = 3;
+var HEAD_HEIGHT = 1.62;
+function faceDirections(options) {
+  if (options.faces === void 0) {
+    return [...Direction.values()];
+  }
+  return [...options.faces];
+}
+function shapeFaceCenters(state, faceDir) {
+  const centers = [];
+  for (const shape of state.getShapes()) {
+    if (shape.length !== 6) {
+      continue;
+    }
+    const x1 = shape[0];
+    const y1 = shape[1];
+    const z1 = shape[2];
+    const x2 = shape[3];
+    const y2 = shape[4];
+    const z2 = shape[5];
+    const halfX = (x2 - x1) / 2;
+    const halfY = (y2 - y1) / 2;
+    const halfZ = (z2 - z1) / 2;
+    const cx = (x1 + x2) / 2 + halfX * faceDir.getStepX();
+    const cy = (y1 + y2) / 2 + halfY * faceDir.getStepY();
+    const cz = (z1 + z2) / 2 + halfZ * faceDir.getStepZ();
+    centers.push(new Vec3(cx, cy, cz));
+  }
+  return centers;
+}
+var GoalPlaceBlock = class _GoalPlaceBlock {
+  x;
+  y;
+  z;
+  range;
+  rangeSq;
+  LOS;
+  faces;
+  boundWorld;
+  constructor(a, b, c, d) {
+    let options;
+    if (typeof a === "number") {
+      this.x = Math.floor(a);
+      this.y = Math.floor(b);
+      this.z = Math.floor(c);
+      options = d ?? {};
+    } else {
+      this.x = a.x;
+      this.y = a.y;
+      this.z = a.z;
+      if (b !== void 0 && typeof b.getBlockState === "function") {
+        const world = b;
+        const explicit = c ?? {};
+        options = { ...explicit, world: explicit.world ?? world };
+      } else {
+        options = b ?? {};
+      }
+    }
+    const range = options.range ?? DEFAULT_RANGE;
+    if (!Number.isFinite(range) || range < 0) {
+      throw new Error(`Invalid GoalPlaceBlock range: ${String(range)}`);
+    }
+    this.range = range;
+    this.rangeSq = range * range;
+    this.LOS = options.LOS ?? true;
+    this.faces = faceDirections(options);
+    this.boundWorld = options.world ?? null;
+  }
+  getGoalPos() {
+    return new BlockPos(this.x, this.y, this.z);
+  }
+  withinRange(px, py, pz) {
+    const dx = px - this.x;
+    const dy = py - this.y;
+    const dz = pz - this.z;
+    if (dx * dx + dy * dy + dz * dz > this.rangeSq) {
+      return false;
+    }
+    return !(Math.abs(dx) + Math.abs(dy < 0 ? dy + 1 : dy) + Math.abs(dz) < 1);
+  }
+  isInGoal(x, y, z) {
+    const [px, py, pz] = resolvePosition(x, y, z);
+    if (this.boundWorld !== null) {
+      return this.isInGoalWithWorld(px, py, pz, this.boundWorld);
+    }
+    return this.withinRange(px, py, pz);
+  }
+  isInGoalWithWorld(x, y, z, world) {
+    if (!this.withinRange(x, y, z)) {
+      return false;
+    }
+    const head = new Vec3(x + 0.5, y + HEAD_HEIGHT, z + 0.5);
+    const reach = getGoalSettings().blockReachDistance.value;
+    for (const dir of this.faces) {
+      const ref = new BlockPos(this.x + dir.getStepX(), this.y + dir.getStepY(), this.z + dir.getStepZ());
+      const refState = world.getState(ref.x, ref.y, ref.z);
+      if (refState === null || refState.isAir()) {
+        continue;
+      }
+      const faceDir = dir.getOpposite();
+      const centers = shapeFaceCenters(refState, faceDir);
+      for (const localCenter of centers) {
+        const faceCenter = new Vec3(
+          ref.x + localCenter.x,
+          ref.y + localCenter.y,
+          ref.z + localCenter.z
+        );
+        const delta = faceCenter.minus(head);
+        const dist = delta.norm();
+        if (dist < 1e-6 || dist > reach) {
+          continue;
+        }
+        if (!this.LOS) {
+          return true;
+        }
+        const endpoint = head.plus(delta.scaled(reach / dist));
+        const hit = world.clip(head, endpoint, { block: "outline", fluid: "none" });
+        if (hit.getType() !== "BLOCK" /* BLOCK */) {
+          continue;
+        }
+        const blockHit = hit;
+        if (blockHit.getBlockPos().equals(ref) && blockHit.getDirection() === faceDir) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  heuristic(x, y, z) {
+    const [px, py, pz] = resolvePosition(x, y, z);
+    const xDiff = px - this.x;
+    const yDiff = py - this.y;
+    const zDiff = pz - this.z;
+    return GoalBlock.calculate(xDiff, yDiff < 0 ? yDiff + 1 : yDiff, zDiff);
+  }
+  heuristicAtGoal() {
+    return 0;
+  }
+  equals(o) {
+    if (this === o) {
+      return true;
+    }
+    if (!(o instanceof _GoalPlaceBlock) || o.constructor !== this.constructor) {
+      return false;
+    }
+    if (this.x !== o.x || this.y !== o.y || this.z !== o.z || this.range !== o.range || this.LOS !== o.LOS || this.faces.length !== o.faces.length) {
+      return false;
+    }
+    for (let i = 0; i < this.faces.length; i++) {
+      if (this.faces[i] !== o.faces[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  toString() {
+    return `GoalPlaceBlock{x=${maybeCensor(this.x)},y=${maybeCensor(this.y)},z=${maybeCensor(this.z)},range=${this.range}}`;
+  }
+  toJSON() {
+    return {
+      type: "GoalPlaceBlock",
+      x: this.x,
+      y: this.y,
+      z: this.z,
+      range: this.range,
+      LOS: this.LOS,
+      faces: this.faces.map((face) => face.name)
+    };
+  }
+};
+registerGoalCodec("GoalPlaceBlock", (json) => {
+  const rawFaces = json.faces;
+  let faces;
+  if (rawFaces !== void 0) {
+    if (!Array.isArray(rawFaces) || rawFaces.some((face) => typeof face !== "string")) {
+      throw new Error("Invalid GoalPlaceBlock JSON: faces must be an array of direction names");
+    }
+    faces = rawFaces.map((name) => {
+      const direction = Direction.byName(name);
+      if (direction === null) {
+        throw new Error(`Invalid GoalPlaceBlock JSON: unknown face direction ${String(name)}`);
+      }
+      return direction;
+    });
+  }
+  const los = json.LOS;
+  if (los !== void 0 && typeof los !== "boolean") {
+    throw new Error("Invalid GoalPlaceBlock JSON: LOS must be a boolean");
+  }
+  const range = json.range === void 0 ? DEFAULT_RANGE : jsonNumber(json, "range");
+  return new GoalPlaceBlock(
+    new BlockPos(jsonNumber(json, "x"), jsonNumber(json, "y"), jsonNumber(json, "z")),
+    {
+      range,
+      ...los === void 0 ? {} : { LOS: los },
+      ...faces === void 0 ? {} : { faces }
+    }
+  );
 });
 
 // src/api/pathing/calc/IPath.ts
@@ -1856,6 +2121,10 @@ var CutoffPath = class extends IPath {
 
 // src/utils/pathing/PathBase.ts
 var PathBase = class extends IPath {
+  /** World view for world-aware goal checks when this path has one. */
+  goalWorld() {
+    return null;
+  }
   cutoffAtLoadedChunks(bsi0) {
     const settings = this.settings();
     if (settings === null || !settings.cutoffAtLoadBoundary.value) {
@@ -1880,7 +2149,7 @@ var PathBase = class extends IPath {
     if (this.length() < min) {
       return this;
     }
-    if (destination === null || destination.isInGoal(this.getDest().x, this.getDest().y, this.getDest().z)) {
+    if (destination === null || goalIsInGoal(destination, this.getDest().x, this.getDest().y, this.getDest().z, this.goalWorld())) {
       return this;
     }
     const factor = settings.pathCutoffFactor.value;
@@ -1913,7 +2182,7 @@ var PathNode = class {
   favor;
   constructor(x, y, z, goal) {
     this.previous = null;
-    this.cost = COST_INF;
+    this.cost = Number.POSITIVE_INFINITY;
     this.estimatedCostToGoal = goal.heuristic(x, y, z);
     if (Number.isNaN(this.estimatedCostToGoal)) {
       throw new Error(
@@ -2276,44 +2545,10 @@ var Rotation = class _Rotation {
 };
 
 // src/utils/RotationUtils.ts
-import { Vec3 as Vec33 } from "vec3";
-
-// src/api/utils/HitResult.ts
-var BlockHitResult = class {
-  constructor(location, direction, blockPos, inside = false, miss = false) {
-    this.location = location;
-    this.direction = direction;
-    this.blockPos = blockPos;
-    this.inside = inside;
-    this.miss = miss;
-  }
-  location;
-  direction;
-  blockPos;
-  inside;
-  miss;
-  getType() {
-    return "BLOCK" /* BLOCK */;
-  }
-  getLocation() {
-    return this.location;
-  }
-  getDirection() {
-    return this.direction;
-  }
-  getBlockPos() {
-    return this.blockPos;
-  }
-  isInside() {
-    return this.inside;
-  }
-  isMiss() {
-    return this.miss;
-  }
-};
+import { Vec3 as Vec34 } from "vec3";
 
 // src/utils/RayTraceUtils.ts
-import { Vec3 } from "vec3";
+import { Vec3 as Vec32 } from "vec3";
 function worldOfEntity(entity) {
   if (typeof entity.level === "function") return entity.level();
   if (typeof entity.getLevel === "function") return entity.getLevel();
@@ -2361,12 +2596,12 @@ var RayTraceUtils = class _RayTraceUtils {
     return world.clip(start, end, { block: "outline", fluid: "none" });
   }
   static inferSneakingEyePosition(entity) {
-    return new Vec3(entity.getX(), entity.getY() + entity.getEyeHeight("crouching"), entity.getZ());
+    return new Vec32(entity.getX(), entity.getY() + entity.getEyeHeight("crouching"), entity.getZ());
   }
 };
 
 // src/utils/VecUtils.ts
-import { Vec3 as Vec32 } from "vec3";
+import { Vec3 as Vec33 } from "vec3";
 function positionOf(entity) {
   const value = entity.position;
   return typeof value === "function" ? value.call(entity) : value;
@@ -2417,7 +2652,7 @@ var VecUtils = class _VecUtils {
     if (isBaseFireBlock(state)) {
       yDiff = 0;
     }
-    return new Vec32(
+    return new Vec33(
       pos.getX() + xDiff,
       pos.getY() + yDiff,
       pos.getZ() + zDiff
@@ -2432,7 +2667,7 @@ var VecUtils = class _VecUtils {
    * @see #calculateBlockCenter(WorldLike, BlockPos)
    */
   static getBlockPosCenter(pos) {
-    return new Vec32(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+    return new Vec33(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
   }
   /**
    * Gets the distance from the specified position to the assumed center of the specified block position.
@@ -2504,17 +2739,17 @@ var RotationUtils = class _RotationUtils {
    * Offsets from the root block position to the center of each side.
    */
   static BLOCK_SIDE_MULTIPLIERS = [
-    new Vec33(0.5, 0, 0.5),
+    new Vec34(0.5, 0, 0.5),
     // Down
-    new Vec33(0.5, 1, 0.5),
+    new Vec34(0.5, 1, 0.5),
     // Up
-    new Vec33(0.5, 0.5, 0),
+    new Vec34(0.5, 0.5, 0),
     // North
-    new Vec33(0.5, 0.5, 1),
+    new Vec34(0.5, 0.5, 1),
     // South
-    new Vec33(0, 0.5, 0.5),
+    new Vec34(0, 0.5, 0.5),
     // West
-    new Vec33(1, 0.5, 0.5)
+    new Vec34(1, 0.5, 0.5)
     // East
   ];
   constructor() {
@@ -2528,8 +2763,8 @@ var RotationUtils = class _RotationUtils {
    */
   static calcRotationFromCoords(orig, dest) {
     return _RotationUtils.calcRotationFromVec3d(
-      new Vec33(orig.getX(), orig.getY(), orig.getZ()),
-      new Vec33(dest.getX(), dest.getY(), dest.getZ())
+      new Vec34(orig.getX(), orig.getY(), orig.getZ()),
+      new Vec34(dest.getX(), dest.getY(), dest.getZ())
     );
   }
   /**
@@ -2572,7 +2807,7 @@ var RotationUtils = class _RotationUtils {
     const flatX = Math.sin(-rotation.getYaw() * _RotationUtils.DEG_TO_RAD_F - Math.PI);
     const pitchBase = -Math.cos(-rotation.getPitch() * _RotationUtils.DEG_TO_RAD_F);
     const pitchHeight = Math.sin(-rotation.getPitch() * _RotationUtils.DEG_TO_RAD_F);
-    return new Vec33(flatX * pitchBase, pitchHeight, flatZ * pitchBase);
+    return new Vec34(flatX * pitchBase, pitchHeight, flatZ * pitchBase);
   }
   /** @deprecated use calcLookDirectionFromRotation */
   static calcVec3dFromRotation(rotation) {
@@ -2630,7 +2865,7 @@ var RotationUtils = class _RotationUtils {
       possibleRotation = _RotationUtils.reachableOffset(
         ctx,
         pos,
-        new Vec33(pos.getX() + xDiff, pos.getY() + yDiff, pos.getZ() + zDiff),
+        new Vec34(pos.getX() + xDiff, pos.getY() + yDiff, pos.getZ() + zDiff),
         blockReachDistance,
         wouldSneak
       );
@@ -2828,7 +3063,7 @@ var BlockStateInterface = class _BlockStateInterface {
 };
 
 // src/api/utils/AABB.ts
-import { Vec3 as Vec34 } from "vec3";
+import { Vec3 as Vec35 } from "vec3";
 var AABB = class _AABB {
   constructor(minX, minY, minZ, maxX, maxY, maxZ) {
     this.minX = minX;
@@ -2851,7 +3086,7 @@ var AABB = class _AABB {
     return x >= this.minX && x <= this.maxX && y >= this.minY && y <= this.maxY && z >= this.minZ && z <= this.maxZ;
   }
   getCenter() {
-    return new Vec34(
+    return new Vec35(
       (this.minX + this.maxX) / 2,
       (this.minY + this.maxY) / 2,
       (this.minZ + this.maxZ) / 2
@@ -2908,7 +3143,7 @@ var AABB = class _AABB {
 };
 
 // src/pathing/movement/MovementHelper.ts
-import { Vec3 as Vec35 } from "vec3";
+import { Vec3 as Vec36 } from "vec3";
 
 // src/api/utils/MobEffects.ts
 var MobEffects = {
@@ -4003,6 +4238,9 @@ var MovementHelper = class _MovementHelper {
       if (mult >= COST_INF) {
         return COST_INF;
       }
+      if (!context.canBreakAt(x, y, z, state)) {
+        return COST_INF;
+      }
       if (_MovementHelper.avoidBreaking(context, x, y, z, state)) {
         return COST_INF;
       }
@@ -4133,7 +4371,7 @@ var MovementHelper = class _MovementHelper {
         const faceZ = (placeAt.getZ() + against1.getZ() + 1) * 0.5;
         const place = RotationUtils.calcRotationFromVec3d(
           wouldSneak ? RayTraceUtils.inferSneakingEyePosition(ctx.player()) : ctx.playerHead(),
-          new Vec35(faceX, faceY, faceZ),
+          new Vec36(faceX, faceY, faceZ),
           ctx.playerRotations()
         );
         const actual = baritone.getLookBehavior().getAimProcessor().peekRotation(place);
@@ -4589,10 +4827,11 @@ var MovementDownward = class _MovementDownward extends Movement {
     }
     const down = context.get(x, y - 1, z);
     const downBlock = down.getBlock();
+    const waterPenalty = context.waterPathPenalty(x, y, z, x, y - 1, z);
     if (downBlock.name === "ladder" || downBlock.name === "vine") {
-      return LADDER_DOWN_ONE_COST;
+      return LADDER_DOWN_ONE_COST + waterPenalty;
     } else {
-      return FALL_N_BLOCKS_COST[1] + MovementHelper.getMiningDurationTicks(context, x, y - 1, z, down, false);
+      return FALL_N_BLOCKS_COST[1] + MovementHelper.getMiningDurationTicks(context, x, y - 1, z, down, false) + waterPenalty;
     }
   }
   updateState(state) {
@@ -4645,11 +4884,12 @@ var MovementPillar = class _MovementPillar extends Movement {
     if (MovementHelper.isFenceGate(toBreakBlock)) {
       return COST_INF;
     }
+    const waterPenalty = context.waterPathPenalty(x, y, z, x, y + 1, z);
     let srcUp = null;
     if (MovementHelper.isWater(toBreak) && MovementHelper.isWater(fromState)) {
       srcUp = context.get(x, y + 1, z);
       if (MovementHelper.isWater(srcUp)) {
-        return LADDER_UP_ONE_COST;
+        return LADDER_UP_ONE_COST + waterPenalty;
       }
     }
     let placeCost = 0;
@@ -4688,9 +4928,9 @@ var MovementPillar = class _MovementPillar extends Movement {
       }
     }
     if (ladder) {
-      return LADDER_UP_ONE_COST + hardness * 5;
+      return LADDER_UP_ONE_COST + hardness * 5 + waterPenalty;
     } else {
-      return JUMP_ONE_BLOCK_COST + placeCost + context.jumpPenalty + hardness;
+      return JUMP_ONE_BLOCK_COST + placeCost + context.jumpPenalty + hardness + waterPenalty;
     }
   }
   updateState(state) {
@@ -4790,7 +5030,7 @@ var MovementPillar = class _MovementPillar extends Movement {
 };
 
 // src/pathing/movement/movements/MovementTraverse.ts
-import { Vec3 as Vec36 } from "vec3";
+import { Vec3 as Vec37 } from "vec3";
 var MovementTraverse = class _MovementTraverse extends Movement {
   /**
    * Did we have to place a bridge block or was it always there
@@ -4810,6 +5050,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
     return validPositionSet(this.src, this.dest);
   }
   static cost(context, x, y, z, destX, destZ) {
+    const waterPenalty = context.waterPathPenalty(x, y, z, destX, y, destZ);
     const pb0 = context.get(destX, y + 1, destZ);
     const pb1 = context.get(destX, y, destZ);
     const destOn = context.get(destX, y - 1, destZ);
@@ -4849,13 +5090,13 @@ var MovementTraverse = class _MovementTraverse extends Movement {
         if (!water && !sneaking && context.canSprint) {
           WC *= SPRINT_MULTIPLIER;
         }
-        return WC;
+        return WC + waterPenalty;
       }
       if (MovementHelper.isClimbable(srcDownBlock)) {
         hardness1 *= 5;
         hardness2 *= 5;
       }
-      return WC + hardness1 + hardness2;
+      return WC + hardness1 + hardness2 + waterPenalty;
     } else {
       if (MovementHelper.isClimbable(srcDownBlock)) {
         return COST_INF;
@@ -4884,7 +5125,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
             continue;
           }
           if (MovementHelper.canPlaceAgainst(context, againstX, againstY, againstZ)) {
-            return WC + placeCost + hardness1 + hardness2;
+            return WC + placeCost + hardness1 + hardness2 + waterPenalty;
           }
         }
         if (srcDownBlock.name === "soul_sand" || MovementHelper.isSlab(srcDownBlock) && srcDown.getValue("type") !== "double") {
@@ -4898,7 +5139,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
           return COST_INF;
         }
         WC = WC * (SNEAK_ONE_BLOCK_COST / WALK_ONE_BLOCK_COST);
-        return WC + placeCost + hardness1 + hardness2;
+        return WC + placeCost + hardness1 + hardness2 + waterPenalty;
       }
       return COST_INF;
     }
@@ -5053,7 +5294,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
         const goalLook = this.src.below();
         const backToFace = RotationUtils.calcRotationFromVec3d(
           this.ctx.playerHead(),
-          new Vec36(faceX, faceY, faceZ),
+          new Vec37(faceX, faceY, faceZ),
           this.ctx.playerRotations()
         );
         const pitch = backToFace.getPitch();
@@ -5186,6 +5427,7 @@ var MovementAscend = class _MovementAscend extends Movement {
       return COST_INF;
     }
     totalCost += MovementHelper.getMiningDurationTicks(context, destX, y + 2, destZ, true);
+    totalCost += context.waterPathPenalty(x, y, z, destX, y + 1, destZ);
     return totalCost;
   }
   updateState(state) {
@@ -5261,7 +5503,7 @@ var MovementAscend = class _MovementAscend extends Movement {
 };
 
 // src/pathing/movement/movements/MovementDescend.ts
-import { Vec3 as Vec37 } from "vec3";
+import { Vec3 as Vec38 } from "vec3";
 var MovementDescend = class _MovementDescend extends Movement {
   numTicks = 0;
   forceSafeModeFlag = false;
@@ -5328,7 +5570,7 @@ var MovementDescend = class _MovementDescend extends Movement {
     res.x = destX;
     res.y = y - 1;
     res.z = destZ;
-    res.cost = totalCost;
+    res.cost = totalCost + context.waterPathPenalty(x, y, z, destX, y - 1, destZ);
   }
   static dynamicFallCost(context, x, y, z, destX, destZ, frontBreak, below, res) {
     if (frontBreak !== 0 && MovementHelper.isFallingBlock(context.get(destX, y + 2, destZ).getBlock())) {
@@ -5349,6 +5591,9 @@ var MovementDescend = class _MovementDescend extends Movement {
       const unprotectedFallHeight = fallHeight - (y - effectiveStartHeight);
       const tentativeCost = WALK_OFF_BLOCK_COST + FALL_N_BLOCKS_COST[unprotectedFallHeight] + frontBreak + costSoFar;
       if (reachedMinimum && MovementHelper.isWater(ontoBlock) && !MovementHelper.isWaterloggedSolidTop(ontoBlock)) {
+        if (unprotectedFallHeight > context.maxFallHeightNoWater + 1) {
+          return false;
+        }
         if (!MovementHelper.canWalkThrough(context, destX, newY, destZ, ontoBlock)) {
           return false;
         }
@@ -5364,14 +5609,14 @@ var MovementDescend = class _MovementDescend extends Movement {
         res.x = destX;
         res.y = newY;
         res.z = destZ;
-        res.cost = tentativeCost;
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY, destZ);
         return false;
       }
       if (reachedMinimum && context.allowFallIntoLava && MovementHelper.isLava(ontoBlock)) {
         res.x = destX;
         res.y = newY;
         res.z = destZ;
-        res.cost = tentativeCost;
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY, destZ);
         return false;
       }
       if (unprotectedFallHeight <= 11 && MovementHelper.isClimbable(ontoBlock.getBlock())) {
@@ -5393,7 +5638,7 @@ var MovementDescend = class _MovementDescend extends Movement {
         res.x = destX;
         res.y = newY + 1;
         res.z = destZ;
-        res.cost = tentativeCost;
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY + 1, destZ);
         return false;
       }
       if (reachedMinimum && context.hasWaterBucket && unprotectedFallHeight <= context.maxFallHeightBucket + 1) {
@@ -5403,7 +5648,7 @@ var MovementDescend = class _MovementDescend extends Movement {
         res.x = destX;
         res.y = newY + 1;
         res.z = destZ;
-        res.cost = tentativeCost + context.placeBucketCost();
+        res.cost = tentativeCost + context.placeBucketCost() + context.waterPathPenalty(x, y, z, destX, newY + 1, destZ);
         return true;
       } else {
         return false;
@@ -5433,7 +5678,7 @@ var MovementDescend = class _MovementDescend extends Movement {
       state.setTarget(new MovementTarget(
         RotationUtils.calcRotationFromVec3d(
           this.ctx.playerHead(),
-          new Vec37(destX, this.dest.getY(), destZ),
+          new Vec38(destX, this.dest.getY(), destZ),
           this.ctx.playerRotations()
         ).withPitch(this.ctx.playerRotations().getPitch()),
         false
@@ -5624,7 +5869,7 @@ function arraysEqual(a, b) {
 }
 
 // src/behavior/InventoryBehavior.ts
-import { Vec3 as Vec38 } from "vec3";
+import { Vec3 as Vec39 } from "vec3";
 
 // src/api/event/listener/AbstractGameEventListener.ts
 var AbstractGameEventListener = class {
@@ -7514,8 +7759,8 @@ var InventoryBehavior = class extends Behavior {
     return true;
   }
   stationaryForInventoryMove() {
-    const host = this.baritone;
-    const pauser = typeof host.getInventoryPauserProcess === "function" ? host.getInventoryPauserProcess() : void 0;
+    const host2 = this.baritone;
+    const pauser = typeof host2.getInventoryPauserProcess === "function" ? host2.getInventoryPauserProcess() : void 0;
     return pauser !== void 0 ? pauser.stationaryForInventoryMove() : false;
   }
   firstValidThrowaway() {
@@ -7563,8 +7808,8 @@ var InventoryBehavior = class extends Behavior {
     return false;
   }
   selectThrowawayForLocation(select, x, y, z) {
-    const host = this.baritone;
-    const builder = typeof host.getBuilderProcess === "function" ? host.getBuilderProcess() : void 0;
+    const host2 = this.baritone;
+    const builder = typeof host2.getBuilderProcess === "function" ? host2.getBuilderProcess() : void 0;
     let maybe = null;
     if (builder !== void 0) {
       const existing = this.baritone.bsi?.get0(x, y, z) ?? BlockStateInterface.get(this.ctx, new BlockPos(x, y, z));
@@ -7574,7 +7819,7 @@ var InventoryBehavior = class extends Behavior {
     const placementContext = (stack) => {
       const pos = player.position();
       const hit = new BlockHitResult(
-        new Vec38(pos.x, pos.y, pos.z),
+        new Vec39(pos.x, pos.y, pos.z),
         Direction.UP,
         this.ctx.playerFeet(),
         false
@@ -7646,6 +7891,22 @@ var InventoryBehavior = class extends Behavior {
   }
 };
 
+// src/pathing/BreakGuard.ts
+var REGISTRY_KEY = /* @__PURE__ */ Symbol.for("baritone-mf.breakGuard");
+function host() {
+  return globalThis;
+}
+function getRegisteredBreakGuard() {
+  const value = host()[REGISTRY_KEY];
+  if (value === void 0 || value === null) {
+    return null;
+  }
+  if (typeof value !== "function") {
+    throw new Error("Global break guard registry is not a function");
+  }
+  return value;
+}
+
 // src/pathing/movement/CalculationContext.ts
 var MINING_CACHE_BITS = 16;
 var MINING_CACHE_SIZE = 1 << MINING_CACHE_BITS;
@@ -7703,6 +7964,9 @@ var CalculationContext = class _CalculationContext {
   maxFallHeightNoWater;
   maxFallHeightBucket;
   waterWalkSpeed;
+  waterPathCost;
+  breakGuard;
+  breakGuardWorld;
   breakBlockAdditionalCost;
   backtrackCostFavoringCoefficient;
   jumpPenalty;
@@ -7770,6 +8034,12 @@ var CalculationContext = class _CalculationContext {
       waterSpeed = Math.min(waterSpeed, SWIM_ONE_BLOCK_COST);
     }
     this.waterWalkSpeed = waterSpeed;
+    this.waterPathCost = settings.waterPathCost.value;
+    this.breakGuard = baritone.getBreakGuard?.() ?? getRegisteredBreakGuard();
+    this.breakGuardWorld = {
+      getBlockState: (x, y, z) => world.getState(x, y, z),
+      isLoaded: (x, z) => world.isLoaded(x, z)
+    };
     this.breakBlockAdditionalCost = settings.blockBreakAdditionalPenalty.value;
     this.backtrackCostFavoringCoefficient = settings.backtrackCostFavoringCoefficient.value;
     this.jumpPenalty = settings.jumpPenalty.value;
@@ -7870,6 +8140,34 @@ var CalculationContext = class _CalculationContext {
   placeBucketCost() {
     return this.placeBlockCost;
   }
+  /** Extra cost for a movement entering, staying in, or leaving a water block. */
+  waterPathPenalty(x, y, z, destX, destY, destZ) {
+    if (!(this.waterPathCost > 0)) {
+      return 0;
+    }
+    if (!MovementHelper.isWater(this.get(x, y, z)) && !MovementHelper.isWater(this.get(destX, destY, destZ))) {
+      return 0;
+    }
+    return Math.min(this.waterPathCost, COST_INF / 2);
+  }
+  /** Whether the configured break guard allows breaking the given block in this context's world. */
+  canBreakAt(x, y, z, state) {
+    const guard = this.breakGuard;
+    if (guard === null) {
+      return true;
+    }
+    const pos = new BlockPos(x, y, z);
+    try {
+      return guard(pos, {
+        name: state.getBlock().name,
+        stateId: state.stateId,
+        state
+      }, this.breakGuardWorld) !== false;
+    } catch (error) {
+      console.error("Break guard threw; treating block at " + pos.toString() + " as protected: " + String(error));
+      return false;
+    }
+  }
   isPossiblyProtected(_x, _y, _z) {
     return false;
   }
@@ -7896,6 +8194,9 @@ var MovementFall = class _MovementFall extends Movement {
     return validPositionSet(...positions);
   }
   willPlaceBucket() {
+    if (!this.baritone.settings().allowWaterBucketFall.value) {
+      return false;
+    }
     const context = new CalculationContext(this.baritone);
     const result = new MutableMoveResult();
     return MovementDescend.dynamicFallCost(
@@ -7910,6 +8211,23 @@ var MovementFall = class _MovementFall extends Movement {
       result
     );
   }
+  /** Whether this dry landing is valid under the current settings without using a bucket. */
+  canLandWithoutBucket() {
+    const context = new CalculationContext(this.baritone);
+    const result = new MutableMoveResult();
+    const bucket = MovementDescend.dynamicFallCost(
+      context,
+      this.src.x,
+      this.src.y,
+      this.src.z,
+      this.dest.x,
+      this.dest.z,
+      0,
+      context.get(this.dest.x, this.src.y - 2, this.dest.z),
+      result
+    );
+    return !bucket && result.cost < COST_INF && result.x === this.dest.x && result.y === this.dest.y && result.z === this.dest.z;
+  }
   updateState(state) {
     super.updateState(state);
     if (state.getStatus() !== MovementStatus.RUNNING) {
@@ -7923,21 +8241,26 @@ var MovementFall = class _MovementFall extends Movement {
     );
     let targetRotation = null;
     const destState = this.ctx.world().getBlockState(this.dest);
-    const destBlock = destState.getBlock();
     if (this.ctx.world().getBlockState(this.dest.below()).getBlock().name === "magma_block" && !MovementHelper.hasFrostWalker(this.ctx) && MovementHelper.steppingOnBlocks(this.ctx).every((block) => MovementHelper.canWalkThrough(this.ctx, block))) {
       state.setInput("SNEAK" /* SNEAK */, true);
     }
     const isWater2 = MovementHelper.isWater(destState);
-    if (!isWater2 && this.willPlaceBucket() && !playerFeet.equals(this.dest)) {
-      const bucketSlot = findSlotMatchingItem(this.ctx.player(), "water_bucket");
-      if (!isHotbarSlot(bucketSlot) || worldIsUltraWarm(this.ctx)) {
+    if (!isWater2 && !playerFeet.equals(this.dest)) {
+      const needsBucket = this.willPlaceBucket();
+      if (!needsBucket && !this.canLandWithoutBucket()) {
         return state.setStatus(MovementStatus.UNREACHABLE);
       }
-      if (this.ctx.player().position().y - this.dest.getY() < this.ctx.playerController().getBlockReachDistance() && !this.ctx.player().onGround()) {
-        this.ctx.player().getInventory().selected = bucketSlot;
-        targetRotation = new Rotation(toDest.getYaw(), 90);
-        if (this.ctx.isLookingAt(this.dest) || this.ctx.isLookingAt(this.dest.below())) {
-          state.setInput("CLICK_RIGHT" /* CLICK_RIGHT */, true);
+      if (needsBucket) {
+        const bucketSlot = findSlotMatchingItem(this.ctx.player(), "water_bucket");
+        if (!isHotbarSlot(bucketSlot) || worldIsUltraWarm(this.ctx)) {
+          return state.setStatus(MovementStatus.UNREACHABLE);
+        }
+        if (this.ctx.player().position().y - this.dest.getY() < this.ctx.playerController().getBlockReachDistance() && !this.ctx.player().onGround()) {
+          this.ctx.player().getInventory().selected = bucketSlot;
+          targetRotation = new Rotation(toDest.getYaw(), 90);
+          if (this.ctx.isLookingAt(this.dest) || this.ctx.isLookingAt(this.dest.below())) {
+            state.setInput("CLICK_RIGHT" /* CLICK_RIGHT */, true);
+          }
         }
       }
     }
@@ -8176,7 +8499,7 @@ var MovementDiagonal = class _MovementDiagonal extends Movement {
       if (!(ATop && AMid && ALow) && !(BTop && BMid && BLow) || MovementHelper.avoidWalkingInto(pb0, settings) || MovementHelper.avoidWalkingInto(pb2, settings) || MovementHelper.avoidWalkingInto(pb1Ascend, settings) || MovementHelper.avoidWalkingInto(pb3Ascend, settings) || ATop && AMid && MovementHelper.canWalkOn(context, x, y, destZ, pb0) || BTop && BMid && MovementHelper.canWalkOn(context, destX, y, z, pb2) || !ATop && AMid && ALow || !BTop && BMid && BLow) {
         return;
       }
-      res.cost = multiplier * SQRT_22 + JUMP_ONE_BLOCK_COST + context.jumpPenalty;
+      res.cost = multiplier * SQRT_22 + JUMP_ONE_BLOCK_COST + context.jumpPenalty + context.waterPathPenalty(x, y, z, destX, y + 1, destZ);
       res.x = destX;
       res.z = destZ;
       res.y = y + 1;
@@ -8224,6 +8547,7 @@ var MovementDiagonal = class _MovementDiagonal extends Movement {
     }
     res.x = destX;
     res.z = destZ;
+    res.cost += context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
   }
   updateState(state) {
     super.updateState(state);
@@ -8436,7 +8760,7 @@ var MovementParkour = class _MovementParkour extends Movement {
           res.x = destX;
           res.y = y + 1;
           res.z = destZ;
-          res.cost = i * SPRINT_ONE_BLOCK_COST + context.jumpPenalty;
+          res.cost = i * SPRINT_ONE_BLOCK_COST + context.jumpPenalty + context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
           return;
         }
         break;
@@ -8447,7 +8771,7 @@ var MovementParkour = class _MovementParkour extends Movement {
           res.x = destX;
           res.y = y;
           res.z = destZ;
-          res.cost = _MovementParkour.costFromJumpDistance(i) + context.jumpPenalty;
+          res.cost = _MovementParkour.costFromJumpDistance(i) + context.jumpPenalty + context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
           return;
         }
         break;
@@ -8486,7 +8810,7 @@ var MovementParkour = class _MovementParkour extends Movement {
           res.x = destX;
           res.y = y;
           res.z = destZ;
-          res.cost = _MovementParkour.costFromJumpDistance(i) + placeCost + context.jumpPenalty;
+          res.cost = _MovementParkour.costFromJumpDistance(i) + placeCost + context.jumpPenalty + context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
           return;
         }
       }
@@ -8854,6 +9178,9 @@ var Path = class extends PathBase {
   settings() {
     return this.context.settings;
   }
+  goalWorld() {
+    return this.context.world;
+  }
   getGoal() {
     return this.goal;
   }
@@ -8938,18 +9265,24 @@ var PathCalculationResult = class {
   static Type = PathCalculationResultType;
   path;
   type;
-  constructor(type, path = null) {
+  failureReason;
+  constructor(type, path = null, failureReason = null) {
     if (type === null || type === void 0) {
       throw new Error("NullPointerException: type");
     }
     this.path = path;
     this.type = type;
+    this.failureReason = failureReason;
   }
   getPath() {
     return this.path;
   }
   getType() {
     return this.type;
+  }
+  /** Set when getType() === FAILURE; null for other result types. */
+  getFailureReason() {
+    return this.failureReason;
   }
 };
 
@@ -8979,6 +9312,8 @@ var AbstractNodeCostSearch = class _AbstractNodeCostSearch {
   bestSoFar;
   isFinishedFlag = false;
   cancelRequested = false;
+  /** Set by calculate0 when a search stops without a path: exhausted vs timeout. */
+  failureReason = null;
   /**
    * Optional shared cancellation flag (Int32Array of length 1 over a SharedArrayBuffer),
    * polled by the search loop so the main thread can cancel a synchronous worker search.
@@ -9033,7 +9368,11 @@ var AbstractNodeCostSearch = class _AbstractNodeCostSearch {
         return new PathCalculationResult("CANCELLATION" /* CANCELLATION */);
       }
       if (path === null) {
-        return new PathCalculationResult("FAILURE" /* FAILURE */);
+        return new PathCalculationResult(
+          "FAILURE" /* FAILURE */,
+          null,
+          this.failureReason ?? "exhausted"
+        );
       }
       let previousLength = path.length();
       path = path.cutoffAtLoadedChunks(this.context.bsi);
@@ -9049,7 +9388,7 @@ var AbstractNodeCostSearch = class _AbstractNodeCostSearch {
         this.logDebug("Static cutoff " + previousLength + " to " + path.length());
       }
       const dest = path.getDest();
-      if (this.goal.isInGoal(dest.x, dest.y, dest.z)) {
+      if (goalIsInGoal(this.goal, dest.x, dest.y, dest.z, this.context.world)) {
         return new PathCalculationResult("SUCCESS_TO_GOAL" /* SUCCESS_TO_GOAL */, path);
       } else {
         return new PathCalculationResult("SUCCESS_SEGMENT" /* SUCCESS_SEGMENT */, path);
@@ -9299,6 +9638,7 @@ var AStarPathFinder = class extends AbstractNodeCostSearch {
     const primaryTimeoutTime = startTime + (slowPath ? settings.slowPathTimeoutMS.value : primaryTimeout);
     const failureTimeoutTime = startTime + (slowPath ? settings.slowPathTimeoutMS.value : failureTimeout);
     let failing = true;
+    let timedOut = false;
     let progressDirty = false;
     let numNodes = 0;
     let numMovementsConsidered = 0;
@@ -9316,6 +9656,7 @@ var AStarPathFinder = class extends AbstractNodeCostSearch {
         }
         const now = Date.now();
         if (now - failureTimeoutTime >= 0 || !failing && now - primaryTimeoutTime >= 0) {
+          timedOut = true;
           break;
         }
       }
@@ -9325,7 +9666,7 @@ var AStarPathFinder = class extends AbstractNodeCostSearch {
       const currentNode = openSet.removeLowest();
       this.mostRecentConsidered = currentNode;
       numNodes++;
-      if (this.goal.isInGoal(currentNode.x, currentNode.y, currentNode.z)) {
+      if (goalIsInGoal(this.goal, currentNode.x, currentNode.y, currentNode.z, this.calcContext.world)) {
         this.numNodesConsidered = numNodes;
         this.numMovementsConsidered = numMovementsConsidered;
         this.logDebug("Took " + (Date.now() - startTime) + "ms, " + numMovementsConsidered + " movements considered");
@@ -9411,6 +9752,7 @@ var AStarPathFinder = class extends AbstractNodeCostSearch {
       this.cancelRequested = true;
       return null;
     }
+    this.failureReason = timedOut ? "timeout" : "exhausted";
     this.logDebug(numMovementsConsidered + " movements considered");
     this.logDebug("Open set size: " + openSet.size());
     this.logDebug("PathNode map size: " + this.mapSize());
@@ -9492,7 +9834,7 @@ var WorldMirror = class {
 };
 
 // src/worker/workerContext.ts
-import { Vec3 as Vec310 } from "vec3";
+import { Vec3 as Vec312 } from "vec3";
 
 // src/cache/worldScannerHelpers.ts
 var AIR_STATE_IDS = /* @__PURE__ */ new Set([
@@ -9826,7 +10168,7 @@ var WorkerBuilderCalculationContext = class extends CalculationContext {
 };
 
 // src/api/utils/IPlayerContext.ts
-import { Vec3 as Vec39 } from "vec3";
+import { Vec3 as Vec310 } from "vec3";
 var IPlayerContext = class {
   entitiesStream() {
     return this.entities();
@@ -9846,7 +10188,7 @@ var IPlayerContext = class {
   }
   playerHead() {
     const p = this.player().position();
-    return new Vec39(p.x, p.y + this.player().getEyeHeight(), p.z);
+    return new Vec310(p.x, p.y + this.player().getEyeHeight(), p.z);
   }
   playerMotion() {
     return this.player().getDeltaMovement();
@@ -9866,6 +10208,226 @@ var IPlayerContext = class {
     return selected !== null && selected.equals(pos);
   }
 };
+
+// src/utils/BlockClip.ts
+import { Vec3 as Vec311 } from "vec3";
+var FLOAT_MIN_VALUE = 1401298464324817e-60;
+var CLIP_EPSILON = 1e-7;
+function lerp(t, start, end) {
+  return start + t * (end - start);
+}
+function sign(value) {
+  if (value === 0) return 0;
+  return value > 0 ? 1 : -1;
+}
+function frac(value) {
+  return value - Mth.floor(value);
+}
+function toBox2(raw) {
+  return [raw[0], raw[1], raw[2], raw[3], raw[4], raw[5]];
+}
+function nearestDirection(delta) {
+  const fx = Math.fround(delta.x);
+  const fy = Math.fround(delta.y);
+  const fz = Math.fround(delta.z);
+  let result = Direction.NORTH;
+  let best = FLOAT_MIN_VALUE;
+  for (const direction of Direction.values()) {
+    const dot = Math.fround(
+      Math.fround(
+        Math.fround(fx * direction.getStepX()) + Math.fround(fy * direction.getStepY())
+      ) + Math.fround(fz * direction.getStepZ())
+    );
+    if (dot > best) {
+      best = dot;
+      result = direction;
+    }
+  }
+  return result;
+}
+function shapeContains(boxes, x, y, z) {
+  for (const box of boxes) {
+    if (box[0] <= x && x < box[3] && box[1] <= y && y < box[4] && box[2] <= z && z < box[5]) {
+      return true;
+    }
+  }
+  return false;
+}
+function clipFace(bestT, current, dCoord, dPerp1, dPerp2, plane, min1, max1, min2, max2, direction, startCoord, startPerp1, startPerp2) {
+  const t = (plane - startCoord) / dCoord;
+  const hit1 = startPerp1 + t * dPerp1;
+  const hit2 = startPerp2 + t * dPerp2;
+  if (0 < t && t < bestT.value && min1 - CLIP_EPSILON < hit1 && hit1 < max1 + CLIP_EPSILON && min2 - CLIP_EPSILON < hit2 && hit2 < max2 + CLIP_EPSILON) {
+    bestT.value = t;
+    return direction;
+  }
+  return current;
+}
+function clipBoxes(boxes, start, end, pos, delta) {
+  const dx = delta.x;
+  const dy = delta.y;
+  const dz = delta.z;
+  const bestT = { value: 1 };
+  let hitDirection = null;
+  for (const box of boxes) {
+    const minX = box[0] + pos.x;
+    const minY = box[1] + pos.y;
+    const minZ = box[2] + pos.z;
+    const maxX = box[3] + pos.x;
+    const maxY = box[4] + pos.y;
+    const maxZ = box[5] + pos.z;
+    if (dx > CLIP_EPSILON) {
+      hitDirection = clipFace(bestT, hitDirection, dx, dy, dz, minX, minY, maxY, minZ, maxZ, Direction.WEST, start.x, start.y, start.z);
+    } else if (dx < -CLIP_EPSILON) {
+      hitDirection = clipFace(bestT, hitDirection, dx, dy, dz, maxX, minY, maxY, minZ, maxZ, Direction.EAST, start.x, start.y, start.z);
+    }
+    if (dy > CLIP_EPSILON) {
+      hitDirection = clipFace(bestT, hitDirection, dy, dz, dx, minY, minZ, maxZ, minX, maxX, Direction.DOWN, start.y, start.z, start.x);
+    } else if (dy < -CLIP_EPSILON) {
+      hitDirection = clipFace(bestT, hitDirection, dy, dz, dx, maxY, minZ, maxZ, minX, maxX, Direction.UP, start.y, start.z, start.x);
+    }
+    if (dz > CLIP_EPSILON) {
+      hitDirection = clipFace(bestT, hitDirection, dz, dx, dy, minZ, minX, maxX, minY, maxY, Direction.NORTH, start.z, start.x, start.y);
+    } else if (dz < -CLIP_EPSILON) {
+      hitDirection = clipFace(bestT, hitDirection, dz, dx, dy, maxZ, minX, maxX, minY, maxY, Direction.SOUTH, start.z, start.x, start.y);
+    }
+  }
+  if (hitDirection === null) {
+    return null;
+  }
+  const t = bestT.value;
+  return new BlockHitResult(
+    new Vec311(start.x + t * dx, start.y + t * dy, start.z + t * dz),
+    hitDirection,
+    pos,
+    false
+  );
+}
+function clipShape(boxes, start, end, pos, delta) {
+  if (boxes.length === 0) {
+    return null;
+  }
+  if (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < CLIP_EPSILON) {
+    return null;
+  }
+  const vec32 = new Vec311(
+    start.x + delta.x * 1e-3,
+    start.y + delta.y * 1e-3,
+    start.z + delta.z * 1e-3
+  );
+  if (shapeContains(boxes, vec32.x - pos.x, vec32.y - pos.y, vec32.z - pos.z)) {
+    return new BlockHitResult(vec32, nearestDirection(delta), pos, true);
+  }
+  return clipBoxes(boxes, start, end, pos, delta);
+}
+function sameFluidKind(a, b) {
+  const fa = a.getFluidState();
+  const fb = b.getFluidState();
+  if (fa.isEmpty() || fb.isEmpty()) return false;
+  return fa.isWater() && fb.isWater() || fa.isLava() && fb.isLava();
+}
+function isFluidSourceBlock(state) {
+  const name = state.getName();
+  if (name === "water" || name === "lava") {
+    return Number(state.getValue("level") ?? 0) === 0;
+  }
+  return !state.getFluidState().isEmpty();
+}
+function fluidShape(world, state, pos) {
+  const name = state.getName();
+  let amount;
+  if (name === "water" || name === "lava") {
+    const level = Number(state.getValue("level") ?? 0);
+    if (!Number.isFinite(level) || level <= 0 || level >= 8) {
+      amount = 8;
+    } else {
+      amount = 8 - level;
+    }
+  } else {
+    amount = 8;
+  }
+  const above = world.getBlockState(pos.above());
+  const height = sameFluidKind(state, above) ? 1 : amount / 9;
+  return [[0, 0, 0, 1, height, 1]];
+}
+function fluidShapeAt(world, state, pos, mode) {
+  if (mode === "none") return [];
+  if (state.getFluidState().isEmpty()) return [];
+  if (mode === "source" && !isFluidSourceBlock(state)) return [];
+  return fluidShape(world, state, pos);
+}
+function clip(world, start, end, options) {
+  const miss = () => new MissHitResult(end);
+  if (start.x === end.x && start.y === end.y && start.z === end.z) {
+    return miss();
+  }
+  const d0 = lerp(-1e-7, end.x, start.x);
+  const d1 = lerp(-1e-7, end.y, start.y);
+  const d2 = lerp(-1e-7, end.z, start.z);
+  const d3 = lerp(-1e-7, start.x, end.x);
+  const d4 = lerp(-1e-7, start.y, end.y);
+  const d5 = lerp(-1e-7, start.z, end.z);
+  let i = Mth.floor(d3);
+  let j = Mth.floor(d4);
+  let k = Mth.floor(d5);
+  const delta = new Vec311(end.x - start.x, end.y - start.y, end.z - start.z);
+  const tester = (pos) => {
+    const state = world.getBlockState(pos);
+    let blockHit = null;
+    if (options.block !== "none") {
+      const rawShapes = options.block === "outline" ? state.getOutlineShapes() : state.getShapes();
+      if (rawShapes.length > 0) {
+        blockHit = clipShape(rawShapes.map(toBox2), start, end, pos, delta);
+      }
+    }
+    const rawFluidShape = fluidShapeAt(world, state, pos, options.fluid);
+    let fluidHit = null;
+    if (rawFluidShape.length > 0) {
+      fluidHit = clipShape(rawFluidShape, start, end, pos, delta);
+    }
+    const blockDistance = blockHit === null ? Number.MAX_VALUE : start.distanceSquared(blockHit.getLocation());
+    const fluidDistance = fluidHit === null ? Number.MAX_VALUE : start.distanceSquared(fluidHit.getLocation());
+    return blockDistance <= fluidDistance ? blockHit : fluidHit;
+  };
+  let result = tester(new BlockPos(i, j, k));
+  if (result !== null) {
+    return result;
+  }
+  const f0 = d0 - d3;
+  const f1 = d1 - d4;
+  const f2 = d2 - d5;
+  const stepX = sign(f0);
+  const stepY = sign(f1);
+  const stepZ = sign(f2);
+  const tDeltaX = stepX === 0 ? Number.MAX_VALUE : stepX / f0;
+  const tDeltaY = stepY === 0 ? Number.MAX_VALUE : stepY / f1;
+  const tDeltaZ = stepZ === 0 ? Number.MAX_VALUE : stepZ / f2;
+  let tMaxX = tDeltaX * (stepX > 0 ? 1 - frac(d3) : frac(d3));
+  let tMaxY = tDeltaY * (stepY > 0 ? 1 - frac(d4) : frac(d4));
+  let tMaxZ = tDeltaZ * (stepZ > 0 ? 1 - frac(d5) : frac(d5));
+  while (tMaxX <= 1 || tMaxY <= 1 || tMaxZ <= 1) {
+    if (tMaxX < tMaxY) {
+      if (tMaxX < tMaxZ) {
+        i += stepX;
+        tMaxX += tDeltaX;
+      } else {
+        k += stepZ;
+        tMaxZ += tDeltaZ;
+      }
+    } else if (tMaxY < tMaxZ) {
+      j += stepY;
+      tMaxY += tDeltaY;
+    } else {
+      k += stepZ;
+      tMaxZ += tDeltaZ;
+    }
+    result = tester(new BlockPos(i, j, k));
+    if (result !== null) {
+      return result;
+    }
+  }
+  return miss();
+}
 
 // src/worker/mirrorCachedWorld.ts
 var MirrorCachedRegion = class {
@@ -10121,7 +10683,7 @@ var WorkerPlayer = class {
     this.foodLevel = snapshot.foodLevel;
     this.creative = snapshot.creative;
     const position = snapshot.position;
-    this.pos = position === void 0 ? new Vec310(0, 0, 0) : new Vec310(position[0], position[1], position[2]);
+    this.pos = position === void 0 ? new Vec312(0, 0, 0) : new Vec312(position[0], position[1], position[2]);
   }
   position() {
     return this.pos;
@@ -10136,7 +10698,7 @@ var WorkerPlayer = class {
     return this.pos.z;
   }
   getDeltaMovement() {
-    return new Vec310(0, 0, 0);
+    return new Vec312(0, 0, 0);
   }
   onGround() {
     return false;
@@ -10184,7 +10746,7 @@ var WorkerPlayer = class {
     return 1.62;
   }
   getEyePosition(_partialTicks) {
-    return new Vec310(this.pos.x, this.pos.y + 1.62, this.pos.z);
+    return new Vec312(this.pos.x, this.pos.y + 1.62, this.pos.z);
   }
   getFoodData() {
     return { getFoodLevel: () => this.foodLevel };
@@ -10294,8 +10856,8 @@ var WorkerWorld = class {
   isLoaded(x, z) {
     return this.mirror.hasChunk(x >> 4, z >> 4);
   }
-  clip(_start, _end, _options) {
-    throw new Error("WorkerWorld.clip is not available in the path worker");
+  clip(start, end, options) {
+    return clip(this, start, end, options);
   }
   getWorldBorder() {
     return this.border;
@@ -10353,7 +10915,7 @@ var WorkerAvoidanceEntity = class {
   positionVec;
   constructor(snapshot) {
     this.snapshot = snapshot;
-    this.positionVec = new Vec310(snapshot.x, snapshot.y, snapshot.z);
+    this.positionVec = new Vec312(snapshot.x, snapshot.y, snapshot.z);
   }
   get position() {
     return this.positionVec;
@@ -12105,8 +12667,8 @@ function scanWorldBorderSnapshot(baritone) {
   };
 }
 function resolveScanWorker(baritone) {
-  const host = baritone;
-  const worker = host.pathWorker;
+  const host2 = baritone;
+  const worker = host2.pathWorker;
   if (worker === void 0 || worker === null || typeof worker.scan !== "function") {
     return null;
   }
@@ -12288,9 +12850,9 @@ var MineProcess = class _MineProcess extends BaritoneProcessHelper {
     return command;
   }
   scheduleRescan(task) {
-    const host = this.baritone;
-    if (typeof host.getExecutor === "function") {
-      host.getExecutor().execute(task);
+    const host2 = this.baritone;
+    if (typeof host2.getExecutor === "function") {
+      host2.getExecutor().execute(task);
       return;
     }
     queueMicrotask(() => {
@@ -12553,9 +13115,9 @@ var MineProcess = class _MineProcess extends BaritoneProcessHelper {
     return ret;
   }
   static scannerFor(baritone) {
-    const host = baritone;
-    if (typeof host.getWorldScanner === "function") {
-      return host.getWorldScanner();
+    const host2 = baritone;
+    if (typeof host2.getWorldScanner === "function") {
+      return host2.getWorldScanner();
     }
     return FasterWorldScanner.INSTANCE;
   }
@@ -13143,7 +13705,15 @@ function buildResult(id, result, finder, context) {
       }
       const positions = path.positions().map(toBlockCoord2);
       const steps = describePathSteps(path.movements(), context);
-      return { type: "result", id, status: "success", positions, steps, numNodesConsidered };
+      return {
+        type: "result",
+        id,
+        status: "success",
+        positions,
+        steps,
+        numNodesConsidered,
+        reachedGoal: result.getType() === "SUCCESS_TO_GOAL" /* SUCCESS_TO_GOAL */
+      };
     }
     case "CANCELLATION" /* CANCELLATION */:
       return { type: "result", id, status: "cancelled", positions: null, steps: null, numNodesConsidered };
@@ -13155,7 +13725,15 @@ function buildResult(id, result, finder, context) {
       );
     case "FAILURE" /* FAILURE */:
     default:
-      return { type: "result", id, status: "failure", positions: null, steps: null, numNodesConsidered };
+      return {
+        type: "result",
+        id,
+        status: "failure",
+        positions: null,
+        steps: null,
+        numNodesConsidered,
+        failureReason: result.getFailureReason() ?? "exhausted"
+      };
   }
 }
 function handleSearchRequest(message, state) {

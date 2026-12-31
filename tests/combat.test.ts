@@ -43,6 +43,7 @@ function mob(name: string, overrides: Partial<MobSighting> = {}): MobSighting {
     aggro: true,
     threat: true,
     followRange: null,
+    known: true,
     ...overrides,
   };
   return {
@@ -93,7 +94,7 @@ test('食物动物：战斗评估不接管，返回 ignore（食物动物归狩�
 
 test('扫描：食物动物与怪物分开标记，中立怪跳过', () => {
   const bot = {
-    entity: { id: 1, position: { x: 0, y: 64, z: 0 } },
+    entity: { id: 1, position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     entities: {
       '1': { id: 1, name: 'Bot', position: { x: 0, y: 64, z: 0 } },
       '7': { id: 7, name: 'zombie', position: { x: 3, y: 64, z: 0 } },
@@ -119,7 +120,7 @@ test('扫描：食物动物与怪物分开标记，中立怪跳过', () => {
 
 test('扫描：表里没写的新怪按注册表 category 兜底（Hostile mobs 才打）', () => {
   const bot = {
-    entity: { id: 1, position: { x: 0, y: 64, z: 0 } },
+    entity: { id: 1, position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     entities: {
       '1': { id: 1, name: 'Bot', position: { x: 0, y: 64, z: 0 } },
       '20': { id: 20, name: 'new_hostile', position: { x: 3, y: 64, z: 0 } },
@@ -163,10 +164,54 @@ test('苦力怕：不拼，跑', () => {
   assert.match(plan.reason, /苦力怕/);
 });
 
-test('血太少：先撤', () => {
+test('目标整体或任一攻击方式 known=false：不判可打，直接撤', () => {
+  const strong = self({ weapon: weapon('diamond_sword'), armor: armorProfile(20) });
+  const wholeUnknown = assessCombat(strong, [mob('zombie', { known: false })]);
+  assert.equal(wholeUnknown.action, 'flee', 'mob.known=false 即使攻击方式未标 known=false 也不能判可打');
+  assert.match(wholeUnknown.reason, /未知/);
+
+  const attackUnknown = assessCombat(strong, [
+    mob('zombie', {
+      attacks: [
+        {
+          attack: 'melee',
+          damage: 3,
+          intervalSec: 1,
+          damageType: 'mob_attack',
+          ranged: false,
+          special: false,
+          known: false,
+        },
+      ],
+    }),
+  ]);
+  assert.equal(attackUnknown.action, 'flee', '任一攻击方式 known=false 也不能判可打');
+  assert.match(attackUnknown.reason, /未知/);
+});
+
+test('低血量没有固定阈值：仍按时序对比决定打还是撤', () => {
+  // 6 血满甲钻石剑：杀僵尸约 1.8s，僵尸打穿 20 点甲后要 7.7s，时序上打得过。
+  const tank = assessCombat(self({ health: 6, weapon: weapon('diamond_sword'), armor: armorProfile(20) }), [
+    mob('zombie'),
+  ]);
+  assert.ok(tank.ttk < tank.ttd);
+  assert.equal(tank.action, 'engage', '不按固定 6 血阈值直接逃');
+});
+
+test('低血量按时序判定仍会撤，理由只讲时序', () => {
   const plan = assessCombat(self({ health: 4, weapon: weapon('diamond_sword') }), [mob('zombie')]);
   assert.equal(plan.action, 'flee');
-  assert.match(plan.reason, /血/);
+  assert.ok(plan.ttd < plan.ttk);
+  assert.doesNotMatch(plan.reason, /自己只有/);
+});
+
+test('战斗评估只用真实时序对比，不加隐藏安全边距', () => {
+  const plan = assessCombat(self({ weapon: weapon('diamond_sword') }), [
+    mob('zombie', { hp: 20, armor: 0, damage: 8, intervalSec: 1 }),
+  ]);
+  assert.ok(plan.ttk < plan.ttd);
+  assert.ok(plan.ttd <= plan.ttk * 1.5, '旧 1.5 倍安全边距会在这里误判为不划算');
+  assert.equal(plan.action, 'engage');
 });
 
 test('护甲 profile：认四个槽，也认带命名空间的名字', () => {
@@ -198,7 +243,7 @@ test('满甲显著拉长生存时间（原版护甲/韧性公式，不是固定 
 
 test('扫描：只报会主动打我的怪，排除自己与太远的', () => {
   const bot = {
-    entity: { id: 1, position: { x: 0, y: 64, z: 0 } },
+    entity: { id: 1, position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     entities: {
       '1': { id: 1, name: 'bot', position: { x: 0, y: 64, z: 0 } },
       '2': { id: 2, name: 'zombie', position: { x: 3, y: 64, z: 0 } },
@@ -219,7 +264,7 @@ test('扫描：只报会主动打我的怪，排除自己与太远的', () => {
 test('水里/陆上：扫描结果带 inWater', () => {
   const waterAt = new Set(['2,64,0']);
   const bot: any = {
-    entity: { id: 1, position: { x: 0, y: 64, z: 0 } },
+    entity: { id: 1, position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     entities: {
       '1': { id: 1, name: 'Bot', position: { x: 0, y: 64, z: 0 } },
       '2': { id: 2, name: 'cod', position: { x: 2, y: 64, z: 0 } },

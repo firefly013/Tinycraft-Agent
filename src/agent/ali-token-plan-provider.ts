@@ -9,8 +9,8 @@
  *   ALI_TOKEN_PLAN_API_KEY  必填（放 .env，别提交）
  *
  * 模型元数据对齐 pi-ai 内置 qwen-token-plan-cn 目录里的 deepseek-v4.1-flash：
- * 1M 上下文、384K 最大输出、支持图片输入与 qwen 思考格式（low / high / max）。
- * 实际端点实测：tool use、reasoning_content、图片与 cache_control 均可用。
+ * 1M 上下文、384K 最大输出、图片输入模态与 qwen 思考格式（low / high / max）。
+ * 上游实际能力以服务端为准；这里只声明客户端配置。
  */
 import { createProvider } from '@earendil-works/pi-ai/models';
 import { openAICompletionsApi } from '@earendil-works/pi-ai/api/openai-completions.lazy';
@@ -63,8 +63,16 @@ export function aliTokenPlanProvider() {
           supportsStore: false,
           supportsReasoningEffort: true,
         },
+        // 不在 pi-durable 工具层缩小或重编码图片：显式声明安全整数上限，避免未配置缩放参数时
+        // 回退到工具的 2000×2000 / 4.5MiB 默认值。这是客户端工具配置，不代表上游端点无尺寸/字节限制。
         inputLimits: {
-          images: { resize: { maxWidth: 2000, maxHeight: 2000, maxBytes: 4_718_592, jpegQuality: 80 } },
+          images: {
+            resize: {
+              maxWidth: Number.MAX_SAFE_INTEGER,
+              maxHeight: Number.MAX_SAFE_INTEGER,
+              maxBytes: Number.MAX_SAFE_INTEGER,
+            },
+          },
         },
       },
     ],

@@ -42,12 +42,30 @@ export class MovementFall extends Movement {
   }
 
   private willPlaceBucket (): boolean {
+    if (!this.baritone.settings().allowWaterBucketFall.value) {
+      return false
+    }
     const context = new CalculationContext(this.baritone)
     const result = new MutableMoveResult()
     return MovementDescendCost.dynamicFallCost(
       context, this.src.x, this.src.y, this.src.z, this.dest.x, this.dest.z, 0,
       context.get(this.dest.x, this.src.y - 2, this.dest.z), result
     )
+  }
+
+  /** Whether this dry landing is valid under the current settings without using a bucket. */
+  private canLandWithoutBucket (): boolean {
+    const context = new CalculationContext(this.baritone)
+    const result = new MutableMoveResult()
+    const bucket = MovementDescendCost.dynamicFallCost(
+      context, this.src.x, this.src.y, this.src.z, this.dest.x, this.dest.z, 0,
+      context.get(this.dest.x, this.src.y - 2, this.dest.z), result
+    )
+    return !bucket &&
+      result.cost < COST_INF &&
+      result.x === this.dest.x &&
+      result.y === this.dest.y &&
+      result.z === this.dest.z
   }
 
   override updateState (state: MovementState): MovementState {
@@ -64,7 +82,6 @@ export class MovementFall extends Movement {
     )
     let targetRotation: Rotation | null = null
     const destState = this.ctx.world().getBlockState(this.dest)
-    const destBlock = destState.getBlock()
 
     if (this.ctx.world().getBlockState(this.dest.below()).getBlock().name === 'magma_block' &&
       !MovementHelper.hasFrostWalker(this.ctx) &&
@@ -73,20 +90,27 @@ export class MovementFall extends Movement {
     }
 
     const isWater = MovementHelper.isWater(destState)
-    if (!isWater && this.willPlaceBucket() && !playerFeet.equals(this.dest)) {
-      const bucketSlot = findSlotMatchingItem(this.ctx.player(), 'water_bucket')
-      if (!isHotbarSlot(bucketSlot) || worldIsUltraWarm(this.ctx)) {
+    if (!isWater && !playerFeet.equals(this.dest)) {
+      const needsBucket = this.willPlaceBucket()
+      if (!needsBucket && !this.canLandWithoutBucket()) {
+        // e.g. a planned bucket fall while allowWaterBucketFall was disabled: never fall without it
         return state.setStatus(MovementStatus.UNREACHABLE)
       }
+      if (needsBucket) {
+        const bucketSlot = findSlotMatchingItem(this.ctx.player(), 'water_bucket')
+        if (!isHotbarSlot(bucketSlot) || worldIsUltraWarm(this.ctx)) {
+          return state.setStatus(MovementStatus.UNREACHABLE)
+        }
 
-      if (this.ctx.player().position().y - this.dest.getY() < this.ctx.playerController().getBlockReachDistance() &&
-        !this.ctx.player().onGround()) {
-        this.ctx.player().getInventory().selected = bucketSlot
+        if (this.ctx.player().position().y - this.dest.getY() < this.ctx.playerController().getBlockReachDistance() &&
+          !this.ctx.player().onGround()) {
+          this.ctx.player().getInventory().selected = bucketSlot
 
-        targetRotation = new Rotation(toDest.getYaw(), 90.0)
+          targetRotation = new Rotation(toDest.getYaw(), 90.0)
 
-        if (this.ctx.isLookingAt(this.dest) || this.ctx.isLookingAt(this.dest.below())) {
-          state.setInput(Input.CLICK_RIGHT, true)
+          if (this.ctx.isLookingAt(this.dest) || this.ctx.isLookingAt(this.dest.below())) {
+            state.setInput(Input.CLICK_RIGHT, true)
+          }
         }
       }
     }

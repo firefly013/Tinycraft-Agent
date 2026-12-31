@@ -10,22 +10,22 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-27-baritone-mf-design.md`
 
-**参考源码（只读，均已在 `reference/`）：**
-- `reference/baritone` = cabaletta/baritone 1.21.4 分支，提交 `1119b73`（Java 原文，移植的唯一真源）
-- `reference/mineflayer`（4.39.1）、`reference/prismarine-physics`（1.11.1）
-- `reference/prior-art/*`（仅作参考，不照搬）
+**参考源码（只读，移植期间本地对照，未随仓库分发）：**
+- `cabaletta/baritone` = 1.21.4 分支，提交 `1119b73`（Java 原文，移植的唯一真源）
+- `PrismarineJS/mineflayer`（4.39.1）、`PrismarineJS/prismarine-physics`（1.11.1）
+- 其他 prior-art 项目（仅作参考，不照搬）
 
 ## Global Constraints
 
-- **忠于原 Baritone 1.21.4**：模块、类名、方法名、设置名、命令语法、默认值、注释里记录的实测理由一律对照 `reference/baritone/src`；不重命名、不简化、不“改良”；适配层只做映射。上游怪癖保留。
+- **忠于原 Baritone 1.21.4**：模块、类名、方法名、设置名、命令语法、默认值、注释里记录的实测理由一律对照 `cabaletta/baritone/src`；不重命名、不简化、不“改良”；适配层只做映射。上游怪癖保留。
 - **TS strict**；Node ≥ 22；`package.json` 的 `engines.node >=22`。
 - **构建**：`tsup` 产出主入口 CJS + ESM + `.d.ts`（`dist/index.cjs`、`dist/index.js`、`dist/index.d.ts`）；worker 入口单独打包为 ESM `.mjs`（`dist/worker/pathWorker.mjs`、`dist/worker/packerWorker.mjs`），由 `resolveWorkerEntry(name)` 按当前模块类型解析。
 - **运行时不 import mineflayer**（bot 由参数传入；类型用 `import type`）；`mineflayer` 是 `peerDependency`（`>=4.39.0 <5`），devDependency 用于测试。
 - **目标版本 1.21.4 only**；方块/物品数据来自 `prismarine-registry('1.21.4')` + `prismarine-block`，不依赖 bot 的 registry 做静态表（worker/测试同理）。
 - **物理**：复用 mineflayer 内置物理循环（不关 `bot.physicsEnabled`）；缺失的 1.21.4 物理（游泳状态等）由 `src/mineflayer/physicsExtension.ts` 运行时包装 `bot.physics.simulatePlayer` 补齐。
 - **不得引入未授权限额/截断/降级**（AGENTS.md）；上游的 `primaryTimeoutMS`、`failureTimeoutMS`、`maxNodes` 等既有设置照搬。
-- **许可**：LGPL-3.0（复制 `reference/baritone/LICENSE`，加 NOTICE 注明来源）。
-- **`reference/` 不入 git、不打包**；`.gitignore` 忽略 `node_modules/`、`dist/`、`reference/`、`e2e/.runtime/`、`*.log`。
+- **许可**：LGPL-3.0（复制 `cabaletta/baritone` 的 `LICENSE`，加 NOTICE 注明来源）。
+- **参考源码不入 git、不打包**；`.gitignore` 忽略 `node_modules/`、`dist/`、`e2e/.runtime/`、`*.log`。
 - **子代理规则**：实施与审查子代理一律 Sonnet、effort max；每个并行子代理在自己的 git worktree 里工作（`isolation: "worktree"`），不共享工作树；依赖已装好时可 `ln -s <repo>/node_modules <worktree>/node_modules` 省时间。合并由主线程做。
 - **验证**：每个 Task 自带单测；行为以真实 1.21.4 服务端 E2E 为准（上游 AGENTS.md 的教训）。
 - **时间**：用户要求尽量并行、节约时间；能并行且文件不相交的任务同时开。
@@ -157,9 +157,9 @@ export function goalFromJSON(json: GoalJSON): Goal
 - Produces: `npm test`（vitest）、`npm run build`（tsup：`dist/index.cjs`、`dist/index.js`、`dist/index.d.ts`、`dist/worker/pathWorker.mjs`、`dist/worker/packerWorker.mjs`——worker 入口在 Task 18 创建前可先放占位文件）、`npm run typecheck`。
 - Produces: `resolveWorkerEntry(name: 'pathWorker' | 'packerWorker'): URL`（`src/worker/resolve.ts`；按当前模块是 CJS/ESM 选 `.cjs`/`.mjs` 还是统一 `.mjs`——统一打成 `.mjs`，主入口双格式，CJS 侧用 `pathToFileURL(join(__dirname, 'worker', name + '.mjs'))`，ESM 侧用 `new URL('./worker/...', import.meta.url)`）。
 
-- [ ] **Step 1:** `git init`；写 `.gitignore`（`node_modules/ dist/ reference/ e2e/.runtime/ *.log coverage/`）。
+- [ ] **Step 1:** `git init`；写 `.gitignore`（`node_modules/ dist/ e2e/.runtime/ *.log coverage/`）。
 - [ ] **Step 2:** 写 `package.json`：`name: "baritone-mf"`、`version: "0.1.0"`、`license: "LGPL-3.0-only"`、`engines.node: ">=22"`、`main: dist/index.cjs`、`module: dist/index.js`、`types: dist/index.d.ts`、`exports`（import/require/types）、scripts：`build: tsup`、`test: vitest run`、`typecheck: tsc --noEmit`。dependencies：`minecraft-data@^3.114.0`、`prismarine-block@^1.22.0`、`prismarine-nbt@^2.2.1`、`prismarine-registry@^1.10.0`、`vec3@^0.1.7`。devDependencies：`mineflayer@^4.39.1`、`prismarine-physics@^1.11.1`、`typescript@^5.7.0`、`tsup@^8.3.0`、`vitest@^3.0.0`、`@types/node@^22.10.0`。peerDependencies：`mineflayer: ">=4.39.0 <5"`。`type: "module"`（主入口双格式由 tsup 产出）。
-- [ ] **Step 3:** 复制 `reference/baritone/LICENSE` → `LICENSE`；写 `NOTICE`（Baritone by Leijurv et al., LGPL-3.0, 来源 URL 与提交 1119b73）；`README.md` 占位说明。
+- [ ] **Step 3:** 复制 `cabaletta/baritone` 的 `LICENSE` → `LICENSE`；写 `NOTICE`（Baritone by Leijurv et al., LGPL-3.0, 来源 URL 与提交 1119b73）；`README.md` 占位说明。
 - [ ] **Step 4:** 写 `tsconfig.json`（strict、target ES2022、module ESNext、moduleResolution Bundler、isolatedModules、noUncheckedIndexedAccess、skipLibCheck）、`tsup.config.ts`（entry：`src/index.ts` formats `['cjs','esm']` dts；另起一个 build 或配置把 worker 入口以 format esm、outExtension `.mjs` 输出到 `dist/worker/`）、`vitest.config.ts`（test.include `test/**/*.test.ts`）。
 - [ ] **Step 5:** 写最小 `src/index.ts`（导出 `VERSION` 常量）与 `test/smoke.test.ts`（断言 `VERSION` 存在、`npm run build` 产物存在）。
 - [ ] **Step 6:** `npm install`；跑 `npm run typecheck && npm test && npm run build`，Expected：全部通过且 dist 产物存在。
@@ -176,11 +176,11 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 **Interfaces:**
 - Consumes: 无（Batch 0）。
-- Produces: 上面「跨任务契约」里的 `Direction`/`BlockPos`/`BetterBlockPos`/`Rotation` 签名；`EventState`（PRE/POST）、`TickType`（IN/OUT）、`PathEvent`（照 `reference/baritone/src/api/java/baritone/api/event/events/PathEvent.java` 全部枚举值）、`IGameEventListener`（可选方法：`onTick`、`onPostTick`、`onPlayerUpdate`、`onSendChatMessage`、`onChunkEvent`、`onBlockChange`、`onWorldEvent`、`onPathEvent`、`onPlayerDeath`、`onBlockInteract`、`onPlayerRotationMove`、`onPlayerSprintState`、`onSendPacket`、`onReceivePacket`）、`AbstractGameEventListener`（空实现）、`GameEventHandler`（构造 `(baritone: IBaritone)`，方法 `onTick/onPostTick/onPlayerUpdate/onChunkEvent/onBlockChange/onWorldEvent/onPathEvent/onPlayerDeath/...` + `registerEventListener`；`onTick(IN)` 时把 `baritone.bsi = new BlockStateInterface(...)`、`OUT` 置 null 的语义留给 Task 18 接 `IBaritone` 接口——Task 2 里定义一个最小 `IBaritoneLike { bsi: unknown; getPlayerContext(): unknown; getWorldProvider(): { ifWorldLoaded(cb: (wd: IWorldData) => void): void }; settings(): Settings }` 供 `GameEventHandler` 构造用，Task 18 换真实类型）。
+- Produces: 上面「跨任务契约」里的 `Direction`/`BlockPos`/`BetterBlockPos`/`Rotation` 签名；`EventState`（PRE/POST）、`TickType`（IN/OUT）、`PathEvent`（照 `cabaletta/baritone/src/api/java/baritone/api/event/events/PathEvent.java` 全部枚举值）、`IGameEventListener`（可选方法：`onTick`、`onPostTick`、`onPlayerUpdate`、`onSendChatMessage`、`onChunkEvent`、`onBlockChange`、`onWorldEvent`、`onPathEvent`、`onPlayerDeath`、`onBlockInteract`、`onPlayerRotationMove`、`onPlayerSprintState`、`onSendPacket`、`onReceivePacket`）、`AbstractGameEventListener`（空实现）、`GameEventHandler`（构造 `(baritone: IBaritone)`，方法 `onTick/onPostTick/onPlayerUpdate/onChunkEvent/onBlockChange/onWorldEvent/onPathEvent/onPlayerDeath/...` + `registerEventListener`；`onTick(IN)` 时把 `baritone.bsi = new BlockStateInterface(...)`、`OUT` 置 null 的语义留给 Task 18 接 `IBaritone` 接口——Task 2 里定义一个最小 `IBaritoneLike { bsi: unknown; getPlayerContext(): unknown; getWorldProvider(): { ifWorldLoaded(cb: (wd: IWorldData) => void): void }; settings(): Settings }` 供 `GameEventHandler` 构造用，Task 18 换真实类型）。
 
-- [ ] **Step 1:** 写失败测试：`test/api/utils/BetterBlockPos.test.ts` 移植 `reference/baritone/src/test/java/baritone/utils/pathing/BetterBlockPosTest.java` 的断言（改为 TS 断言）；`Rotation.test.ts` 覆盖 `isReallyCloseTo`、`clamp`、`withYaw/withPitch`；`test/event/GameEventHandler.test.ts` 断言：注册顺序回调、tick IN/OUT 触发、未提供的方法（AbstractGameEventListener 默认）不报错。
+- [ ] **Step 1:** 写失败测试：`test/api/utils/BetterBlockPos.test.ts` 移植 `cabaletta/baritone/src/test/java/baritone/utils/pathing/BetterBlockPosTest.java` 的断言（改为 TS 断言）；`Rotation.test.ts` 覆盖 `isReallyCloseTo`、`clamp`、`withYaw/withPitch`；`test/event/GameEventHandler.test.ts` 断言：注册顺序回调、tick IN/OUT 触发、未提供的方法（AbstractGameEventListener 默认）不报错。
 - [ ] **Step 2:** 跑 `npx vitest run test/api test/event`，Expected：FAIL（模块不存在）。
-- [ ] **Step 3:** 按 `reference/baritone/src/main/java/baritone/utils/pathing/BetterBlockPos.java` 与 `src/api/java/baritone/api/utils/Rotation.java` 实现四个类型；按 `src/api/java/baritone/api/event/events/*.java` 与 `src/api/java/baritone/api/event/listener/*.java` 实现事件类与监听接口（只移植 Task 用到的那些事件，签名照抄）；按 `src/main/java/baritone/event/GameEventHandler.java` 实现 `GameEventHandler`（`onChunkEvent` 里的 queueForPacking、`onBlockChange` 的 repack 逻辑保留，调用 `baritone.getWorldProvider()`）。
+- [ ] **Step 3:** 按 `cabaletta/baritone/src/main/java/baritone/utils/pathing/BetterBlockPos.java` 与 `src/api/java/baritone/api/utils/Rotation.java` 实现四个类型；按 `src/api/java/baritone/api/event/events/*.java` 与 `src/api/java/baritone/api/event/listener/*.java` 实现事件类与监听接口（只移植 Task 用到的那些事件，签名照抄）；按 `src/main/java/baritone/event/GameEventHandler.java` 实现 `GameEventHandler`（`onChunkEvent` 里的 queueForPacking、`onBlockChange` 的 repack 逻辑保留，调用 `baritone.getWorldProvider()`）。
 - [ ] **Step 4:** 跑 `npx vitest run test/api test/event` 与 `npm run typecheck`，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port Direction/BlockPos/Rotation and event bus"`。
 
@@ -196,7 +196,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试 `test/api/settings.test.ts`：`new Settings().allSettings.length === 253`；抽查与 `Settings.java` 一致的默认值：`allowBreak=true`、`allowSprint=true`、`allowPlace=true`、`allowSwimming=true`、`allowParkour=true`、`allowParkourPlace=false`、`allowInventory=false`、`maxFallHeightNoWater=3`、`blockPlacementPenalty=1.0`、`primaryTimeoutMS=500`、`failureTimeoutMS=2000`、`planAheadPrimaryTimeoutMS=4000`、`planAheadFailureTimeoutMS=5000`（以 `Settings.java` 实际值为准，抄写前逐项核对）；`test/api/settingsUtil.test.ts`：`save` 只写改过的项、`readAndApply` 大小写不敏感、`#`/`//` 注释、非法行调用 log 且不抛、块/列表/枚举/数字/布尔的解析往返。
 - [ ] **Step 2:** 跑 `npx vitest run test/api/settings*.test.ts`，Expected：FAIL。
-- [ ] **Step 3:** 逐个移植 `reference/baritone/src/api/java/baritone/api/Settings.java` 的全部 253 个 `Setting` 字段（名字、类型、默认值、描述照抄；validator/consumer 对照原文件）；移植 `SettingsUtil.java` 的 `readAndApply`/`save`/`modifiedSettings`/`settingToString`/`parseValue`（设置文件路径由调用方传入，不用 Minecraft 的 gameDirectory）。Java-only 设置保留 `javaOnly` 标记（`SettingsUtil.save` 跳过）。
+- [ ] **Step 3:** 逐个移植 `cabaletta/baritone/src/api/java/baritone/api/Settings.java` 的全部 253 个 `Setting` 字段（名字、类型、默认值、描述照抄；validator/consumer 对照原文件）；移植 `SettingsUtil.java` 的 `readAndApply`/`save`/`modifiedSettings`/`settingToString`/`parseValue`（设置文件路径由调用方传入，不用 Minecraft 的 gameDirectory）。Java-only 设置保留 `javaOnly` 标记（`SettingsUtil.save` 跳过）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port Settings (253 settings) and SettingsUtil"`。
 
@@ -207,11 +207,11 @@ export function goalFromJSON(json: GoalJSON): Goal
 - Test: `test/utils/blockState.test.ts`, `test/utils/blockSemantics.test.ts`
 
 **Interfaces:**
-- Produces: 契约里的 `BlockDef`/`BlockState`/`Blocks`/`blockByName`；`PathingBlockType`（`AIR=0, SOLID=1, WATER=2, AVOID=3`，照 `reference/baritone/src/main/java/baritone/utils/pathing/PathingBlockType.java`）；`BlockSemantics` 提供 `ChunkPacker` 需要的分类函数：`getPathingBlockType(state: BlockState): PathingBlockType`（照 `reference/baritone/src/main/java/baritone/cache/ChunkPacker.java` 的 `convert`/`getPathingBlockType` 规则）与 `MovementHelper` 会用到的静态谓词最小集（`isWater(state)`、`isLava(state)`、`isAir(state)`、`isBlockNormalCube(state)`、`fullyPassable(state)`、`canWalkOn(state)`、`canWalkThrough(state)`、`avoidWalkingInto(state)`）——**正式实现仍由 Task 11 在 `MovementHelper` 内按上游逐条移植；Task 4 的 `BlockSemantics` 只放 `getPathingBlockType` 与这 7 个最小谓词（供 ChunkPacker 与早期测试使用），Task 11 会以 MovementHelper 为准并删掉重复实现**。
+- Produces: 契约里的 `BlockDef`/`BlockState`/`Blocks`/`blockByName`；`PathingBlockType`（`AIR=0, SOLID=1, WATER=2, AVOID=3`，照 `cabaletta/baritone/src/main/java/baritone/utils/pathing/PathingBlockType.java`）；`BlockSemantics` 提供 `ChunkPacker` 需要的分类函数：`getPathingBlockType(state: BlockState): PathingBlockType`（照 `cabaletta/baritone/src/main/java/baritone/cache/ChunkPacker.java` 的 `convert`/`getPathingBlockType` 规则）与 `MovementHelper` 会用到的静态谓词最小集（`isWater(state)`、`isLava(state)`、`isAir(state)`、`isBlockNormalCube(state)`、`fullyPassable(state)`、`canWalkOn(state)`、`canWalkThrough(state)`、`avoidWalkingInto(state)`）——**正式实现仍由 Task 11 在 `MovementHelper` 内按上游逐条移植；Task 4 的 `BlockSemantics` 只放 `getPathingBlockType` 与这 7 个最小谓词（供 ChunkPacker 与早期测试使用），Task 11 会以 MovementHelper 为准并删掉重复实现**。
 - `BlockRegistry`：用 `prismarine-registry('1.21.4')` + `prismarine-block(registry)` 构造离线注册表；`BlockState.fromStateId` 走按 stateId 的惰性缓存；属性解码与 `shapes`/`boundingBox`/`hardness`/`diggable` 直接取 `prismarine-block` 的值（构造一次 Block 并缓存），不重复实现。
-- `Blocks`：显式列出 `reference/baritone` 中出现的 208 个 `Blocks.*` 引用并映射到 1.21.4 方块注册名（测试断言每个都存在）；`BlockDef` 为每方块单例，`state.getBlock() === Blocks.WATER` 成立。
+- `Blocks`：显式列出 `cabaletta/baritone` 中出现的 208 个 `Blocks.*` 引用并映射到 1.21.4 方块注册名（测试断言每个都存在）；`BlockDef` 为每方块单例，`state.getBlock() === Blocks.WATER` 成立。
 
-- [ ] **Step 1:** 写失败测试：`blockState.test.ts`：`BlockState.fromName('stone_slab', { type: 'top', waterlogged: true })` 的 `getValue('type')==='top'`、`isWaterlogged()===true`、`getBlock()===Blocks.STONE_SLAB`、`getShapes()` 非空；`Blocks` 全量可解析；`blockSemantics.test.ts`：移植 `reference/baritone/src/test/java/baritone/pathing/movement/WaterloggedSolidTopTest.java` 的四个断言（`isWater(quartz_slab top waterlogged)`、`isWaterloggedSolidTop` 真值表）；`getPathingBlockType` 对石头/空气/水/岩浆/火/水草 的期望值。
+- [ ] **Step 1:** 写失败测试：`blockState.test.ts`：`BlockState.fromName('stone_slab', { type: 'top', waterlogged: true })` 的 `getValue('type')==='top'`、`isWaterlogged()===true`、`getBlock()===Blocks.STONE_SLAB`、`getShapes()` 非空；`Blocks` 全量可解析；`blockSemantics.test.ts`：移植 `cabaletta/baritone/src/test/java/baritone/pathing/movement/WaterloggedSolidTopTest.java` 的四个断言（`isWater(quartz_slab top waterlogged)`、`isWaterloggedSolidTop` 真值表）；`getPathingBlockType` 对石头/空气/水/岩浆/火/水草 的期望值。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
 - [ ] **Step 3:** 实现 BlockRegistry/BlockState/Blocks/PathingBlockType/BlockSemantics（读 `ChunkPacker.java` 与 `MovementHelper.java` 对应方法逐条翻译）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
@@ -220,7 +220,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 ### Task 5: 世界视图与 BlockStateInterface
 
 **Files:**
-- Create: `src/api/cache/ICachedWorld.ts`, `ICachedRegion.ts`, `IWorldData.ts`, `ICachedChunkAccess.ts`（从 `reference/baritone/src/api/java/baritone/api/cache/*.java` 移植接口）
+- Create: `src/api/cache/ICachedWorld.ts`, `ICachedRegion.ts`, `IWorldData.ts`, `ICachedChunkAccess.ts`（从 `cabaletta/baritone/src/api/java/baritone/api/cache/*.java` 移植接口）
 - Create: `src/utils/WorldView.ts`, `src/utils/BlockStateInterface.ts`
 - Test: `test/utils/blockStateInterface.test.ts`
 
@@ -230,7 +230,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试 `test/utils/blockStateInterface.test.ts`：用内存 `LoadedChunkSource` + 假 `IWorldData`（提供返回 null 或固定区块的假 `ICachedWorld`）：已加载区块优先于缓存；未加载时回退缓存；越界 Y 返回 AIR；`worldContainsLoadedChunk`/`isLoaded` 语义；`claimCache`/`releaseCache` 后查同一方块结果不变（移植上游的 64k 缓存逻辑——实现为普通 `Map<bigint, BlockState>` 缓存即可，释放时清空）。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 移植 `reference/baritone/src/main/java/baritone/utils/BlockStateInterface.java` 与 `src/api/java/baritone/api/cache/*.java` 接口（把 `ClientChunkCache` 换成 `LoadedChunkSource`，`CachedRegion.getBlock` 换成 TS 接口方法）。
+- [ ] **Step 3:** 移植 `cabaletta/baritone/src/main/java/baritone/utils/BlockStateInterface.java` 与 `src/api/java/baritone/api/cache/*.java` 接口（把 `ClientChunkCache` 换成 `LoadedChunkSource`，`CachedRegion.getBlock` 换成 TS 接口方法）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: add world view contract and BlockStateInterface"`。
 
@@ -245,7 +245,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 - Test: `test/api/goals/goalNear.test.ts`, `goalGetToBlock.test.ts`, `goalRoundtrip.test.ts`
 
 **Interfaces:**
-- Produces: 契约里的 `Goal`/`GoalJSON`/`registerGoalCodec`/`goalFromJSON`；11 个 Goal 类，构造函数与 `reference/baritone/src/api/java/baritone/api/pathing/goals/*.java` 一一对应（Java `BlockPos pos` → 我们的 `BlockPos` 或 `(x,y,z)`；`GoalFill`? 不存在——只有这 11 个）；每个类实现 `toJSON()` 并用 `registerGoalCodec(type, fromJSON)` 注册（type 用类名，如 `"GoalBlock"`）；`GoalComposite`/`GoalInverted` 递归序列化；`GoalRunAway` 的 `BlockOptionalMeta`/Block 数组与 `GoalStrictDirection` 的 `Direction` 一并按上游类型序列化。
+- Produces: 契约里的 `Goal`/`GoalJSON`/`registerGoalCodec`/`goalFromJSON`；11 个 Goal 类，构造函数与 `cabaletta/baritone/src/api/java/baritone/api/pathing/goals/*.java` 一一对应（Java `BlockPos pos` → 我们的 `BlockPos` 或 `(x,y,z)`；`GoalFill`? 不存在——只有这 11 个）；每个类实现 `toJSON()` 并用 `registerGoalCodec(type, fromJSON)` 注册（type 用类名，如 `"GoalBlock"`）；`GoalComposite`/`GoalInverted` 递归序列化；`GoalRunAway` 的 `BlockOptionalMeta`/Block 数组与 `GoalStrictDirection` 的 `Direction` 一并按上游类型序列化。
 - Consumes: `BlockPos`/`BetterBlockPos`/`Direction`（Task 2）。
 
 - [ ] **Step 1:** 写失败测试：移植 `GoalNearTest`（含 65536 溢出用例）与 `GoalGetToBlockTest`；`goalRoundtrip.test.ts` 对 11 个 Goal 做 `goalFromJSON(g.toJSON())` 往返并断言 `isInGoal`/`heuristic` 结果一致（含嵌套 `GoalComposite`、`GoalInverted`、`GoalRunAway`）。
@@ -258,7 +258,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 **Files:**
 - Create: `src/cache/CachedChunk.ts`, `CachedRegion.ts`, `CachedWorld.ts`, `ChunkPacker.ts`, `CacheFiles.ts`, `WorldData.ts`, `WorldProvider.ts`, `WaypointCollection.ts`, `src/api/cache/Waypoint.ts`, `IWaypoint.ts`, `IWaypointCollection.ts`
-- Test: `test/cache/cachedRegion.test.ts`, `cachedChunkHeightMap.test.ts`, `cacheFiles.test.ts`, `waypoint.test.ts`, `chunkPacker.test.ts`（移植 `reference/baritone/src/test/java/baritone/cache/*.java` 与 `api/cache/WaypointTest.java`）
+- Test: `test/cache/cachedRegion.test.ts`, `cachedChunkHeightMap.test.ts`, `cacheFiles.test.ts`, `waypoint.test.ts`, `chunkPacker.test.ts`（移植 `cabaletta/baritone/src/test/java/baritone/cache/*.java` 与 `api/cache/WaypointTest.java`）
 
 **Interfaces:**
 - Consumes: `BlockState`/`Blocks`/`BlockSemantics.getPathingBlockType`（Task 4）、`LoadedChunkSource`/`ChunkSnapshot`（Task 5）、`ICachedWorld`/`IWorldData` 接口（Task 5）。
@@ -267,7 +267,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试：移植 `CachedRegionTest`/`CachedChunkHeightMapTest`/`CacheFilesTest`/`WaypointTest`（block 状态用 `BlockState.fromName` 构造）；`chunkPacker.test.ts` 构造小区域快照断言 2-bit 类型与高度图；`cachedWorld.test.ts` 断言 `queueForPacking` 后 `getLocationsOf` 能查到跟踪方块（放一个 chest）。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 移植 `reference/baritone/src/main/java/baritone/cache/*.java` 与 `src/api/java/baritone/api/cache/Waypoint.java`（文件路径参数化，不依赖 Minecraft 目录；`Baritone.getExecutor()` 的异步打包在本任务里先由调用方同步触发 `runPacker()` 或小步定时器，worker 接入在 Task 18）。
+- [ ] **Step 3:** 移植 `cabaletta/baritone/src/main/java/baritone/cache/*.java` 与 `src/api/java/baritone/api/cache/Waypoint.java`（文件路径参数化，不依赖 Minecraft 目录；`Baritone.getExecutor()` 的异步打包在本任务里先由调用方同步触发 `runPacker()` 或小步定时器，worker 接入在 Task 18）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port Baritone chunk/region cache and waypoints"`。
 
@@ -275,15 +275,15 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 **Files:**
 - Create: `src/process/elytra/pathfinder/`（`NetherPathfinder.ts`, `ChunkGeneratorHell.ts`, `Raytracer.ts`, `PathFinder.ts`, `Chunk.ts`, `BaritoneRegion.ts`, `BinaryHeapOpenSet.ts`, `PathNode.ts`, `PathSegment.ts`, `NodePos.ts`, `Size.ts`, `NoiseGeneratorImproved.ts`, `NoiseGeneratorOctaves.ts`, `BaritoneRegion.ts`, `package-info` 注释不移植）
-- Test: `test/process/elytra/pathfinder/`（移植 `reference/baritone/src/test/java/baritone/process/elytra/pathfinder/` 的 `ChunkTest`、`RaytraceTest`、`ChunkGeneratorTest`、`PathFindTest`、`BaritoneRegionTest`、`DegenerateRaysTest`、`CancelTest`、`OpenSets` 等；`Oracle.java`/`Bench.java` 不移植）
+- Test: `test/process/elytra/pathfinder/`（移植 `cabaletta/baritone/src/test/java/baritone/process/elytra/pathfinder/` 的 `ChunkTest`、`RaytraceTest`、`ChunkGeneratorTest`、`PathFindTest`、`BaritoneRegionTest`、`DegenerateRaysTest`、`CancelTest`、`OpenSets` 等；`Oracle.java`/`Bench.java` 不移植）
 
 **Interfaces:**
-- 仅内部接口，无跨任务契约；`NetherPathfinder` 类/方法名照 `reference/baritone/src/main/java/baritone/process/elytra/pathfinder/NetherPathfinder.java`（`NetherPathfinderContext`/`ElytraBehavior` 不在本任务范围，Phase 4 接入）。
+- 仅内部接口，无跨任务契约；`NetherPathfinder` 类/方法名照 `cabaletta/baritone/src/main/java/baritone/process/elytra/pathfinder/NetherPathfinder.java`（`NetherPathfinderContext`/`ElytraBehavior` 不在本任务范围，Phase 4 接入）。
 - Consumes: 无（可完全独立于 Batch 0 之外，但等 Task 1 的脚手架完成后在 worktree 中开工）。
 
 - [ ] **Step 1:** 写失败测试：把上游测试里的期望数值原样搬过来（这些测试是上游对照原生库得到的 ground truth）。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 逐个移植 `reference/baritone/src/main/java/baritone/process/elytra/pathfinder/*.java`（纯 Java 算法，无 Minecraft 客户端依赖；Chunk 的字节布局与 hash 保持逐位一致）。
+- [ ] **Step 3:** 逐个移植 `cabaletta/baritone/src/main/java/baritone/process/elytra/pathfinder/*.java`（纯 Java 算法，无 Minecraft 客户端依赖；Chunk 的字节布局与 hash 保持逐位一致）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port nether elytra pathfinder (pure TS)"`。
 
@@ -311,13 +311,13 @@ export function goalFromJSON(json: GoalJSON): Goal
 - Test: `test/command/argParser.test.ts`, `commandManager.test.ts`
 
 **Interfaces:**
-- Consumes: `Settings`/`SettingsUtil`（Task 3）、`Goal` 类（Task 6）、`IBaritone` 接口的最小集合（本任务定义 `CommandSource`/`IBaritoneCommandHost` 接口，Task 18 的 `Baritone` 实现之；具体用 `getPathingBehavior()`（`getCurrent`, `getGoal`, `isPathing`, `getInProgress`）、`getCustomGoalProcess()`（`setGoalAndPath`, `getGoal`）、`getCommandManager()`、`getPlayerContext()`（`playerFeet`, `playerRotations`）、`settings()`、`logDirect`/`logNotification` 的 logger 接口——按 `reference/baritone/src/api/java/baritone/api/command/*.java` 与各命令源码实际调用面定义）。
+- Consumes: `Settings`/`SettingsUtil`（Task 3）、`Goal` 类（Task 6）、`IBaritone` 接口的最小集合（本任务定义 `CommandSource`/`IBaritoneCommandHost` 接口，Task 18 的 `Baritone` 实现之；具体用 `getPathingBehavior()`（`getCurrent`, `getGoal`, `isPathing`, `getInProgress`）、`getCustomGoalProcess()`（`setGoalAndPath`, `getGoal`）、`getCommandManager()`、`getPlayerContext()`（`playerFeet`, `playerRotations`）、`settings()`、`logDirect`/`logNotification` 的 logger 接口——按 `cabaletta/baritone/src/api/java/baritone/api/command/*.java` 与各命令源码实际调用面定义）。
 - Produces: `CommandManager.execute(input: string): ICommand | null`、`executeArgs(args: string[])`; 命令注册表与 datatype 注册；`ICommand`/`ICommandManager`/异常类型；`ArgParser` 语义（引号、转义、`@` 文件、`$` 变量等照上游）；命令输出走注入的 `logDirect(text)` 回调。
 - 只实现 Phase 1 命令；其余 20+ 条在 Phase 2 计划补，但 CommandManager/注册表要支持后续加。
 
 - [ ] **Step 1:** 写失败测试 `argParser.test.ts`（引号/转义/多余参数/缺参数异常消息）与 `commandManager.test.ts`（用假 host：`#goto 1 64 2` 调到 `CustomGoalProcess.setGoalAndPath`，相对坐标 `~ ~ ~` 解析、`set allowParkour true` 改设置并保存、未知命令提示、别名、`help` 列出命令）。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 移植 `reference/baritone/src/main/java/baritone/command/**` 与 `src/api/java/baritone/api/command/**` 的 Phase 1 部分；命令语法与提示文本照抄；`render` 命令在 Phase 2/收尾，不在本任务。
+- [ ] **Step 3:** 移植 `cabaletta/baritone/src/main/java/baritone/command/**` 与 `src/api/java/baritone/api/command/**` 的 Phase 1 部分；命令语法与提示文本照抄；`render` 命令在 Phase 2/收尾，不在本任务。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port command system and phase-1 commands"`。
 
@@ -349,7 +349,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试：移植 `ActionCostsTest`（4097 项、容差断言照抄）、`WaterloggedSolidTopTest`、`ToolSet`/挖掘时间抽样、`Favoring` 与 `MutableMoveResult` 的最小测试。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 按 `reference/baritone/src/main/java/baritone/pathing/movement/*.java` 逐文件移植（`MovementHelper` 的方块判断全部走 `BlockState` 属性/形状谓词；`instanceof XxxBlock` → `BlockSemantics` 对应谓词；`state.getValue(BlockStateProperties.XXX)` → `state.getValue('xxx')`）；`precompute/` 两个文件照搬；`ToolSet` 用 `prismarine-block` 的 `digTime(heldItemType, creative, inWater, notOnGround, enchantments, effects)`。
+- [ ] **Step 3:** 按 `cabaletta/baritone/src/main/java/baritone/pathing/movement/*.java` 逐文件移植（`MovementHelper` 的方块判断全部走 `BlockState` 属性/形状谓词；`instanceof XxxBlock` → `BlockSemantics` 对应谓词；`state.getValue(BlockStateProperties.XXX)` → `state.getValue('xxx')`）；`precompute/` 两个文件照搬；`ToolSet` 用 `prismarine-block` 的 `digTime(heldItemType, creative, inWater, notOnGround, enchantments, effects)`。
 - [ ] **Step 4:** 跑测试 + typecheck（此时 `Moves.ts` 依赖的 8 个 movement 文件由 Task 13 并行提供；若尚未合并，先让 `Moves.ts` 不在 `tsc` 范围内用 `// @ts-expect-error` 占位是不允许的——与集成者约定在 Task 13 合并后统一 typecheck；本任务测试只运行不依赖 Movements 的部分）。Expected：本任务测试 PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port movement foundations (helper, calc context, moves, utilities)"`。
 
@@ -365,7 +365,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试：`openSets.test.ts` 照 `OpenSetsTest` 的随机/参数化断言（插入、decrease-key、removeLowest 与 LinkedListOpenSet 结果一致）；`astar.test.ts` 用内存假 `Moves`（平地成本 1、斜走 √2 之类）验证最优路径、`partial` 分段、超时失败、`cancel()` 立即结束、`bestPathSoFar`。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 移植 `reference/baritone/src/main/java/baritone/pathing/calc/**`（`AbstractNodeCostSearch` 的 incremental cost backoff、最小改进阈值、`combineBestSoFar`、`bestPathSoFar` 核心逻辑；`AStarPathFinder` 的 22 方向扩展、`COST_INF` 跳过、`canWalk` 前置检查等；`PathNode` 用数值坐标而非 BlockPos 对象以保性能，接口字段名照上游）。
+- [ ] **Step 3:** 移植 `cabaletta/baritone/src/main/java/baritone/pathing/calc/**`（`AbstractNodeCostSearch` 的 incremental cost backoff、最小改进阈值、`combineBestSoFar`、`bestPathSoFar` 核心逻辑；`AStarPathFinder` 的 22 方向扩展、`COST_INF` 跳过、`canWalk` 前置检查等；`PathNode` 用数值坐标而非 BlockPos 对象以保性能，接口字段名照上游）。
 - [ ] **Step 4:** 跑测试 + typecheck（`Moves` 接口来自 Task 11 契约；若 Task 11 尚未合并，可先按契约中的 `Moves` 接口类型写，集成时验证）。Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port A* pathfinding calc and open sets"`。
 
@@ -381,7 +381,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试（每个移动至少一个正例 + 一个负例；对照上游 `cost` 的数值：如平走 4.6328?——以 `ActionCosts.java` 常量为准，测试引用 `ActionCosts.WALK_ONE_BLOCK_COST` 而不是硬编码魔数，跑酷跳跃次数用 `ActionCosts.JUMP_ONE_BLOCK_COST`）。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 逐文件移植 `reference/baritone/src/main/java/baritone/pathing/movement/movements/*.java`（含 `MovementParkour` 的 `cost` 静态重载、`MovementFall` 的水桶逻辑、`MovementPillar` 的放置位置与 `updateState`）。
+- [ ] **Step 3:** 逐文件移植 `cabaletta/baritone/src/main/java/baritone/pathing/movement/movements/*.java`（含 `MovementParkour` 的 `cost` 静态重载、`MovementFall` 的水桶逻辑、`MovementPillar` 的放置位置与 `updateState`）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port 8 Baritone movement types"`。
 
@@ -398,7 +398,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试：`SprintJumpTest` 逐条移植（`fullSendOnFlatGround`、`stepsAndHills`、`brakesOntoTheFirstStepOfAHill`、`setsUpTheNextHopToPopAStep`）；`pathExecutor.test.ts` 假世界 + 假 context 验证一个两段路径的执行/完成与失败分支。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 移植 `reference/baritone/src/main/java/baritone/pathing/path/*.java` 与 `SprintJump.java`（常量逐字照抄：1.21.4 `GROUND_FRICTION` 等）。
+- [ ] **Step 3:** 移植 `cabaletta/baritone/src/main/java/baritone/pathing/path/*.java` 与 `SprintJump.java`（常量逐字照抄：1.21.4 `GROUND_FRICTION` 等）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: port PathExecutor, SpriteJump and path splicing"`。
 
@@ -418,7 +418,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 
 - [ ] **Step 1:** 写失败测试：用 fake bot（`{ entity, world: { getColumn }, registry, game: { minY:-64, height:384 }, _client: { write: spy } }`）验证 `captureChunk` 布局、`playerFeet` 台阶处理、`objectMouseOver` 命中、控制器发包序列。
 - [ ] **Step 2:** 跑测试，Expected：FAIL。
-- [ ] **Step 3:** 实现适配层（对照 `reference/baritone/src/main/java/baritone/utils/player/*.java` 与 `reference/mineflayer/lib/plugins/digging.js`、`generic_place.js`、`physics.js` 的包用法；1.21.4 包名以 `minecraft-data` 的 protocol 为准：`block_dig`、`use_item_on`（含 `sequence`/`hit` 字段）、`use_item`、`window_click`、`held_item_slot`）。
+- [ ] **Step 3:** 实现适配层（对照 `cabaletta/baritone/src/main/java/baritone/utils/player/*.java` 与 `PrismarineJS/mineflayer/lib/plugins/digging.js`、`generic_place.js`、`physics.js` 的包用法；1.21.4 包名以 `minecraft-data` 的 protocol 为准：`block_dig`、`use_item_on`（含 `sequence`/`hit` 字段）、`use_item`、`window_click`、`held_item_slot`）。
 - [ ] **Step 4:** 跑测试 + typecheck，Expected：PASS。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "feat: add mineflayer player context, controller and world bridge"`。
 
@@ -456,7 +456,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 - Produces:
   - `createBaritonePlugin(options?: { dataDir?: string; logger?: (level: string, msg: string) => void; chatControl?: boolean; workerSetupModule?: string }): Plugin` 与默认导出 `baritonePlugin: Plugin`（`(bot, botOptions) => void`，可 `bot.loadPlugin(baritonePlugin)`）；加载后 `bot.baritone`。生命周期：构造 `Baritone` 实例（Task 18）→ 注册 mineflayer 事件（`physicsTick` 由 Task 16 的 tickDriver 接管；`blockUpdate` → `BlockChangeEvent`；`chunkColumnLoad`/`chunkColumnUnload` → `ChunkEvent`；`death` → `onPlayerDeath`；`game`/`spawn`/`forcedMove`/`respawn` 维度变化 → `WorldEvent`；`heldItemChanged` → `syncHeldItem`；`chat` → 可选聊天控制）→ 首次 `spawn` 且维度已知时 `WorldProvider.initWorld`，退出时 `closeWorld` + 关闭 worker。
   - `worldBorder.ts`：监听 `bot._client.on('world_border_*')` 维护 `{ centerX, centerZ, size, ... }`。
-  - `InventoryBehavior`：逐条移植 `reference/baritone/src/main/java/baritone/behavior/InventoryBehavior.java`（`hasGenericThrowaway`、`selectThrowawayForLocation`、`bestTool`、`syncHeldItem`、`moveItemsToHotbar` 的窗口点击逻辑——`windowClick` 走 Task 15 的控制器；等待/节流照上游 `ticksBetweenInventoryMoves` 等设置）。
+  - `InventoryBehavior`：逐条移植 `cabaletta/baritone/src/main/java/baritone/behavior/InventoryBehavior.java`（`hasGenericThrowaway`、`selectThrowawayForLocation`、`bestTool`、`syncHeldItem`、`moveItemsToHotbar` 的窗口点击逻辑——`windowClick` 走 Task 15 的控制器；等待/节流照上游 `ticksBetweenInventoryMoves` 等设置）。
   - `logger`：`logDirect`/`logNotification`/`logDebug` → 事件 `log` 与注入的 `logger`。
   - `events.ts`：mineflayer 事件 → `GameEventHandler` 的转换（含 `chunkColumnLoad(point)` 的坐标、`blockUpdate` 旧/新方块转 `BlockState`）。
 
@@ -508,7 +508,7 @@ export function goalFromJSON(json: GoalJSON): Goal
 - [ ] **Step 1:** 写 E2E 场景（用 Task 9 台架 + 服务器控制台铺设地形）：`goto` 平地/障碍绕行/上坡/对角/下落/水桶落地；跑酷（用 `setblock` 造 2/3/4 格沟、跑酷放置）；游泳（水池 + 出水）；梯子/藤蔓；`setblock` 造墙 + `allowBreak` 挖穿；`allowPlace` 搭桥；长距离 goto（跨未加载区块，服务器 view-distance 小）；`#goto` 命令入口；`set` 设置与 `settings.txt` 持久化；`cancel`/`forceCancel`/改目标中途重算。
 - [ ] **Step 2:** 运行 E2E，Expected：先 FAIL（集成缺口逐个暴露），修到 PASS。
 - [ ] **Step 3:** 跑全量 `npm test && npm run typecheck && npm run build`，Expected：PASS；E2E PASS。
-- [ ] **Step 4:** 更新 `README.md`（安装、用法示例、`#` 命令入口、设置说明、`reference/` 与许可说明）。
+- [ ] **Step 4:** 更新 `README.md`（安装、用法示例、`#` 命令入口、设置说明、许可与上游来源说明）。
 - [ ] **Step 5:** Commit：`git add -A && git commit -m "test: phase 1 e2e acceptance and fixes"`。
 
 ---

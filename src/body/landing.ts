@@ -6,7 +6,9 @@
  *   CUSHION_ITEMS    —— 背包里有什么可以主动放下去当垫子。
  *
  * 倍率来自 Minecraft Wiki 的摔落规则：水/蛛网/细雪/甜浆果/不潜行的粘液块=0，
- * 脚手架（潜行且≥2层）=0，干草/蜂蜜=0.2，床=0.5，其余=1。
+ * 脚手架（潜行且≥2层）=0，干草/蜂蜜=0.2，床=0.5。
+ * 表里没有的方块倍率是未知（null），不猜 1 当已知：选择器在比较时按最坏全额伤害
+ * 保守处理，但绝不当成安全落点。潜行/脚手架层数读不到同样按最坏（不减伤）处理。
  */
 /* eslint-disable @typescript-eslint/no-explicit-any */
 
@@ -38,20 +40,25 @@ export const LANDING_SURFACES: Readonly<Record<string, LandingSurfaceSpec>> = Ob
 });
 
 export interface LandingContext {
-  readonly sneaking?: boolean;
-  /** 脚手架/台阶等落点的高度（格）；不知道就按 1。 */
-  readonly height?: number;
+  /** 潜行状态；false = 确定没潜行，null/缺失 = 未知，按最坏（不减伤）处理。 */
+  readonly sneaking?: boolean | null;
+  /** 脚手架/台阶等落点的高度（格）；未知按 1 层（脚手架不免伤）。 */
+  readonly height?: number | null;
 }
 
-/** 落点伤害倍率；1 = 全额伤害。 */
-export function landingMultiplier(name: unknown, context: LandingContext = {}): number {
+/** 落点伤害倍率；null = 这个方块不在已知表里，伤害未知。 */
+export function landingMultiplier(name: unknown, context: LandingContext = {}): number | null {
   const key = stripNamespace(name);
+  if (key === '') return null;
   if (key.endsWith('_bed') || key === 'bed') return 0.5;
   const spec = LANDING_SURFACES[key];
-  if (spec == null) return 1;
+  if (spec == null) return null;
   if (spec.requiresSneak === true && context.sneaking !== true) return 1;
-  if (spec.sneakNegates === true && context.sneaking === true) return 1;
-  if (spec.minHeight != null && (context.height ?? 1) < spec.minHeight) return 1;
+  if (spec.sneakNegates === true && context.sneaking !== false) return 1;
+  if (spec.minHeight != null) {
+    const height = typeof context.height === 'number' && Number.isFinite(context.height) ? context.height : null;
+    if (height == null || height < spec.minHeight) return 1;
+  }
   return spec.multiplier;
 }
 
@@ -167,9 +174,6 @@ export const CUSHION_ITEMS: readonly CushionSpec[] = Object.freeze([
   },
 ]);
 
-/** 小于这个伤害就不值得消耗垫具。 */
-export const MLG_MIN_DAMAGE = 3;
-
 export interface CushionChoice {
   readonly item: string;
   readonly spec: CushionSpec;
@@ -182,18 +186,18 @@ function itemMatches(spec: CushionSpec, name: string): boolean {
   return spec.suffix != null && name.endsWith(spec.suffix);
 }
 
-/** 摔落伤害：3 格内不受伤，之后每格 1 点。 */
+/** 原版摔落伤害：按 ceil(fallDistance - 3) 结算——3 格整不受伤，超过 3 格起至少 1 点。 */
 export function fallDamage(fallDistance: number): number {
-  return Math.max(0, Math.floor(fallDistance - 3));
+  return Math.max(0, Math.ceil(fallDistance - 3));
 }
 
 /**
  * 从背包里挑一个垫具。
  *
- * 规则：先排除维度不可用/未验证的物品；血量已知时预测伤害先要能活，
- * 同档内按可靠性（priority）排序；落点本身已经足够安全时不浪费物品。
- * 血量未知（null/缺失/读不到）：不套用任何依赖血量的捷径——"能活过滤"与
- * "不值得消耗"都无从比较，直接按可靠性与伤害档位选择，绝不把未知当满血。
+ * 规则：先排除维度不可用/未验证的物品；只考虑能比落点本身减少伤害的垫具；
+ * 血量已知时能活的优先，同档内按可靠性（priority）排序，再看伤害。
+ * 落点倍率未知时不把落点当安全，按最坏全额伤害保守比较；血量未知时不套用依赖
+ * 血量的“能活”捷径，也不把未知当满血。
  */
 export function selectCushion(
   inventory: readonly string[],
@@ -201,15 +205,24 @@ export function selectCushion(
     readonly dimension?: string | null;
     readonly health?: number | null;
     readonly fallDistance: number;
-    readonly landingMultiplier?: number;
+    /** null/缺失 = 落点方块倍率未知，按最坏全额伤害保守处理。 */
+    readonly landingMultiplier?: number | null;
   },
 ): CushionChoice | null {
   const rawHealth = options.health;
   const health = typeof rawHealth === 'number' && Number.isFinite(rawHealth) ? rawHealth : null;
-  const base = fallDamage(options.fallDistance);
-  const landing = options.landingMultiplier ?? 1;
-  const landingDamage = base * landing;
-  if (base <= 0 || landingDamage < MLG_MIN_DAMAGE) return null;
+  const fall = options.fallDistance;
+  if (typeof fall !== 'number' || !Number.isFinite(fall)) return null;
+  const base = fallDamage(fall);
+  if (base <= 0) return null;
+
+  const rawLanding = options.landingMultiplier;
+  const landingKnown = typeof rawLanding === 'number' && Number.isFinite(rawLanding);
+  if (landingKnown && rawLanding === 0) return null;
+  const landingDamage = landingKnown ? base * rawLanding : null;
+  if (landingDamage != null && landingDamage <= 0) return null;
+  // 落点伤害未知：无法证明落点安全，也拿不到精确参照，按最坏全额伤害比较。
+  const referenceDamage = landingDamage ?? base;
 
   const names = inventory.map(stripNamespace);
   const candidates: CushionChoice[] = [];
@@ -219,6 +232,8 @@ export function selectCushion(
     const item = names.find((name) => itemMatches(spec, name));
     if (item == null) continue;
     const damage = base * spec.multiplier;
+    // 不比落点本人伤害更低的垫具没有意义（同伤害也不消耗）。
+    if (!(damage < referenceDamage)) continue;
     candidates.push({ item, spec, damage });
   }
   if (candidates.length === 0) return null;
@@ -228,7 +243,6 @@ export function selectCushion(
   const pool = usable.length > 0 ? usable : candidates;
   pool.sort((a, b) => {
     if (health != null) {
-      // 能活的优先。
       const aFatal = a.damage >= health;
       const bFatal = b.damage >= health;
       if (aFatal !== bFatal) return aFatal ? 1 : -1;
@@ -237,8 +251,5 @@ export function selectCushion(
     if (a.spec.priority !== b.spec.priority) return a.spec.priority - b.spec.priority;
     return a.damage - b.damage;
   });
-  const best = pool[0]!;
-  // 落点本身已经比这个垫具差不了多少，不值得消耗物品；血量未知做不了这个比较，不套该捷径。
-  if (health != null && landingDamage < health && best.damage >= landingDamage * 0.8) return null;
-  return best;
+  return pool[0]!;
 }

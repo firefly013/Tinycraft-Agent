@@ -1,6 +1,7 @@
 /** 阿里 Token Plan 供应商定义：模型元数据、清单加载与白名单。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { imageLimits } from '@earendil-works/pi-durable/tools';
 import { loadProvider, openProvider } from '../src/agent/config.ts';
 import {
   ALI_TOKEN_PLAN_BASE_URL,
@@ -25,6 +26,23 @@ test('aliTokenPlanProvider：产出 ali-token-plan id 与 DeepSeek-V4.1-Flash-12
   assert.equal(model.compat?.thinkingFormat, 'qwen');
   assert.equal(model.thinkingLevelMap?.low, 'low');
   assert.equal(model.thinkingLevelMap?.off, null);
+});
+
+test('aliTokenPlanProvider：图片不缩小/不重编码，上游 imageLimits 不回退到 2000 上限', () => {
+  const provider = aliTokenPlanProvider();
+  const model = provider.getModels()[0];
+  assert.ok(model != null);
+  assert.deepEqual(model.inputLimits?.images?.resize, {
+    maxWidth: Number.MAX_SAFE_INTEGER,
+    maxHeight: Number.MAX_SAFE_INTEGER,
+    maxBytes: Number.MAX_SAFE_INTEGER,
+  });
+  assert.equal(Object.hasOwn(model.inputLimits?.images?.resize ?? {}, 'jpegQuality'), false);
+  assert.deepEqual(imageLimits(model), {
+    maxWidth: Number.MAX_SAFE_INTEGER,
+    maxHeight: Number.MAX_SAFE_INTEGER,
+    maxBytes: Number.MAX_SAFE_INTEGER,
+  });
 });
 
 test('providers/ali-token-plan.json：清单加载，模型经 openProvider 端到端可用', async () => {

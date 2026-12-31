@@ -134,6 +134,30 @@ describe('Baritone core + command execution', () => {
     await flush()
   })
 
+  it('treats a search timeout as retryable and keeps the goal active (no CALC_FAILED)', async () => {
+    const h = setup()
+    h.baritone.getCommandManager().execute('goto 1 100 0')
+    h.bot.emit('physicsTick')
+    expect(h.worker.requests).toHaveLength(1)
+
+    h.worker.resolve(0, {
+      status: 'failure',
+      positions: null,
+      steps: null,
+      numNodesConsidered: 2,
+      failureReason: 'timeout'
+    })
+    await flush()
+    expect(h.baritone.getPathingBehavior().getLastCalcFailureReason()).toBe('timeout')
+
+    h.bot.emit('physicsTick')
+    expect(h.events).not.toContain(PathEvent.CALC_FAILED)
+    expect(h.baritone.getCustomGoalProcess().isActive()).toBe(true)
+    expect(h.baritone.getPathingBehavior().getGoal()?.toString()).toBe('GoalBlock{x=1,y=100,z=0}')
+    expect(h.worker.requests).toHaveLength(2)
+    await flush()
+  })
+
   it('resolves relative goto coordinates from the player feet', () => {
     const h = setup()
     const command = h.baritone.getCommandManager().execute('goto ~ ~1 ~')

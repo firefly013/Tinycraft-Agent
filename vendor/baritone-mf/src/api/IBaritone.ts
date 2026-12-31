@@ -23,6 +23,8 @@ import type { Settings } from './Settings'
 import type { Goal } from './pathing/goals/Goal'
 import type { IElytraProcess } from './process/IElytraProcess'
 import type { InventoryBehavior } from '../behavior/InventoryBehavior'
+import type { BreakGuard } from '../pathing/BreakGuard'
+import type { PreflightPathOptions, PreflightPathResult } from '../pathing/PathPreflight'
 
 export interface IBaritone {
   getPathingBehavior(): IPathingBehavior
@@ -38,6 +40,10 @@ export interface IBaritone {
   bsi: BlockStateInterface | null
   /** Per-bot settings (upstream's static Baritone.settings()). */
   settings(): Settings
+  /** Optional pre-break guard for this instance (falls back to registerBreakGuard on main thread). */
+  getBreakGuard?(): BreakGuard | null
+  /** Optional read-only route preflight (concrete Baritone exposes this). */
+  preflightPath?(goal: Goal, options?: PreflightPathOptions): Promise<PreflightPathResult>
   /** Logging hooks replacing upstream Helper's static chat/console logging. */
   logDirect(message: string): void
   logNotification(message: string, error?: boolean): void

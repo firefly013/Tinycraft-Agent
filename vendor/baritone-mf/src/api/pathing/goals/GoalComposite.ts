@@ -2,7 +2,8 @@
 
 import type { BlockPos } from '../../utils/BlockPos'
 import type { Goal, GoalJSON } from './Goal'
-import { goalEquals, jsonGoals, registerGoalCodec, resolvePosition } from './goalSupport'
+import { goalEquals, goalIsInGoal, jsonGoals, registerGoalCodec, resolvePosition } from './goalSupport'
+import type { WorldLike } from '../../utils/WorldLike'
 
 /**
  * A composite of many goals, any one of which satisfies the composite.
@@ -33,6 +34,10 @@ export class GoalComposite implements Goal {
       }
     }
     return false
+  }
+
+  isInGoalWithWorld (x: number, y: number, z: number, world: WorldLike): boolean {
+    return this.goalList.some(goal => goalIsInGoal(goal, x, y, z, world))
   }
 
   heuristic (x: number | BlockPos, y?: number, z?: number): number {

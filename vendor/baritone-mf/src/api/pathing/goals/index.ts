@@ -1,7 +1,8 @@
 // Ported from Baritone (LGPL-3.0): src/api/java/baritone/api/pathing/goals/*.java
 
 export type { Goal, GoalJSON } from './Goal'
-export { registerGoalCodec, goalFromJSON, setGoalSettings, getGoalSettings, withGoalSettings } from './Goal'
+export type { WorldAwareGoal } from './Goal'
+export { registerGoalCodec, goalFromJSON, goalIsInGoal, setGoalSettings, getGoalSettings, withGoalSettings } from './Goal'
 export { GoalBlock } from './GoalBlock'
 export { GoalTwoBlocks } from './GoalTwoBlocks'
 export { GoalXZ } from './GoalXZ'
@@ -18,6 +19,8 @@ export { GoalRunAwayNoGoal } from './GoalRunAwayNoGoal'
 export { GoalBreak } from './GoalBreak'
 export { GoalAdjacent } from './GoalAdjacent'
 export { GoalPlace } from './GoalPlace'
+export { GoalPlaceBlock } from './GoalPlaceBlock'
+export type { GoalPlaceBlockOptions } from './GoalPlaceBlock'
 export { GoalBreakFromAbove } from './GoalBreakFromAbove'
 export { JankyGoalComposite } from './JankyGoalComposite'
 export { GoalXZMaintainY } from './GoalXZMaintainY'

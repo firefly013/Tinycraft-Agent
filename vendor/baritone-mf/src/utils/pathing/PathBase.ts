@@ -5,10 +5,17 @@ import { CutoffPath } from '../../pathing/path/CutoffPath'
 import { BlockStateInterface } from '../BlockStateInterface'
 import type { Goal } from '../../api/pathing/goals/Goal'
 import type { Settings } from '../../api/Settings'
+import type { WorldLike } from '../../api/utils/WorldLike'
+import { goalIsInGoal } from '../../api/pathing/goals/goalSupport'
 
 export abstract class PathBase extends IPath {
   /** Per-bot settings replacing upstream's static BaritoneAPI.getSettings(). */
   protected abstract settings(): Settings | null
+
+  /** World view for world-aware goal checks when this path has one. */
+  protected goalWorld(): WorldLike | null {
+    return null
+  }
 
   override cutoffAtLoadedChunks (bsi0: unknown): IPath {
     const settings = this.settings()
@@ -35,7 +42,8 @@ export abstract class PathBase extends IPath {
     if (this.length() < min) {
       return this
     }
-    if (destination === null || destination.isInGoal(this.getDest().x, this.getDest().y, this.getDest().z)) {
+    if (destination === null ||
+      goalIsInGoal(destination, this.getDest().x, this.getDest().y, this.getDest().z, this.goalWorld())) {
       return this
     }
     const factor = settings.pathCutoffFactor.value

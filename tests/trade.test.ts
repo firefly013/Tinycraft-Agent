@@ -20,23 +20,53 @@ function makeBot(options: {
   if ((options.pearl ?? 0) > 0) slots[37] = { name: 'ender_pearl', count: options.pearl, slot: 37 };
   const entities: Record<string, any> = {};
   if (options.piglin !== false) {
-    entities['9'] = { id: 9, name: 'piglin', height: 2, isValid: true, position: { x: 1, y: 64, z: 0 } };
+    // 1.21.4 的 piglin 身高恒为 1.95，幼年标记在实体 metadata 的 baby 字段（index 17）。
+    const metadata: any[] = [];
+    metadata[17] = false;
+    entities['9'] = {
+      id: 9,
+      name: 'piglin',
+      height: 1.95,
+      metadata,
+      isValid: true,
+      position: { x: 1, y: 64, z: 0 },
+    };
   }
+  const metadataKeys = Array.from({ length: 17 }, (_, index) => `k${index}`);
+  metadataKeys.push('baby');
+  let nextDropId = 500;
   const bot: any = {
     health: 20,
-    registry: { itemsByName: { gold_ingot: { id: 266 }, ender_pearl: { id: 381 }, golden_helmet: { id: 417 } } },
+    registry: {
+      itemsByName: { gold_ingot: { id: 266 }, ender_pearl: { id: 381 }, golden_helmet: { id: 417 } },
+      entitiesByName: { piglin: { metadataKeys } },
+    },
     inventory: { slots, items: () => slots.slice(5, 46).filter((item: any) => item != null) },
-    entity: { position: { x: 0, y: 64, z: 0 } },
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
     entities,
     equip: async () => {},
     activateEntity: async () => options.onBarter?.(bot),
     waitForTicks: async () => {},
-    pathfinder: { goto: async () => {}, stop: () => {} },
+    pathfinder: {
+      goto: async () => {
+        const key = Object.keys(bot.entities).find((id) => {
+          const entity = bot.entities[id];
+          return entity?.name === 'item' || entity?.name === 'Item';
+        });
+        if (key != null) delete bot.entities[key];
+      },
+      stop: () => {},
+    },
+  };
+  bot.addDrop = (position = { x: 1, y: 64, z: 0 }) => {
+    const id = nextDropId++;
+    bot.entities[String(id)] = { id, name: 'item', position };
+    return id;
   };
   return bot;
 }
 
-function barter(bot: any, pearl = false): void {
+function barter(bot: any, pearl = false, options: { drop?: boolean } = {}): void {
   const gold = bot.inventory.slots[36];
   if (gold != null) gold.count -= 1;
   if (pearl) {
@@ -44,6 +74,7 @@ function barter(bot: any, pearl = false): void {
     if (found == null) bot.inventory.slots[37] = { name: 'ender_pearl', count: 1, slot: 37 };
     else found.count += 1;
   }
+  if (options.drop !== false) bot.addDrop();
 }
 
 test('TradeWithPiglin：空目标与未知目标直接报错，不交易', async () => {
@@ -234,6 +265,463 @@ test('交易：中途血量读不到时不伪造掉血或安全', async () => {
   assert.doesNotMatch(text, /掉血|→/);
 });
 
+test('交易：等待游戏刻失败时如实报告，且不把未确认交易计入确认次数', async () => {
+  const checkpoints: any[] = [];
+  const bot = makeBot({ goldArmor: true, gold: 1, onBarter: (b) => barter(b, false, { drop: false }) });
+  bot.waitForTicks = async (ticks: number) => {
+    if (ticks === 120) throw new Error('wait boom');
+  };
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /等待猪灵交易结果失败/);
+  assert.match(text, /wait boom/);
+  assert.match(text, /已交易 0 次/);
+  assert.deepEqual(checkpoints, [], '未确认的交易不写检查点');
+});
+
+test('交易：等待交易结果时收到取消信号立即中断，且不把未确认交易计入确认次数', async () => {
+  const controller = new AbortController();
+  const checkpoints: any[] = [];
+  const bot = makeBot({ goldArmor: true, gold: 2, onBarter: (b) => barter(b, false) });
+  bot.waitForTicks = () => new Promise<void>(() => {});
+  setTimeout(() => controller.abort(), 10);
+  const result = await Promise.race([
+    tradeWithPiglin(
+      bot,
+      { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+      { item: 'ender_pearl', count: 1 },
+    ),
+    new Promise<string>((resolve) => setTimeout(() => resolve('TIMEOUT'), 400)),
+  ]);
+  assert.match(result, /被打断/);
+  assert.match(result, /已交易 0 次/);
+  assert.match(result, /剩 1 金锭/);
+  assert.doesNotMatch(result, /TIMEOUT/);
+  assert.deepEqual(checkpoints, []);
+});
+
+test('交易：等待失败后不计入确认次数，续做仍受 maxGold 约束', async () => {
+  let phase = 1;
+  const checkpoints: Array<{ barters?: number }> = [];
+  const record = (value: unknown): void => {
+    checkpoints.push(value as { barters?: number });
+  };
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 4,
+    onBarter: (b) => {
+      if (phase === 1) barter(b, false, { drop: false });
+      else barter(b, true);
+    },
+  });
+  bot.waitForTicks = async () => {
+    if (phase === 1) throw new Error('wait fail');
+  };
+  const first = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: record },
+    { item: 'ender_pearl', count: 5, maxGold: 1 },
+  );
+  assert.match(first, /等待猪灵交易结果失败/);
+  assert.match(first, /已交易 0 次/);
+  assert.equal(checkpoints.length, 0);
+
+  phase = 2;
+  const resumed = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: record },
+    { item: 'ender_pearl', count: 5, maxGold: 1 },
+  );
+  assert.match(resumed, /交易了 1 次/);
+  assert.match(resumed, /到达上限/);
+  assert.equal(checkpoints.at(-1)?.barters, 1);
+  assert.ok(
+    checkpoints.every((checkpoint) => (checkpoint.barters ?? 0) <= 1),
+    '确认次数不超过 maxGold',
+  );
+});
+
+test('交易：等待中被取消不计入确认次数，续做不突破 maxGold', async () => {
+  const controller = new AbortController();
+  const checkpoints: Array<{ barters?: number }> = [];
+  const record = (value: unknown): void => {
+    checkpoints.push(value as { barters?: number });
+  };
+  let abortNext = true;
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 4,
+    onBarter: (b) => {
+      if (abortNext) barter(b, false, { drop: false });
+      else barter(b, true);
+    },
+  });
+  bot.waitForTicks = () => {
+    if (!abortNext) return Promise.resolve();
+    return new Promise<void>((_, reject) => {
+      queueMicrotask(() => {
+        controller.abort();
+        reject(new Error('aborted'));
+      });
+    });
+  };
+  const first = await tradeWithPiglin(
+    bot,
+    { signal: controller.signal, checkpoint: record },
+    { item: 'ender_pearl', count: 5, maxGold: 1 },
+  );
+  assert.match(first, /被打断/);
+  assert.match(first, /已交易 0 次/);
+  assert.equal(checkpoints.length, 0);
+
+  abortNext = false;
+  const resumed = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: record },
+    { item: 'ender_pearl', count: 5, maxGold: 1 },
+  );
+  assert.match(resumed, /交易了 1 次/);
+  assert.match(resumed, /到达上限/);
+  assert.equal(checkpoints.at(-1)?.barters, 1);
+  assert.ok(
+    checkpoints.every((checkpoint) => (checkpoint.barters ?? 0) <= 1),
+    '确认次数不超过 maxGold',
+  );
+});
+
+test('交易：抢占续做只按已确认次数计入，不突破 maxGold', async () => {
+  const controller = new AbortController();
+  const checkpoints: any[] = [];
+  let activateCalls = 0;
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 5,
+    onBarter: (b) => {
+      activateCalls += 1;
+      barter(b, true);
+    },
+  });
+  bot.waitForTicks = async () => {
+    if (activateCalls === 2) controller.abort();
+  };
+  const first = await tradeWithPiglin(
+    bot,
+    { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 5, maxGold: 2 },
+  );
+  assert.match(first, /被打断/);
+  assert.match(first, /已交易 1 次/);
+  const saved = checkpoints.at(-1);
+  assert.equal(saved.barters, 1);
+
+  const resumed = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 5, maxGold: 2 },
+    saved,
+  );
+  assert.match(resumed, /交易了 2 次/);
+  assert.match(resumed, /到达上限/);
+  assert.equal(checkpoints.at(-1).barters, 2);
+  assert.ok(
+    checkpoints.every((checkpoint) => checkpoint.barters <= 2),
+    '确认次数不超过 maxGold',
+  );
+});
+
+test('交易：调用前已取消时不装备护甲/金锭，也不发起交易', async () => {
+  const controller = new AbortController();
+  controller.abort();
+  const bot = makeBot({ gold: 2 });
+  bot.inventory.slots[20] = { name: 'golden_helmet', count: 1, slot: 20 };
+  let equipCalls = 0;
+  let activateCalls = 0;
+  let waitCalls = 0;
+  bot.equip = async () => {
+    equipCalls += 1;
+  };
+  bot.activateEntity = async () => {
+    activateCalls += 1;
+  };
+  bot.waitForTicks = async () => {
+    waitCalls += 1;
+  };
+  const checkpoints: any[] = [];
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /被打断/);
+  assert.match(text, /已交易 0 次/);
+  assert.equal(equipCalls, 0);
+  assert.equal(activateCalls, 0);
+  assert.equal(waitCalls, 0);
+  assert.deepEqual(checkpoints, []);
+});
+
+test('交易：装备金锭时被取消后不再右键猪灵或计数', async () => {
+  const controller = new AbortController();
+  const bot = makeBot({ goldArmor: true, gold: 2 });
+  let activateCalls = 0;
+  let waitCalls = 0;
+  bot.equip = async (_item: unknown, slot: string) => {
+    if (slot === 'hand') controller.abort();
+  };
+  bot.activateEntity = async () => {
+    activateCalls += 1;
+  };
+  bot.waitForTicks = async () => {
+    waitCalls += 1;
+  };
+  const checkpoints: any[] = [];
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /被打断/);
+  assert.match(text, /已交易 0 次/);
+  assert.equal(activateCalls, 0);
+  assert.equal(waitCalls, 0);
+  assert.deepEqual(checkpoints, []);
+});
+
+test('交易：右键猪灵时被取消后不再等待或计数', async () => {
+  const controller = new AbortController();
+  const bot = makeBot({ goldArmor: true, gold: 2 });
+  let waitCalls = 0;
+  bot.activateEntity = async () => {
+    controller.abort();
+  };
+  bot.waitForTicks = async () => {
+    waitCalls += 1;
+  };
+  const checkpoints: any[] = [];
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /被打断/);
+  assert.match(text, /已交易 0 次/);
+  assert.equal(waitCalls, 0);
+  assert.deepEqual(checkpoints, []);
+});
+
+test('交易：猪灵读不到 baby 标记时不当作成年，跳过并说明未知数量', async () => {
+  let traded = 0;
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 2,
+    onBarter: () => {
+      traded += 1;
+    },
+  });
+  delete bot.entities['9'].metadata[17];
+  const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 });
+  assert.match(text, /没有成年猪灵/);
+  assert.match(text, /读不到.*标记|无法判断是否成年/);
+  assert.equal(traded, 0);
+  assert.equal(bot.inventory.slots[36]?.count, 2);
+});
+
+test('交易：幼年猪灵（metadata baby=true）不交易，即使身高仍是 1.95', async () => {
+  let traded = 0;
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 1,
+    onBarter: () => {
+      traded += 1;
+    },
+  });
+  bot.entities['9'].metadata[17] = true;
+  assert.equal(bot.entities['9'].height, 1.95);
+  const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 });
+  assert.match(text, /没有成年猪灵/);
+  assert.equal(traded, 0);
+});
+
+test('交易：count/radius/maxGold 非法时明确报错，不静默交易', async () => {
+  for (const args of [
+    { count: Number.NaN },
+    { count: Number.POSITIVE_INFINITY },
+    { count: 1.5 },
+    { radius: Number.NaN },
+    { radius: Number.POSITIVE_INFINITY },
+    { radius: 2.5 },
+    { maxGold: '5' },
+  ]) {
+    let traded = 0;
+    const bot = makeBot({
+      goldArmor: true,
+      gold: 2,
+      onBarter: () => {
+        traded += 1;
+      },
+    });
+    const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1, ...args });
+    assert.match(text, /count|radius|maxGold/, `参数 ${JSON.stringify(args)} 应报参数错误`);
+    assert.match(text, /必须|无效/);
+    assert.equal(traded, 0);
+    assert.equal(bot.inventory.slots[36]?.count, 2);
+  }
+});
+
+test('交易：检查点累计次数无效时明确报错', async () => {
+  const bot = makeBot({ goldArmor: true, gold: 2 });
+  const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 }, { barters: Number.NaN });
+  assert.match(text, /barters|检查点/);
+  assert.match(text, /必须|无效/);
+});
+
+test('交易：count 小于 1 按 1 处理，radius 夹到 2–32', async () => {
+  const countBot = makeBot({ goldArmor: true, gold: 2, onBarter: (b) => barter(b, true) });
+  const countText = await tradeWithPiglin(countBot, context(), { item: 'ender_pearl', count: 0 });
+  assert.match(countText, /交易完成/);
+  assert.match(countText, /拿到 1 个 ender_pearl/);
+
+  const lower = makeBot({ goldArmor: true, gold: 1, onBarter: (b) => barter(b, true) });
+  lower.entities['9'].position = { x: 1.5, y: 64, z: 0 };
+  const lowerText = await tradeWithPiglin(lower, context(), { item: 'ender_pearl', count: 1, radius: 0 });
+  assert.match(lowerText, /交易完成/);
+
+  const upper = makeBot({ goldArmor: true, gold: 1 });
+  upper.entities['9'].position = { x: 40, y: 64, z: 0 };
+  const upperText = await tradeWithPiglin(upper, context(), { item: 'ender_pearl', count: 1, radius: 100 });
+  assert.match(upperText, /附近 32 格没有成年猪灵/);
+});
+
+test('交易：maxGold 非正数或非有限值按不限处理', async () => {
+  for (const maxGold of [0, -5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const bot = makeBot({ goldArmor: true, gold: 2, onBarter: (b) => barter(b, true) });
+    const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 2, maxGold });
+    assert.match(text, /交易完成/);
+    assert.match(text, /拿到 2 个 ender_pearl/);
+  }
+});
+
+test('交易：端详等待 120 tick，掉落确认最多再等 10×4 tick；没等到掉落不算确认交易', async () => {
+  const waits: number[] = [];
+  const checkpoints: any[] = [];
+  const bot = makeBot({ goldArmor: true, gold: 1, onBarter: (b) => barter(b, false, { drop: false }) });
+  bot.waitForTicks = async (ticks: number) => {
+    waits.push(ticks);
+  };
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /等待猪灵交易结果失败/);
+  assert.match(text, /没等到掉落物/);
+  assert.match(text, /已交易 0 次/);
+  assert.deepEqual(checkpoints, []);
+  assert.deepEqual(waits, [120, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]);
+});
+
+test('交易：交易掉落走统一拾取，单次最多捡 4 件', async () => {
+  let gotoCalls = 0;
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 1,
+    onBarter: (b) => {
+      barter(b, false, { drop: false });
+      for (let i = 0; i < 5; i += 1) {
+        b.entities[`50${i}`] = { id: 500 + i, name: 'item', position: { x: 1 + i * 0.2, y: 64, z: 0 } };
+      }
+    },
+  });
+  bot.pathfinder.goto = async () => {
+    gotoCalls += 1;
+    const key = Object.keys(bot.entities).find((id) => bot.entities[id]?.name === 'item');
+    if (key != null) delete bot.entities[key];
+  };
+  const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 });
+  assert.match(text, /金锭用完/);
+  assert.equal(gotoCalls, 4, '单次拾取最多 4 件');
+  assert.equal(Object.values(bot.entities).filter((entity: any) => entity?.name === 'item').length, 1);
+});
+
+test('交易：掉落确认与拾取沿用 trade 自己的 8 格半径，9 格外掉落不算确认交易', async () => {
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 1,
+    onBarter: (b) => {
+      barter(b, false, { drop: false });
+      b.addDrop({ x: 10, y: 64, z: 0 }); // 猪灵在 (1,64,0)，距离 9 格 > 8
+    },
+  });
+  const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 });
+  assert.match(text, /等待猪灵交易结果失败/);
+  assert.match(text, /已交易 0 次/);
+});
+
+test('交易：装备金装备出错时如实报告原因，不伪装成没有金装备', async () => {
+  const bot = makeBot({ gold: 2 });
+  bot.inventory.slots[20] = { name: 'golden_helmet', count: 1, slot: 20 };
+  bot.equip = async () => {
+    throw new Error('equip boom');
+  };
+  const text = await tradeWithPiglin(bot, context(), { item: 'ender_pearl', count: 1 });
+  assert.match(text, /装备金装备失败/);
+  assert.match(text, /equip boom/);
+  assert.doesNotMatch(text, /没有金装备/);
+});
+
+test('交易：某个掉落物坐标不可读时跳过它，继续在可读目标中确认掉落', async () => {
+  let pickupGotos = 0;
+  const checkpoints: any[] = [];
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 1,
+    onBarter: (b) => barter(b, false, { drop: false }),
+  });
+  bot.entities['50'] = { id: 50, name: 'item', position: { x: Number.NaN, y: 64, z: 0 } };
+  bot.entities['51'] = { id: 51, name: 'item', position: { x: 1, y: 64, z: 0 } };
+  bot.pathfinder.goto = async () => {
+    pickupGotos += 1;
+    delete bot.entities['51'];
+  };
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /金锭用完/);
+  assert.equal(pickupGotos, 1);
+  assert.equal(checkpoints.at(-1)?.barters, 1);
+});
+
+test('交易：读取掉落物坐标抛错时不整体抛错，也不把交易算成功', async () => {
+  const checkpoints: any[] = [];
+  const bot = makeBot({
+    goldArmor: true,
+    gold: 1,
+    onBarter: (b) => barter(b, false, { drop: false }),
+  });
+  const broken: any = { id: 50, name: 'item' };
+  Object.defineProperty(broken, 'position', {
+    get() {
+      throw new Error('pos boom');
+    },
+  });
+  bot.entities['50'] = broken;
+  const text = await tradeWithPiglin(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { item: 'ender_pearl', count: 1 },
+  );
+  assert.match(text, /等待猪灵交易结果失败/);
+  assert.match(text, /没等到掉落物|坐标读不到/);
+  assert.match(text, /已交易 0 次/);
+  assert.doesNotMatch(text, /pos boom/);
+  assert.deepEqual(checkpoints, []);
+});
+
 test('交易拾取沿用注入的共享威胁跟踪器宽限，不另建默认扫描', async () => {
   let now = 0;
   let walled = false;
@@ -241,7 +729,7 @@ test('交易拾取沿用注入的共享威胁跟踪器宽限，不另建默认�
     goldArmor: true,
     gold: 1,
     onBarter: (b) => {
-      barter(b, false);
+      barter(b, false, { drop: false });
       // 交易产出掉落在猪灵位置；同时视线被墙挡住，但仍在共享追踪器的 3000ms 宽限内。
       b.entities['50'] = { id: 50, name: 'item', position: { x: 1, y: 64, z: 0 } };
       walled = true;

@@ -6,7 +6,7 @@ import { BinaryHeapOpenSet } from './openset/BinaryHeapOpenSet'
 import { COST_INF } from '../../api/pathing/movement/ActionCosts'
 import { Moves } from '../movement/Moves'
 import { MutableMoveResult } from '../../utils/pathing/MutableMoveResult'
-import { maybeCensor } from '../../api/pathing/goals/goalSupport'
+import { goalIsInGoal, maybeCensor } from '../../api/pathing/goals/goalSupport'
 import { BetterBlockPos } from '../../api/utils/BetterBlockPos'
 import type { Favoring } from '../../utils/pathing/Favoring'
 import type { CalculationContext } from '../movement/CalculationContext'
@@ -66,6 +66,7 @@ export class AStarPathFinder extends AbstractNodeCostSearch {
     const primaryTimeoutTime = startTime + (slowPath ? settings.slowPathTimeoutMS.value : primaryTimeout)
     const failureTimeoutTime = startTime + (slowPath ? settings.slowPathTimeoutMS.value : failureTimeout)
     let failing = true
+    let timedOut = false
     let progressDirty = false
     let numNodes = 0
     let numMovementsConsidered = 0
@@ -84,6 +85,7 @@ export class AStarPathFinder extends AbstractNodeCostSearch {
         }
         const now = Date.now() // since nanoTime is slow on windows (takes many microseconds)
         if (now - failureTimeoutTime >= 0 || (!failing && now - primaryTimeoutTime >= 0)) {
+          timedOut = true
           break
         }
       }
@@ -93,7 +95,7 @@ export class AStarPathFinder extends AbstractNodeCostSearch {
       const currentNode = openSet.removeLowest()!
       this.mostRecentConsidered = currentNode
       numNodes++
-      if (this.goal.isInGoal(currentNode.x, currentNode.y, currentNode.z)) {
+      if (goalIsInGoal(this.goal, currentNode.x, currentNode.y, currentNode.z, this.calcContext.world)) {
         this.numNodesConsidered = numNodes
         this.numMovementsConsidered = numMovementsConsidered
         this.logDebug('Took ' + (Date.now() - startTime) + 'ms, ' + numMovementsConsidered + ' movements considered')
@@ -188,6 +190,7 @@ export class AStarPathFinder extends AbstractNodeCostSearch {
       this.cancelRequested = true
       return null
     }
+    this.failureReason = timedOut ? 'timeout' : 'exhausted'
     this.logDebug(numMovementsConsidered + ' movements considered')
     this.logDebug('Open set size: ' + openSet.size())
     this.logDebug('PathNode map size: ' + this.mapSize())

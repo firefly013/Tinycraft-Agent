@@ -42,10 +42,15 @@
  *     护甲装备的属性修饰与附魔（保护等）进入有效防御；实时属性包优先（服务器同步属性视为
  *     已含装备修饰，避免重复叠加）；
  *   · 守卫者/远古守卫者受击反伤（thorns，2.0，generic）作为独立攻击方式入档，metadata[16]
- *     moving=true 时按原版收起尖刺移除；史莱姆/岩浆怪 metadata[16] 体型可读时按原版
- *     覆盖典型值（生命 size²；史莱姆体型 ≤1 不造成伤害、否则伤害 = size；岩浆怪伤害 = size+2、
- *     护甲 3×size），读不到时保留典型值（已知局限）；
- *   · 未知物种没有原版档案，保留保守非零兜底并在代码中明确标注（非原版数值）。
+ *     moving=true 时按原版收起尖刺移除；metadata 读不到时按最坏情况保留反伤（不因未知降低威胁）；
+ *     史莱姆/岩浆怪 metadata[16] 体型可读时按原版覆盖典型值（生命 size²；史莱姆体型 ≤1 不造成
+ *     伤害、否则伤害 = size；岩浆怪伤害 = size+2、护甲 3×size）；体型读不到时战斗数值标为
+ *     `known=false`（未知，保留非零占位值但不用于判定可打/安全）；
+ *   · 未知物种没有原版档案，保留非原版非零占位估算并标 `known=false`，绝不按零威胁/安全处理；
+ *   · 无档案的已知生物用 attack_damage 属性近战兜底：1s 周期是近似估计（AI 周期未入档），
+ *     攻击方式标 `known=false` 并在 note 中明示；实时 attack_speed 可读时周期改用实时值；
+ *   · 实时 attack_damage 但读不到 attack_speed 时同样用 1s 近似周期，标 `known=false`；
+ *   · Vex 原版无固定攻击冷却，档案里的 1s 是近似估计，同样标 `known=false`；
  *
  * 物品输入只接受 1.21.4 真实协议形态：名称 + 组件表（components / componentMap）；
  * 属性修饰、附魔与显式移除语义都经物品层（items.ts）读取；没有旧的顶层字段回退分支。
@@ -125,6 +130,8 @@ export interface MobEquipmentEffects {
 }
 
 export interface MobCombatStats {
+  /** 战斗数值是否全部来自原版 1.21.4 数据/实体实时读数；false 表示含未知占位或近似周期估算（不得据此判可打/安全）。 */
+  known: boolean;
   hp: number;
   /** 主攻击单次伤害（attacks[0] 的视图；战斗评估使用全部 attacks）。 */
   damage: number;
@@ -204,7 +211,10 @@ const AQUATIC_MOBS: ReadonlySet<string> = new Set([
   'tadpole',
 ]);
 
-/** 未知物种（无原版档案）的保守非零攻击档；不是原版数值，仅避免零威胁兜底。 */
+/**
+ * 未知物种（无原版档案）的非原版占位攻击档：仅用于保持非零威胁（快照/排序），
+ * `known=false` 明确告知调用方这些数值不可信；战斗评估据此直接撤，不判可打。
+ */
 const UNKNOWN_HOSTILE_ATTACK: VanillaMobAttackMode = Object.freeze({
   attack: 'melee',
   damage: 3,
@@ -212,7 +222,8 @@ const UNKNOWN_HOSTILE_ATTACK: VanillaMobAttackMode = Object.freeze({
   damageType: 'mob_attack',
   ranged: false,
   special: false,
-  note: '未知物种无原版攻击档案：保守非零兜底（非原版数值）',
+  known: false,
+  note: '未知物种无原版攻击档案：非原版非零占位估算（known=false，不可据此判可打）',
 });
 
 const GENERIC_DAMAGE_TRAITS: DamageSourceTraits = Object.freeze({
@@ -221,6 +232,7 @@ const GENERIC_DAMAGE_TRAITS: DamageSourceTraits = Object.freeze({
   bypassesEnchantments: false,
 });
 
+/** 未知物种的占位生命（非原版数值，仅保证非零显示；配套 known=false）。 */
 const UNKNOWN_HOSTILE_HP = 20;
 
 /** 1.21.4 属性注册表 id（registry 缺省时的原版兜底）：armor/toughness/attack_damage/attack_speed。 */
@@ -829,7 +841,8 @@ export function totalCombatHealth(self: Pick<CombatSelf, 'health' | 'absorption'
 function effectiveHealth(self: CombatSelf): number {
   const hp = totalCombatHealth(self);
   if (hp <= 0) return 0;
-  // 护甲减伤依赖单次伤害；战力单值统一以 1 点参考伤害评估（真实 ttk/ttd 用每次实际伤害）。
+  // 护甲减伤依赖单次伤害；战力是用于排序/展示的标量评分，统一以 1 点参考伤害评估，
+  // 是明确近似而非未知状态兜底（真实 ttk/ttd 始终用每次实际攻击伤害计算）。
   const unit = damageAfterArmor(1, self.armor ?? EMPTY_ARMOR, self.effects);
   return unit > 0 ? hp / unit : Number.POSITIVE_INFINITY;
 }
@@ -840,7 +853,11 @@ export function combatPower(self: CombatSelf): number {
   return Math.round((dps * effectiveHealth(self)) / 10);
 }
 
-/** 单只目标战力；苦力怕爆炸是二值事件，固定 100 排最前。 */
+/**
+ * 单只目标战力；苦力怕爆炸是二值事件，用固定排序哨兵 100 排最前（展示/排序约定，
+ * 不是原版伤害公式）。返回值恒为 number：`stats.known=false` 时仍是占位估算值（保持非零
+ * 威胁用于排序/展示），不是可信战力；调用方（快照/战斗评估）必须按 `stats.known` 区分。
+ */
 export function mobPowerFromStats(stats: MobCombatStats): number {
   if (stats.explosive) return 100;
   // 威胁战力取全部适用攻击方式里的最大 DPS（不忽略更强的近战/爆炸等模式）。
@@ -870,10 +887,15 @@ export function mobArmorProfile(target: MobSighting): ArmorCombatProfile {
   );
 }
 
-/** 单只目标的威胁值；用于“先打谁”的排序与快照总战力。 */
+/**
+ * 单只目标的威胁值（保持 number：供 `index.ts` 等排序/展示）。
+ * 返回值恒为 number：`target.known=false` 时是占位估算值，不是可信战力；需要区分时读取
+ * `target.known`（快照层按 known 置空，战斗评估按 known 直接撤）。
+ */
 export function mobPower(target: MobSighting): number {
   const armor = mobArmorProfile(target);
   return mobPowerFromStats({
+    known: target.known,
     hp: target.hp,
     damage: target.damage,
     intervalSec: target.intervalSec,
@@ -939,9 +961,23 @@ export function readCombatSelf(input: CombatSelfInput): CombatSelf {
 /**
  * 已知生物无攻击档案时的兜底：有 attack_damage 属性（被动攻击生物）按原版 mob_attack 近战；
  * 没有攻击属性（含 horse/donkey/mule/skeleton_horse/zombie_horse 等）无攻击（null）。
+ * 伤害来自原版属性；实时 attack_speed 可读时周期 = 1/attack_speed，否则 1s 是近似估计
+ * （AI 周期未入档）→ 攻击方式标 `known=false` 并在 note 中明示。
  */
-function fallbackAttackMode(data: VanillaMobData): VanillaMobAttackMode | null {
+function fallbackAttackMode(data: VanillaMobData, liveSpeed: number | null): VanillaMobAttackMode | null {
   if (data.attackDamage == null) return null;
+  if (liveSpeed != null && liveSpeed > 0) {
+    return {
+      attack: 'melee',
+      damage: data.attackDamage,
+      intervalSec: roundTo(1 / liveSpeed, 4),
+      damageType: 'mob_attack',
+      ranged: false,
+      special: false,
+      known: true,
+      note: '无原版攻击档案：伤害取 attack_damage 原版属性，周期取实时 attack_speed',
+    };
+  }
   return {
     attack: 'melee',
     damage: data.attackDamage,
@@ -949,6 +985,8 @@ function fallbackAttackMode(data: VanillaMobData): VanillaMobAttackMode | null {
     damageType: 'mob_attack',
     ranged: false,
     special: false,
+    known: false,
+    note: '无原版攻击档案：伤害取 attack_damage 原版属性，1s 周期是近似估计（AI 周期未入档）',
   };
 }
 
@@ -995,7 +1033,7 @@ function metadataEntry(entity: unknown, index: number): unknown {
   return value === undefined ? null : value;
 }
 
-/** 史莱姆/岩浆怪体型（metadata[16]）；读不到/非法返回 null（保留档案典型值，已知局限）。 */
+/** 史莱姆/岩浆怪体型（metadata[16]）；读不到/非法返回 null（由调用方标为未知，不按典型值当安全）。 */
 function readSlimeSize(entity: unknown): number | null {
   const value = metadataEntry(entity, SLIME_SIZE_METADATA_INDEX);
   if (typeof value !== 'number' || !Number.isFinite(value) || !Number.isInteger(value) || value < 1) return null;
@@ -1038,7 +1076,7 @@ function mobCanFireHeldWeapon(archive: VanillaMobAttackProfile | undefined, kind
   return archive?.attacks.some((mode) => mode.weapon === kind) === true;
 }
 
-/** 装备可读时按主手类别筛选档案模式；未知主手物品保守保留全部模式。 */
+/** 装备可读时按主手类别筛选档案模式；未知主手物品无法判定，保守保留全部模式（不缩成空手/安全）。 */
 function modeAllowedWithEquipment(
   mode: VanillaMobAttackMode,
   archive: VanillaMobAttackProfile | undefined,
@@ -1078,10 +1116,14 @@ function applyRangedEnchantments(
 
 /**
  * 生物战斗数值：原版攻击档案（VANILLA_MOB_ATTACKS）为主，叠加实体属性与装备效果；
- * 已知非敌对无攻击 = 0 伤害；未知物种无原版档案，采用保守非零兜底（明确标注非原版数值）。
+ * 已知非敌对无攻击 = 0 伤害；未知物种无原版档案、读不到体型的史莱姆/岩浆怪、以及使用
+ * 1s 近似周期的来源（无档案 attack_damage 兜底且无实时 attack_speed、实时 attack_damage
+ * 但无 attack_speed、Vex）标 `known=false`（保留非零值满足显示/排序，但不允许用来判定
+ * 打得过/安全）。
  * 属性优先级：实时属性包 > 装备 + 原版默认；主手武器类别筛选远程/近战模式与主手附魔
  * （Power/Quick Charge、近战攻击方附魔）进入伤害与周期；护甲附魔进入有效防御；生物 AI
- * 攻击周期由原版目标/行为决定，不采用武器 attack_speed 修饰。
+ * 攻击周期由原版目标/行为决定，不采用主手武器 attack_speed 修饰（实体实时 attack_speed
+ * 属性仍按 1/attack_speed 覆盖主模式周期）。
  */
 export function mobCombatStats(name: string, entity?: unknown, registry?: unknown): MobCombatStats {
   const key = normalizeItemName(name);
@@ -1094,20 +1136,23 @@ export function mobCombatStats(name: string, entity?: unknown, registry?: unknow
   const liveToughness = readEntityAttribute(entity, 'armor_toughness');
   const equipment = readMobEquipmentEffects(entity, registry);
   const sizeStats = slimeSizeStats(key, entity);
+  const sizeUnknown = (key === 'slime' || key === 'magma_cube') && sizeStats == null;
+  const baseUnknown = (archive == null && data == null) || sizeUnknown;
   const guardianMoving = readGuardianMoving(entity);
   const baseAttack = sizeStats?.damage ?? data?.attackDamage ?? null;
 
   let baseModes: readonly VanillaMobAttackMode[];
   if (archive != null) baseModes = archive.attacks;
   else if (data != null) {
-    const fallback = fallbackAttackMode(data);
+    const fallback = fallbackAttackMode(data, liveSpeed);
     baseModes = fallback == null ? [] : [Object.freeze(fallback)];
   } else {
     baseModes = [UNKNOWN_HOSTILE_ATTACK];
   }
 
   if (baseModes.length === 0 && liveDamage != null && liveDamage > 0) {
-    const intervalSec = liveSpeed != null && liveSpeed > 0 ? 1 / liveSpeed : 1;
+    const hasSpeed = liveSpeed != null && liveSpeed > 0;
+    const intervalSec = hasSpeed ? 1 / liveSpeed : 1;
     baseModes = [
       {
         attack: 'melee',
@@ -1116,16 +1161,21 @@ export function mobCombatStats(name: string, entity?: unknown, registry?: unknow
         damageType: 'mob_attack',
         ranged: false,
         special: false,
+        known: hasSpeed,
+        ...(hasSpeed
+          ? {}
+          : { note: '无原版攻击档案：伤害取实时 attack_damage，1s 周期是近似估计（无 attack_speed 读数）' }),
       },
     ];
   }
 
   const modes: VanillaMobAttackMode[] = [];
   for (const mode of baseModes) {
-    // 守卫者移动中尖刺收起：原版受击反伤不触发；metadata 读不到时保守保留。
+    // 守卫者移动中尖刺收起：原版受击反伤不触发；metadata 读不到时保守保留反伤（最坏情况）。
     if (mode.attack === 'thorns' && guardianMoving === true) continue;
     if (!modeAllowedWithEquipment(mode, archive, equipment)) continue;
     let next: VanillaMobAttackMode = { ...mode };
+    if (baseUnknown) next = { ...next, known: false };
     if (mode.weapon != null && equipment != null) {
       next = applyRangedEnchantments(next, equipment.heldEnchantments);
     }
@@ -1134,6 +1184,10 @@ export function mobCombatStats(name: string, entity?: unknown, registry?: unknow
     }
     modes.push(next);
   }
+
+  // known 由最终保留的攻击方式决定：任一方式为近似/占位估算（known=false）即整体未知；
+  // 未知物种与未知体型无攻击方式时同样为未知。空攻击列表的已知生物（horse 等）= 已知无攻击。
+  const statsKnown = !baseUnknown && modes.every((mode) => mode.known !== false);
 
   // 有独立机制的非近战主攻击（火球/箭/弩/音波/药水等）不被 attack_damage 属性覆盖；
   // 只有没有 attack_damage 属性基线的特殊生物（如 ghast/shulker/ender_dragon）保留属性覆盖，
@@ -1167,6 +1221,7 @@ export function mobCombatStats(name: string, entity?: unknown, registry?: unknow
   const primary = modes[0];
   if (primary == null) {
     return {
+      known: statsKnown,
       hp,
       damage: 0,
       intervalSec: 0,
@@ -1180,6 +1235,7 @@ export function mobCombatStats(name: string, entity?: unknown, registry?: unknow
     };
   }
   return {
+    known: statsKnown,
     hp,
     damage: primary.damage,
     intervalSec: primary.intervalSec,

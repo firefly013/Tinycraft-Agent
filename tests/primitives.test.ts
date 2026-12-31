@@ -3,8 +3,9 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import { TOOL_BY_NAME } from '../src/body/catalog.ts';
-import { makePrimitives, pickWeapon, type Primitive } from '../src/body/primitives.ts';
+import { blockDropNames, makePrimitives, pickWeapon, type Primitive } from '../src/body/primitives.ts';
 import { INV_SCOPE_KEY, ObservationStore } from '../src/body/slots.ts';
+import { isDiscarded, nearbyDrops } from '../src/body/pickup.ts';
 import { checkArgs } from '../src/shared/tools.ts';
 import { recordPlayerObservations } from '../src/body/window_ops.ts';
 import type { ActionContext } from '../src/shared/body.ts';
@@ -25,11 +26,47 @@ function baseBot(overrides: Record<string, unknown> = {}): Record<string, any> {
   return {
     registry: {
       itemsByName: { oak_planks: { id: 5 }, crafting_table: { id: 58 } },
-      blocksByName: { crafting_table: { id: 58 }, iron_ore: { id: 15 } },
+      blocksByName: { crafting_table: { id: 58 }, iron_ore: { id: 15, drops: [841] } },
+      items: { 841: { name: 'raw_iron' } },
     },
     inventory: { items: () => [], slots: [] },
     ...overrides,
   };
+}
+
+/** 带 on/off/emit 的 bot 桩：验证丢弃物异步实体生成的监听路径与清理。 */
+function eventBot(overrides: Record<string, unknown> = {}): Record<string, any> {
+  const listeners = new Map<string, Set<(...args: any[]) => void>>();
+  const bot: Record<string, any> = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 }, eyeHeight: 1.62 },
+    entities: {},
+    on(event: string, handler: (...args: any[]) => void) {
+      let handlers = listeners.get(event);
+      if (handlers == null) {
+        handlers = new Set();
+        listeners.set(event, handlers);
+      }
+      handlers.add(handler);
+      return bot;
+    },
+    off(event: string, handler: (...args: any[]) => void) {
+      listeners.get(event)?.delete(handler);
+      return bot;
+    },
+    removeListener(event: string, handler: (...args: any[]) => void) {
+      listeners.get(event)?.delete(handler);
+      return bot;
+    },
+    emit(event: string, ...args: any[]) {
+      for (const handler of [...(listeners.get(event) ?? [])]) handler(...args);
+      return true;
+    },
+    listenerCount(event: string) {
+      return listeners.get(event)?.size ?? 0;
+    },
+    ...overrides,
+  });
+  return bot;
 }
 
 /** (1,64,0) 处单箱（27 槽）的观察作用域键（windowScopeKey 的 single 形态）。 */
@@ -393,7 +430,10 @@ test('收集：数量不放大，正好挖要的个数', async () => {
       scanRadius = options.maxDistance;
       return blocks.map((block) => block.position).slice(0, options.count);
     },
-    blockAt: (pos: { x: number; y: number; z: number }) => blocks.find((block) => block.position.x === pos.x) ?? null,
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const block = blocks.find((candidate) => candidate.position.x === pos.x);
+      return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
+    },
     inventory: { items: () => items, slots: [] },
     pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
@@ -426,7 +466,10 @@ test('收集：从检查点续做，只补剩下的', async () => {
       requested = options.count;
       return blocks.map((block) => block.position).slice(0, options.count);
     },
-    blockAt: (pos: { x: number; y: number; z: number }) => blocks.find((block) => block.position.x === pos.x) ?? null,
+    blockAt: (pos: { x: number; y: number; z: number }) => {
+      const block = blocks.find((candidate) => candidate.position.x === pos.x);
+      return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
+    },
     inventory: { items: () => items, slots: [] },
     pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
@@ -454,7 +497,7 @@ test('收集：从检查点续做，只补剩下的', async () => {
  */
 function liquidTrapBot(dugAt: Array<{ x: number; y: number; z: number }>, oreCount: number) {
   const air = { name: 'air', boundingBox: 'empty' };
-  const stone = { name: 'stone', boundingBox: 'block' };
+  const stone = { name: 'stone', boundingBox: 'block', canHarvest: () => true, diggable: true, hardness: 1.5 };
   const items: Array<{ name: string; count: number }> = [];
   const orePositions = Array.from({ length: oreCount }, (_, i) => ({ x: 20 + i * 5, y: 64, z: 0 }));
   const known = new Map<string, unknown>([
@@ -462,11 +505,21 @@ function liquidTrapBot(dugAt: Array<{ x: number; y: number; z: number }>, oreCou
     [`${orePositions[0]!.x + 1},64,0`, air],
   ]);
   for (const position of orePositions) {
-    known.set(`${position.x},64,0`, { name: 'iron_ore', position });
+    known.set(`${position.x},64,0`, {
+      name: 'iron_ore',
+      position,
+      canHarvest: () => true,
+      diggable: true,
+      hardness: 3,
+    });
   }
   const bot: Record<string, any> = {
     entity: { position: { x: 0.5, y: 64, z: 0.5 } },
-    registry: { itemsByName: {}, blocksByName: { iron_ore: { id: 15 } } },
+    registry: {
+      itemsByName: {},
+      blocksByName: { iron_ore: { id: 15, drops: [841] } },
+      items: { 841: { name: 'raw_iron' } },
+    },
     findBlocks: (options: { count: number }) => orePositions.slice(0, options.count),
     blockAt: (pos: { x: number; y: number; z: number }) => known.get(`${pos.x},${pos.y},${pos.z}`) ?? stone,
     inventory: { items: () => items, slots: [] },
@@ -1393,6 +1446,8 @@ test('挖方块：先自动换上能收获的工具，再 dig', async () => {
       name: 'iron_ore',
       position: { x: 1, y: 64, z: 0 },
       canHarvest: (type: number) => type === 1,
+      diggable: true,
+      hardness: 3,
     }),
     heldItem: held,
     tool: {
@@ -1425,6 +1480,8 @@ test('挖方块：没有能收获的工具时，要掉落就拒绝挖', async ()
       position: { x: 1, y: 64, z: 0 },
       canHarvest: () => false,
       harvestTools: { 1: true },
+      diggable: true,
+      hardness: 3,
     }),
     heldItem: null,
     inventory: { items: () => [], slots: [] },
@@ -1449,6 +1506,8 @@ test('挖方块：没有收获工具时，回执如实说背包已搜过，不�
       position: { x: 1, y: 64, z: 0 },
       canHarvest: () => false,
       harvestTools: { 1: true },
+      diggable: true,
+      hardness: 3,
     }),
     heldItem: null,
     inventory: { items: () => [], slots: [] },
@@ -1474,6 +1533,8 @@ test('挖方块：force 允许只求挖开', async () => {
       position: { x: 1, y: 64, z: 0 },
       canHarvest: () => false,
       harvestTools: { 1: true },
+      diggable: true,
+      hardness: 3,
     }),
     heldItem: null,
     inventory: { items: () => [], slots: [] },
@@ -1494,7 +1555,13 @@ test('挖方块：不挖自己脚下的承重方块', async () => {
   let dug = false;
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 0, y: 63, z: 0 } }),
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 0, y: 63, z: 0 },
+      boundingBox: 'block',
+      diggable: true,
+      hardness: 1.5,
+    }),
     heldItem: null,
     inventory: { items: () => [], slots: [] },
     lookAt: async () => {},
@@ -1511,7 +1578,7 @@ test('挖方块：太远够不着就不挖', async () => {
   let dug = false;
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 100, y: 64, z: 0 } }),
+    blockAt: () => ({ name: 'stone', position: { x: 100, y: 64, z: 0 }, diggable: true, hardness: 1.5 }),
     dig: async () => {
       dug = true;
     },
@@ -1529,7 +1596,10 @@ test('收集：方块没真的消失就不算收到', async () => {
   const blocks = [{ name: 'iron_ore', position: { x: 1, y: 64, z: 0 } }];
   const bot = baseBot({
     findBlocks: (options: { count: number }) => blocks.map((block) => block.position).slice(0, options.count),
-    blockAt: (pos: { x: number }) => blocks.find((block) => block.position.x === pos.x) ?? null,
+    blockAt: (pos: { x: number }) => {
+      const block = blocks.find((candidate) => candidate.position.x === pos.x);
+      return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
+    },
     collectBlock: { collect: async () => {}, cancelTask: async () => {} },
     pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {},
@@ -1550,7 +1620,10 @@ test('收集：目标走不过去时回执说明一个也没挖到和走不过�
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
     findBlocks: (options: { count: number }) => blocks.map((block) => block.position).slice(0, options.count),
-    blockAt: (pos: { x: number }) => blocks.find((block) => block.position.x === pos.x) ?? null,
+    blockAt: (pos: { x: number }) => {
+      const block = blocks.find((candidate) => candidate.position.x === pos.x);
+      return block == null ? null : { ...block, canHarvest: () => true, diggable: true, hardness: 1.5 };
+    },
     inventory: { items: () => [], slots: [] },
     pathfinder: {
       setMovements: () => {},
@@ -1584,7 +1657,7 @@ test('采集失败回执区分寻路不可用与目标不可达', async () => {
       findBlocks: (options: { count: number }) => positions.slice(0, options.count),
       blockAt: (pos: { x: number; y: number; z: number }) =>
         positions.some((p) => p.x === pos.x && p.y === pos.y && p.z === pos.z)
-          ? { name: 'iron_ore', position: pos }
+          ? { name: 'iron_ore', position: pos, canHarvest: () => true, diggable: true, hardness: 3 }
           : null,
       inventory: { items: () => [], slots: [] },
       ...(pathfinder == null ? {} : { pathfinder }),
@@ -1773,7 +1846,13 @@ test('挖方块：取消真的停手', async () => {
   let stopped = false;
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 1, y: 64, z: 0 } }),
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 1, y: 64, z: 0 },
+      canHarvest: () => true,
+      diggable: true,
+      hardness: 1.5,
+    }),
     lookAt: async () => {},
     dig: () => new Promise(() => {}),
     stopDigging: () => {
@@ -1795,7 +1874,13 @@ test('挖方块：超时也停手，不只是不再等', async () => {
   let stopped = false;
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 1, y: 64, z: 0 } }),
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 1, y: 64, z: 0 },
+      canHarvest: () => true,
+      diggable: true,
+      hardness: 1.5,
+    }),
     lookAt: async () => {},
     dig: () => new Promise(() => {}),
     stopDigging: () => {
@@ -1831,6 +1916,7 @@ test('攻击怪物：也走 mineflayer-pvp，不另造近战路径', async () =>
     pvp: {
       attack: async () => {
         pvpCalls += 1;
+        // 测试桩用 health=0 结束战斗；真机击杀确认依赖 entityDead 事件（见专用用例）。
         target.health = 0;
       },
       forceStop: () => {
@@ -1870,6 +1956,7 @@ test('攻击玩家：保留 mineflayer-pvp 路径', async () => {
     pvp: {
       attack: async () => {
         pvpCalls += 1;
+        // 测试桩用 health=0 结束战斗；真机击杀确认依赖 entityDead 事件（见专用用例）。
         target.health = 0;
       },
       forceStop: () => {},
@@ -2168,7 +2255,14 @@ test('placeBlock：目标已经是同一方块时不说“不能再放”', asyn
 });
 
 test('mineBlock：自己已经泡在水里不算“挖开导致接触”，不因此拒绝', async () => {
-  const stone = { name: 'stone', boundingBox: 'block', position: { x: 1, y: 64, z: 0 } };
+  const stone = {
+    name: 'stone',
+    boundingBox: 'block',
+    position: { x: 1, y: 64, z: 0 },
+    canHarvest: () => true,
+    diggable: true,
+    hardness: 1.5,
+  };
   const bot = baseBot({
     entity: { position: { x: 0.5, y: 64, z: 0.5 } },
     blockAt: (pos: any) => {
@@ -2190,7 +2284,7 @@ test('mineBlock：自己已经泡在水里不算“挖开导致接触”，不�
 });
 
 test('mineBlock：挖开会把水引到头上时拒绝', async () => {
-  const stone = { name: 'stone', boundingBox: 'block', position: { x: 0, y: 66, z: 0 } };
+  const stone = { name: 'stone', boundingBox: 'block', position: { x: 0, y: 66, z: 0 }, diggable: true, hardness: 1.5 };
   const bot = baseBot({
     entity: { position: { x: 0.5, y: 64, z: 0.5 } },
     blockAt: (pos: any) => {
@@ -2211,7 +2305,7 @@ test('mineBlock：挖开会把水引到头上时拒绝', async () => {
 });
 
 test('mineBlock：挖开会把岩浆引到脚下时拒绝', async () => {
-  const stone = { name: 'stone', boundingBox: 'block', position: { x: 1, y: 64, z: 0 } };
+  const stone = { name: 'stone', boundingBox: 'block', position: { x: 1, y: 64, z: 0 }, diggable: true, hardness: 1.5 };
   const bot = baseBot({
     entity: { position: { x: 0.5, y: 64, z: 0.5 } },
     blockAt: (pos: any) => {
@@ -2285,13 +2379,14 @@ test('mineBlock：续做时目标已是空气，回执是确认而不是失败',
   assert.match(text ?? '', /已经是空气/);
 });
 
-test('attack：续做时目标已经消失，回执是确认而不是失败', async () => {
+test('attack：续做时目标看不到，如实说无法确认是否死亡而不是冒充已死', async () => {
   const bot = baseBot({ entities: {} });
   const prims = makePrimitives(bot);
   const { ctx } = context();
   const text = await prims.attack?.resume?.({ entityId: 7 }, ctx, null);
-  assert.match(text ?? '', /续做确认/);
-  assert.match(text ?? '', /已经不在了/);
+  assert.match(text ?? '', /看不到目标 #7/);
+  assert.match(text ?? '', /无法确认是否死亡/);
+  assert.doesNotMatch(text ?? '', /续做确认|可能已经死了|打死了/);
 });
 
 /** 垫脚世界的跳起/落地/放置桩：跳起升高 1.25，放置后站上 ref 上方两格，主手 stack 减 1。 */
@@ -3055,7 +3150,8 @@ test('收集 scope=loaded：扫所有已加载区块，不受 radius 限制', as
     game: { minY: 0 },
     registry: {
       itemsByName: {},
-      blocksByName: { oak_log: { id: logId } },
+      blocksByName: { oak_log: { id: logId, drops: [134] } },
+      items: { 134: { name: 'oak_log' } },
       blocksByStateId: { [logState]: { id: logId }, 0: { id: 0 } },
     },
     world: {
@@ -3073,7 +3169,9 @@ test('收集 scope=loaded：扫所有已加载区块，不受 radius 限制', as
     },
     findBlocks: () => [],
     blockAt: (pos: { x: number; y: number; z: number }) =>
-      pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z ? { name: 'oak_log', position: logPos } : null,
+      pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z
+        ? { name: 'oak_log', position: logPos, canHarvest: () => true, diggable: true, hardness: 2 }
+        : null,
     inventory: { items: () => items, slots: [] },
     pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
     dig: async () => {
@@ -3087,6 +3185,97 @@ test('收集 scope=loaded：扫所有已加载区块，不受 radius 限制', as
 
   const text = await prims.collectBlock?.({ type: 'oak_log', count: 1, scope: 'loaded' }, context().ctx);
   assert.match(text ?? '', /累计 1\/1/);
+});
+
+test('收集 scope=loaded：扫描不完整但已找到部分目标时继续处理并在回执注明', async () => {
+  const logId = 20;
+  const logState = 100;
+  const logPos = { x: 5, y: 3, z: 5 };
+  const items: Array<{ name: string; count: number }> = [];
+  let dug = 0;
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    game: { minY: 0 },
+    registry: {
+      itemsByName: {},
+      blocksByName: { oak_log: { id: logId, drops: [134] } },
+      items: { 134: { name: 'oak_log' } },
+      blocksByStateId: { [logState]: { id: logId }, 0: { id: 0 } },
+    },
+    world: {
+      getColumns: () => [
+        {
+          chunkX: 0,
+          chunkZ: 0,
+          column: {
+            sections: [{ palette: [logState] }],
+            getBlockStateId: (pos: { x: number; y: number; z: number }) =>
+              pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z ? logState : 0,
+          },
+        },
+        // 第二列方块状态不可读：known=false，但第一列已找到的目标仍要继续处理。
+        {
+          chunkX: 1,
+          chunkZ: 0,
+          column: {
+            sections: [{ palette: [0, logState] }],
+            getBlockStateId: () => {
+              throw new Error('state unreadable');
+            },
+          },
+        },
+      ],
+    },
+    findBlocks: () => [],
+    blockAt: (pos: { x: number; y: number; z: number }) =>
+      pos.x === logPos.x && pos.y === logPos.y && pos.z === logPos.z
+        ? { name: 'oak_log', position: logPos, canHarvest: () => true, diggable: true, hardness: 2 }
+        : null,
+    inventory: { items: () => items, slots: [] },
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    dig: async () => {
+      dug += 1;
+      items.push({ name: 'oak_log', count: 1 });
+    },
+  });
+  const prims = makePrimitives(bot);
+  const text = await prims.collectBlock?.({ type: 'oak_log', count: 1, scope: 'loaded' }, context().ctx);
+  assert.equal(dug, 1, '已找到的局部目标仍要处理');
+  assert.match(text ?? '', /累计 1\/1/);
+  assert.match(text ?? '', /已加载区块扫描不完整/);
+});
+
+test('收集 scope=loaded：扫描不完整且没有目标时如实说无法确认，不报没找到', async () => {
+  let dug = 0;
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    game: { minY: 0 },
+    registry: {
+      itemsByName: {},
+      blocksByName: { oak_log: { id: 20, drops: [134] } },
+      items: { 134: { name: 'oak_log' } },
+      blocksByStateId: { 100: { id: 20 }, 0: { id: 0 } },
+    },
+    // 空列：扫描无法证明完整覆盖（known=false），不能把空结果当“没有”。
+    world: { getColumns: () => [] },
+    dig: async () => {
+      dug += 1;
+    },
+  });
+  const prims = makePrimitives(bot);
+  const text = await prims.collectBlock?.({ type: 'oak_log', count: 1, scope: 'loaded' }, context().ctx);
+  assert.match(text ?? '', /已加载区块扫描不完整/);
+  assert.match(text ?? '', /无法确认是否有 oak_log/);
+  assert.doesNotMatch(text ?? '', /没找到/);
+  assert.equal(dug, 0);
+
+  const resumed = await prims.collectBlock?.resume?.({ type: 'oak_log', count: 2, scope: 'loaded' }, context().ctx, {
+    got: 1,
+  });
+  assert.match(resumed ?? '', /已加载区块扫描不完整/);
+  assert.match(resumed ?? '', /无法确认是否还有 oak_log/);
+  assert.match(resumed ?? '', /已收 1 个/);
+  assert.match(resumed ?? '', /累计 1\/2/);
 });
 
 test('合成：物品名写错（复数）时给出候选，而不是只说没有', async () => {
@@ -3384,6 +3573,140 @@ test('背包 discard：整叠与部分数量；count 越界执行前报错且 to
   assert.equal(slots[36]?.count, 5, '拒绝路径全程槽位内容不变');
 });
 
+test('背包 discard：整叠丢弃按新出现的真实 item 实体身份免疫，不误标原有附近掉落', async () => {
+  const dirt = makeSlotItem({ name: 'dirt', count: 5 });
+  const slots: Array<any> = new Array(46).fill(null);
+  slots[36] = dirt;
+  const existing = { id: 90, name: 'item', position: { x: 0.5, y: 64, z: 0.5 } };
+  let dropped: any = null;
+  const bot = eventBot({
+    inventory: { items: () => slots.slice(5).filter((entry) => entry != null), slots },
+    entities: { '90': existing },
+    tossStack: async (item: any) => {
+      const idx = slots.findIndex((entry: any) => entry === item);
+      if (idx >= 0) slots[idx] = null;
+      dropped = { id: 91, name: 'item', position: { x: 0.5, y: 64, z: 0.5 } };
+      bot.entities['91'] = dropped;
+      bot.emit('entitySpawn', dropped);
+    },
+  });
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations });
+  const text = (await prims.inventory?.({ op: 'discard', slot: 'inv:36' }, context().ctx)) ?? '';
+  assert.match(text, /丢掉了 inv:36 dirt×5/);
+  assert.equal(isDiscarded(dropped), true, '新出现的掉落实体被标记为主动丢弃');
+  assert.equal(isDiscarded(existing), false, '原有附近掉落不被误标');
+  assert.deepEqual(
+    nearbyDrops(bot as never, 8).map((entry) => entry.entity.id),
+    [90],
+  );
+  assert.equal(bot.listenerCount('entitySpawn'), 0, '观察到目标实体后监听不残留');
+  assert.deepEqual(observations.get(INV_SCOPE_KEY, 'inv:36'), null);
+});
+
+test('背包 discard：部分丢弃后异步生成的多个新 item 实体逐个标记，后续同位置新掉落不被误标', async () => {
+  const dirt = makeSlotItem({ name: 'dirt', count: 5 });
+  const slots: Array<any> = new Array(46).fill(null);
+  slots[36] = dirt;
+  let cursor: { name: string; count: number } | null = null;
+  let dropsScheduled = 0;
+  const existing = { id: 90, name: 'item', position: { x: 0.5, y: 64, z: 0.5 } };
+  const spawned: any[] = [];
+  const bot = eventBot({
+    inventory: { items: () => slots.slice(5).filter((entry) => entry != null), slots },
+    entities: { '90': existing },
+    clickWindow: async (slot: number) => {
+      if (slot === 36 && cursor == null) {
+        cursor = slots[36];
+        slots[36] = null;
+      } else if (slot === -999) {
+        if (cursor != null) cursor.count -= 1;
+        dropsScheduled += 1;
+        spawned.push({ id: 100 + dropsScheduled, name: 'item', position: { x: 0.5, y: 64, z: 0.5 } });
+      } else if (slot === 36 && cursor != null) {
+        slots[36] = cursor;
+        cursor = null;
+      }
+    },
+  });
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations });
+  const text = (await prims.inventory?.({ op: 'discard', slot: 'inv:36', count: 2 }, context().ctx)) ?? '';
+  assert.match(text, /从 inv:36 丢了 2 个 dirt（原来 5 个）/);
+  assert.equal(spawned.length, 2);
+  assert.equal(isDiscarded(spawned[0]), false, '动作刚完成、服务端还没生成实体时不能提前误标');
+  assert.equal(isDiscarded(spawned[1]), false);
+  // 模拟服务端在 toss 回包之后若干 tick 才异步生成实体：一条走 entitySpawn，一条只进实体表靠 tick 扫描。
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.entities[String(spawned[0].id)] = spawned[0];
+  bot.emit('entitySpawn', spawned[0]);
+  assert.equal(isDiscarded(spawned[0]), true);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  bot.entities[String(spawned[1].id)] = spawned[1];
+  bot.emit('physicsTick');
+  assert.equal(isDiscarded(spawned[1]), true);
+  assert.equal(isDiscarded(existing), false, '原有附近掉落不被误标');
+  assert.deepEqual(
+    nearbyDrops(bot as never, 8).map((entry) => entry.entity.id),
+    [90],
+  );
+  assert.deepEqual(observations.get(INV_SCOPE_KEY, 'inv:36'), { name: 'dirt', count: 3 });
+  assert.equal(bot.listenerCount('entitySpawn'), 0, '预期实体全部观察完毕后释放监听');
+  assert.equal(bot.listenerCount('physicsTick'), 0);
+  // 之后同位置出现的新掉落是另一个实体，身份不同，不延续免疫。
+  const later = { id: 200, name: 'item', position: { x: 0.5, y: 64, z: 0.5 } };
+  bot.entities['200'] = later;
+  bot.emit('entitySpawn', later);
+  assert.equal(isDiscarded(later), false, '免疫绑定实体身份，不按位置延续');
+});
+
+test('背包 discard：失败不标记任何实体也不留监听；无新实体时回执不阻塞且断开清理监听', async () => {
+  const dirt = makeSlotItem({ name: 'dirt', count: 5 });
+  const slots: Array<any> = new Array(46).fill(null);
+  slots[36] = dirt;
+  const existing = { id: 90, name: 'item', position: { x: 0, y: 64, z: 0 } };
+  const failing = eventBot({
+    inventory: { items: () => slots.slice(5).filter((entry) => entry != null), slots },
+    entities: { '90': existing },
+    tossStack: async () => {
+      throw new Error('toss boom');
+    },
+  });
+  const observations = new ObservationStore();
+  recordPlayerObservations(failing, observations);
+  const prims = makePrimitives(failing, { observations });
+  const failed = (await prims.inventory?.({ op: 'discard', slot: 'inv:36' }, context().ctx)) ?? '';
+  assert.match(failed, /失败：toss boom/);
+  assert.equal(isDiscarded(existing), false, '丢弃失败不误标附近实体');
+  assert.equal(failing.listenerCount('entitySpawn'), 0, '失败路径不残留监听');
+
+  // 成功但服务端不生成实体：回执立即返回，不阻塞；监听在 bot 断开时清理。
+  const quiet = eventBot({
+    inventory: { items: () => slots.slice(5).filter((entry) => entry != null), slots },
+    entities: {},
+    tossStack: async (item: any) => {
+      const idx = slots.findIndex((entry: any) => entry === item);
+      if (idx >= 0) slots[idx] = null;
+    },
+  });
+  const quietObservations = new ObservationStore();
+  recordPlayerObservations(quiet, quietObservations);
+  const quietPrims = makePrimitives(quiet, { observations: quietObservations });
+  const started = Date.now();
+  const ok = (await quietPrims.inventory?.({ op: 'discard', slot: 'inv:36' }, context().ctx)) ?? '';
+  assert.match(ok, /丢掉了 inv:36 dirt×5/);
+  assert.ok(Date.now() - started < 1_000, '服务端不生成实体时也不能阻塞回执');
+  assert.equal(Object.values(quiet.entities).filter((entity: any) => isDiscarded(entity)).length, 0);
+  assert.ok(quiet.listenerCount('entitySpawn') >= 1, '无新实体时等待异步生成');
+  quiet.emit('end');
+  assert.equal(quiet.listenerCount('entitySpawn'), 0, 'bot 断开后清理 entitySpawn 监听');
+  assert.equal(quiet.listenerCount('physicsTick'), 0, 'bot 断开后清理实体表扫描监听');
+  assert.equal(quiet.listenerCount('end'), 0);
+  assert.equal(quiet.listenerCount('kicked'), 0);
+});
+
 test('inventory：count 只有 discard 用，equip/consume 给了 count 显式拒绝且不执行', async () => {
   const bread = { name: 'bread', count: 2, slot: 38 };
   const helmet = { name: 'diamond_helmet', count: 1, slot: 28 };
@@ -3513,7 +3836,13 @@ test('守卫观测：mineBlock 各拒绝各落一条（承重脚下 / 够不着 
 
   const footingBot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 0, y: 63, z: 0 } }),
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 0, y: 63, z: 0 },
+      boundingBox: 'block',
+      diggable: true,
+      hardness: 1.5,
+    }),
     heldItem: null,
     lookAt: async () => {},
     dig: async () => {},
@@ -3526,7 +3855,7 @@ test('守卫观测：mineBlock 各拒绝各落一条（承重脚下 / 够不着 
 
   const reachBot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 100, y: 64, z: 0 } }),
+    blockAt: () => ({ name: 'stone', position: { x: 100, y: 64, z: 0 }, diggable: true, hardness: 1.5 }),
     lookAt: async () => {},
     dig: async () => {},
   });
@@ -3607,7 +3936,7 @@ test('守卫观测：consume 非食物拒绝落 non-food 记录', async () => {
 });
 
 test('mineBlock：水在更上方隔着空气柱，挖开后也会流到头上时拒绝', async () => {
-  const stone = { name: 'stone', boundingBox: 'block', position: { x: 0, y: 66, z: 0 } };
+  const stone = { name: 'stone', boundingBox: 'block', position: { x: 0, y: 66, z: 0 }, diggable: true, hardness: 1.5 };
   const bot = baseBot({
     entity: { position: { x: 0.5, y: 64, z: 0.5 } },
     heldItem: null,
@@ -3661,7 +3990,13 @@ test('下潜：站立层旁边有水也会在挖前拒绝', async () => {
 test('守卫观测：观测钩子失败不影响动作本身', async () => {
   const bot = baseBot({
     entity: { position: { x: 0, y: 64, z: 0 } },
-    blockAt: () => ({ name: 'stone', position: { x: 0, y: 63, z: 0 } }),
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 0, y: 63, z: 0 },
+      boundingBox: 'block',
+      diggable: true,
+      hardness: 1.5,
+    }),
     heldItem: null,
     lookAt: async () => {},
     dig: async () => {},
@@ -3683,7 +4018,14 @@ test('挖方块：脚下的非固体植物（short_grass）不是承重方块，
     entity: { position: { x: 7.4, y: 64, z: -0.2 } },
     blockAt: (pos: { x: number; y: number; z: number }) =>
       pos.x === target.x && pos.y === target.y && pos.z === target.z
-        ? { name: 'short_grass', position: target, boundingBox: 'empty' }
+        ? {
+            name: 'short_grass',
+            position: target,
+            boundingBox: 'empty',
+            canHarvest: () => true,
+            diggable: true,
+            hardness: 0,
+          }
         : air,
     heldItem: null,
     inventory: { items: () => [], slots: [] },
@@ -3867,12 +4209,47 @@ test('useBlock：流动水/手里不是空桶时不触发右键且如实说明',
     context().ctx,
   );
   assert.match(flow ?? '', /流动水舀不进桶/);
+  assert.match(flow ?? '', /未右键/);
+  assert.doesNotMatch(flow ?? '', /右键了/);
   const noBucket = await makePrimitives(mk({ name: 'lava', metadata: 0 }, null)).useBlock?.(
     { x: 1, y: 62, z: 0 },
     context().ctx,
   );
   assert.match(noBucket ?? '', /不是空桶/);
+  assert.match(noBucket ?? '', /未右键/);
+  assert.doesNotMatch(noBucket ?? '', /右键了/);
   assert.deepEqual(events, [], '两种情况都不触发 lookAt/activateItem/activateBlock');
+});
+
+test('useBlock：读不到水/岩浆 metadata 时如实报未装桶、未右键，不触发交互', async () => {
+  const cases: Array<{ name: 'water' | 'lava'; metadata?: unknown }> = [
+    { name: 'water', metadata: undefined },
+    { name: 'lava', metadata: Number.NaN },
+    { name: 'water', metadata: '' },
+    { name: 'lava', metadata: false },
+  ];
+  for (const { name, metadata } of cases) {
+    const events: string[] = [];
+    const bot = baseBot({
+      blockAt: (pos: { x: number; y: number; z: number }) => ({ name, position: pos, metadata }),
+      heldItem: { name: 'bucket', count: 1, slot: 36 },
+      lookAt: async () => {
+        events.push('lookAt');
+      },
+      activateItem: () => {
+        events.push('activateItem');
+      },
+      activateBlock: async () => {
+        events.push('activateBlock');
+      },
+    });
+    const text = await makePrimitives(bot).useBlock?.({ x: 1, y: 62, z: 0 }, context().ctx);
+    assert.match(text ?? '', /读不到方块状态数据/, `${name} metadata=${String(metadata)}`);
+    assert.match(text ?? '', /未装桶/);
+    assert.match(text ?? '', /未右键/);
+    assert.doesNotMatch(text ?? '', /右键了/, '没有执行右键，回执不能说右键了');
+    assert.deepEqual(events, [], '未触发 lookAt/activateItem/activateBlock');
+  }
 });
 
 test('useBlock：普通方块仍 activateBlock 并原样回执，自动关闭打开的窗口', async () => {
@@ -3928,4 +4305,708 @@ test('合成：服务器抛出的已知英文错误翻译成中文并保留原�
   const tableText = await makePrimitives(tableBot).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
   assert.match(tableText ?? '', /需要工作台/);
   assert.match(tableText ?? '', /Recipe requires craftingTable/);
+});
+
+/* ── 未知≠默认放行：读不到数据时如实报告/拒绝，不猜 64、不静态兜底、不冒充击杀 ── */
+
+/** 造一个没有 stackSize 字段的槽位物品（模拟客户端/数据源读不到堆叠上限）。 */
+function itemWithoutStackSize(name: string, count: number, type = 999): FakeSlotItem {
+  const item = makeSlotItem({ name, count, type });
+  delete (item as { stackSize?: number }).stackSize;
+  return item;
+}
+
+test('攻击：目标短暂离开实体表又回来不算死亡，重新出现后确认死亡才报击杀（health 分支仅测试桩）', async () => {
+  // 真机击杀确认依赖 entityDead 事件；这里用返回对象的 health=0 走测试桩分支。
+  let reads = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, position: { x: 1, y: 64, z: 0 } };
+  const entities: Record<string, unknown> = {};
+  Object.defineProperty(entities, '7', {
+    enumerable: true,
+    configurable: true,
+    get: () => {
+      reads += 1;
+      if (reads === 1) return target; // 初始锁定目标
+      if (reads === 2) return undefined; // 第一次轮询：暂时不在实体表
+      if (reads === 3) return target; // 第二次轮询：目标回来
+      return { ...target, health: 0 }; // 之后：测试桩写入 health=0
+    },
+  });
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities,
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    on: () => {},
+    removeListener: () => {},
+    pvp: { attack: async () => {}, forceStop: () => {} },
+  });
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /打死了 zombie/);
+  assert.match(text ?? '', /瞬移了 1 次/);
+});
+
+test('攻击：目标一直看不到时如实报丢失，不冒充击杀', async () => {
+  let reads = 0;
+  const target: any = { id: 7, name: 'zombie', isValid: true, position: { x: 1, y: 64, z: 0 } };
+  const entities: Record<string, unknown> = {};
+  Object.defineProperty(entities, '7', {
+    enumerable: true,
+    configurable: true,
+    get: () => (++reads === 1 ? target : undefined),
+  });
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities,
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    on: () => {},
+    removeListener: () => {},
+    pvp: { attack: async () => {}, forceStop: () => {} },
+  });
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /暂时看不到|已丢失/);
+  assert.match(text ?? '', /无法确认是否死亡/);
+  assert.doesNotMatch(text ?? '', /打死了/);
+  assert.doesNotMatch(text ?? '', /90 秒/);
+});
+
+test('攻击：收到 entityDead 事件才算确认死亡并报击杀', async () => {
+  const handlers = new Map<string, Array<(...args: unknown[]) => void>>();
+  const target: any = { id: 7, name: 'zombie', isValid: true, position: { x: 1, y: 64, z: 0 } };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    entities: { 7: target },
+    inventory: { items: () => [], slots: [] },
+    heldItem: null,
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    on: (name: string, handler: (...args: unknown[]) => void) => {
+      const list = handlers.get(name) ?? [];
+      list.push(handler);
+      handlers.set(name, list);
+    },
+    removeListener: (name: string, handler: (...args: unknown[]) => void) => {
+      const list = handlers.get(name) ?? [];
+      handlers.set(
+        name,
+        list.filter((entry) => entry !== handler),
+      );
+    },
+    pvp: {
+      attack: async () => {
+        setTimeout(() => {
+          for (const handler of handlers.get('entityDead') ?? []) handler(target);
+        }, 20);
+      },
+      forceStop: () => {},
+    },
+  });
+  const text = await makePrimitives(bot).attack?.({ entityId: 7 }, context().ctx);
+  assert.match(text ?? '', /打死了 zombie/);
+  assert.equal(handlers.get('entityDead')?.length ?? 0, 0, '结束后要移除监听');
+});
+
+test('挖方块：方块缺少 canHarvest 与 harvestTools 时如实拒绝，不默认放行', async () => {
+  let dug = false;
+  const held = { name: 'stone_pickaxe', type: 1, slot: 36 };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: () => ({
+      name: 'iron_ore',
+      position: { x: 1, y: 64, z: 0 },
+      boundingBox: 'block',
+      diggable: true,
+      hardness: 3,
+    }),
+    heldItem: held,
+    inventory: { items: () => [held], slots: [] },
+    lookAt: async () => {},
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /无法确认/);
+  assert.match(text ?? '', /未挖掘/);
+  assert.equal(dug, false, '读不到收获判定时不能裸挖');
+});
+
+test('挖方块：canHarvest 抛错时不当作可收获', async () => {
+  let dug = false;
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: () => ({
+      name: 'iron_ore',
+      position: { x: 1, y: 64, z: 0 },
+      boundingBox: 'block',
+      diggable: true,
+      hardness: 3,
+      canHarvest: () => {
+        throw new Error('canHarvest exploded');
+      },
+    }),
+    heldItem: null,
+    inventory: { items: () => [], slots: [] },
+    lookAt: async () => {},
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /无法确认/);
+  assert.equal(dug, false);
+});
+
+test('挖方块：没有 canHarvest 时按可靠 harvestTools 数据换工具并允许挖掘', async () => {
+  let dug = false;
+  const pick = { name: 'stone_pickaxe', type: 1, slot: 37 };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: (pos: { x: number; y: number; z: number }) =>
+      pos.x === 1 && pos.y === 64 && pos.z === 0
+        ? {
+            name: 'iron_ore',
+            position: { x: 1, y: 64, z: 0 },
+            boundingBox: 'block',
+            harvestTools: { 1: true },
+            diggable: true,
+            hardness: 3,
+          }
+        : { name: 'air', boundingBox: 'empty', position: pos },
+    heldItem: null,
+    inventory: { items: () => [pick], slots: [] },
+    equip: async (item: { name: string; type: number }) => {
+      bot.heldItem = item;
+    },
+    lookAt: async () => {},
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.equal(dug, true, 'harvestTools 表明石镐能收获，应换工具后挖掘');
+  assert.equal(bot.heldItem?.name, 'stone_pickaxe');
+  assert.match(text ?? '', /挖掉了 iron_ore/);
+});
+
+test('收集：无法确认收获数据时如实失败，不裸挖', async () => {
+  let dug = false;
+  const pos = { x: 1, y: 64, z: 0 };
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    findBlocks: (options: { count: number }) => [pos].slice(0, options.count),
+    blockAt: (p: { x: number; y: number; z: number }) =>
+      p.x === pos.x ? { name: 'iron_ore', position: pos, boundingBox: 'block', diggable: true, hardness: 3 } : null,
+    inventory: { items: () => [], slots: [] },
+    pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).collectBlock?.({ type: 'iron_ore', count: 1 }, context().ctx);
+  assert.match(text ?? '', /失败：无法确认/);
+  assert.equal(dug, false);
+});
+
+test('挖方块：脚下方块读不到 boundingBox 时如实拒绝，不当作实体也不放行', async () => {
+  let dug = false;
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: () => ({ name: 'stone', position: { x: 0, y: 63, z: 0 }, diggable: true, hardness: 1.5 }),
+    heldItem: null,
+    inventory: { items: () => [], slots: [] },
+    lookAt: async () => {},
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 0, y: 63, z: 0 }, context().ctx);
+  assert.match(text ?? '', /无法确认/);
+  assert.match(text ?? '', /承重/);
+  assert.equal(dug, false);
+});
+
+test('挖方块：读不到自身位置时拒绝判断脚下承重，不挖掘', async () => {
+  let dug = false;
+  const bot = baseBot({
+    entity: { position: null },
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 1, y: 64, z: 0 },
+      boundingBox: 'block',
+      canHarvest: () => true,
+      diggable: true,
+      hardness: 1.5,
+    }),
+    heldItem: null,
+    inventory: { items: () => [], slots: [] },
+    lookAt: async () => {},
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /读不到自身位置|无法确认/);
+  assert.equal(dug, false);
+});
+
+test('合成：recipesAll 抛错时如实报读取失败，不退回 recipesFor 也不当作没有配方', async () => {
+  let recipesForCalls = 0;
+  let craftCalls = 0;
+  const bot = baseBot({
+    inventory: { items: () => [], slots: [] },
+    findBlock: () => ({ name: 'crafting_table' }),
+    recipesAll: () => {
+      throw new Error('registry exploded');
+    },
+    recipesFor: () => {
+      recipesForCalls += 1;
+      return [{ result: { count: 1 } }];
+    },
+    craft: async () => {
+      craftCalls += 1;
+    },
+  });
+  const text = await makePrimitives(bot).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(text ?? '', /读取合成配方失败/);
+  assert.match(text ?? '', /recipesAll/);
+  assert.match(text ?? '', /registry exploded/);
+  assert.equal(recipesForCalls, 0, 'recipesAll 失败不退回只返回材料已够子集的 recipesFor');
+  assert.equal(craftCalls, 0);
+  assert.doesNotMatch(text ?? '', /没有这个物品的合成配方/);
+});
+
+test('合成：recipesFor 抛错或返回非列表时如实报读取失败，不当作没有配方', async () => {
+  const make = (recipesFor: unknown) =>
+    baseBot({
+      inventory: { items: () => [], slots: [] },
+      findBlock: () => ({ name: 'crafting_table' }),
+      recipesFor,
+    });
+  const thrown = await makePrimitives(
+    make(() => {
+      throw new Error('recipe read failed');
+    }),
+  ).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(thrown ?? '', /读取合成配方失败/);
+  assert.match(thrown ?? '', /recipesFor/);
+  assert.match(thrown ?? '', /recipe read failed/);
+  assert.doesNotMatch(thrown ?? '', /没有这个物品的合成配方/);
+
+  const malformed = await makePrimitives(make(() => null)).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(malformed ?? '', /读取合成配方失败/);
+  assert.match(malformed ?? '', /不是配方列表/);
+  assert.doesNotMatch(malformed ?? '', /没有这个物品的合成配方/);
+});
+
+test('moveItem：源物品读不到堆叠上限时拒绝移动，不猜 64', async () => {
+  const bot = makeSlotBot();
+  bot.inventory.slots[12] = itemWithoutStackSize('dirt', 5);
+  bot.inventory.slots[20] = null;
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations });
+  const text = await prims.moveItem({ op: 'move', from: 'inv:12', to: 'inv:20', descriptions: '移动' }, context().ctx);
+  assert.match(text, /读不到源槽 inv:12 中 dirt 的堆叠上限/);
+  assert.equal(bot.transferCalls.length, 0);
+  assert.equal(bot.inventory.slots[12]?.count, 5);
+  assert.equal(bot.inventory.slots[20], null);
+});
+
+test('moveItem：畸形 type（null/空串/false）不按 0 命中 air 的堆叠上限', async () => {
+  for (const malformed of [null, '', false] as const) {
+    const bot = makeSlotBot();
+    (bot.registry.items as Record<string, unknown>)[0] = { name: 'air', stackSize: 64 };
+    (bot.registry as unknown as { itemsArray?: unknown }).itemsArray = [{ name: 'air', stackSize: 64 }];
+    const item = makeSlotItem({ name: 'dirt', count: 5, type: 999 });
+    delete (item as { stackSize?: number }).stackSize;
+    (item as { type: unknown }).type = malformed;
+    bot.inventory.slots[12] = item;
+    bot.inventory.slots[20] = null;
+    const observations = new ObservationStore();
+    recordPlayerObservations(bot, observations);
+    const prims = makePrimitives(bot, { observations });
+    const text =
+      (await prims.moveItem({ op: 'move', from: 'inv:12', to: 'inv:20', descriptions: '移动' }, context().ctx)) ?? '';
+    assert.match(text, /读不到源槽 inv:12 中 dirt 的堆叠上限/, `type=${String(malformed)} 应被拒绝`);
+    assert.equal(bot.transferCalls.length, 0);
+    assert.equal(bot.inventory.slots[12]?.count, 5);
+    assert.equal(bot.inventory.slots[20], null);
+  }
+});
+
+test('moveItem：物品对象缺 stackSize 时按注册表堆叠上限判定容量，不猜 64', async () => {
+  const bot = makeSlotBot();
+  (bot.registry.itemsByName as Record<string, unknown>).dirt = { id: 5, name: 'dirt', stackSize: 1 };
+  (bot.registry.items as Record<string, unknown>)[5] = { name: 'dirt', stackSize: 1 };
+  bot.inventory.slots[12] = itemWithoutStackSize('dirt', 2, 5);
+  bot.inventory.slots[20] = itemWithoutStackSize('dirt', 1, 5);
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations });
+  const text = await prims.moveItem({ op: 'move', from: 'inv:12', to: 'inv:20', descriptions: '合并' }, context().ctx);
+  assert.match(text, /目标槽 inv:20 已满/);
+  assert.equal(bot.transferCalls.length, 0);
+});
+
+test('container loot：容器物品读不到堆叠上限时停止搬运并如实报告', async () => {
+  const bot = makeSlotBot({
+    blocks: { '1,64,0': { name: 'chest' } },
+    containerSlots: [itemWithoutStackSize('dirt', 5)],
+  });
+  const prims = makePrimitives(bot);
+  const text = await prims.container({ op: 'loot', coords: '1,64,0', descriptions: '全取' }, context().ctx);
+  assert.match(text, /读不到 container:0 中 dirt 的堆叠上限/);
+  assert.match(text, /剩余：\ncontainer:0=dirt×5/);
+  assert.equal(bot.transferCalls.length, 0);
+  assert.equal(bot.closedWindows.length, 1);
+});
+
+test('furnace smelt：原料读不到堆叠上限时如实拒绝投料，不猜 64', async () => {
+  const bot = furnaceBot();
+  bot.inventory.slots[12] = itemWithoutStackSize('iron_ore', 3);
+  bot.inventory.slots[14] = makeSlotItem({ name: 'coal', count: 8 });
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations, timeoutMs: 5_000 });
+  const text = await prims.furnace(
+    { op: 'smelt', input: 'inv:12', fuel: 'inv:14', descriptions: '烧炼' },
+    context().ctx,
+  );
+  assert.match(text, /读不到.*iron_ore.*堆叠上限/);
+  assert.match(text, /smelt 投料失败/);
+  assert.equal(bot.transferCalls.length, 0);
+});
+
+test('furnace stop：炉内物品读不到堆叠上限时留在炉内并报告失败', async () => {
+  const bot = furnaceBot();
+  armFurnace(bot, (win) => {
+    win.slots[2] = itemWithoutStackSize('iron_ingot', 3);
+  });
+  const observations = new ObservationStore();
+  const prims = makePrimitives(bot, { observations });
+  const text = (await prims.furnace!.stop!(context().ctx, smeltCheckpoint(true))) ?? '';
+  assert.match(text, /读不到 furnace:output 中 iron_ingot 的堆叠上限/);
+  assert.match(text, /留下：furnace:output=iron_ingot×3/);
+  assert.equal(bot.transferCalls.length, 0);
+  assert.deepEqual(observations.get(FURNACE_SCOPE, 'furnace:output'), { name: 'iron_ingot', count: 3 });
+});
+
+test('furnace smelt：产物与燃料读不到堆叠上限时不猜 64，不移动并如实报告', async () => {
+  const bot = furnaceBot();
+  bot.inventory.slots[12] = makeSlotItem({ name: 'iron_ore', count: 1 });
+  bot.inventory.slots[14] = makeSlotItem({ name: 'coal', count: 1 });
+  armFurnace(
+    bot,
+    (win) => {
+      setTimeout(() => {
+        if (win.slots[1] != null) delete (win.slots[1] as { stackSize?: number }).stackSize;
+      }, 50);
+    },
+    { make: () => itemWithoutStackSize('iron_ingot', 1), delayMs: 300 },
+  );
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations, timeoutMs: 5_000 });
+  const text = await prims.furnace(
+    { op: 'smelt', input: 'inv:12', fuel: 'inv:14', descriptions: '烧炼' },
+    context().ctx,
+  );
+  assert.match(text, /等待：原料已全部烧完/);
+  assert.match(text, /产物：读不到 furnace:output 中 iron_ingot 的堆叠上限/);
+  assert.match(text, /燃料：读不到 furnace:fuel 中 coal 的堆叠上限/);
+  assert.match(text, /留在 furnace:output/);
+  assert.match(text, /留在 furnace:fuel/);
+  assert.equal(bot.transferCalls.length, 2, '只投料两次；产物与燃料都没有被移动');
+});
+
+test('合成：count 非正整数显式拒绝，不静默变成 1 或 NaN', async () => {
+  let craftCalls = 0;
+  let recipeCalls = 0;
+  const bot = baseBot({
+    findBlock: () => ({ name: 'crafting_table' }),
+    recipesFor: () => {
+      recipeCalls += 1;
+      return [{ result: { count: 1 } }];
+    },
+    craft: async () => {
+      craftCalls += 1;
+    },
+  });
+  const prims = makePrimitives(bot);
+  for (const bad of [0, -1, 1.5, Number.NaN, '2', null]) {
+    const text = (await prims.craft?.({ item: 'oak_planks', count: bad }, context().ctx)) ?? '';
+    assert.match(text, /count 必须是正整数/, `count=${String(bad)} 应被拒绝`);
+  }
+  assert.equal(craftCalls, 0);
+  assert.equal(recipeCalls, 0);
+});
+
+test('collectBlock：非法 count/radius 显式拒绝，不静默钳位或变默认', async () => {
+  let findCalls = 0;
+  let digCalls = 0;
+  const bot = baseBot({
+    findBlocks: () => {
+      findCalls += 1;
+      return [];
+    },
+    dig: async () => {
+      digCalls += 1;
+    },
+  });
+  const prims = makePrimitives(bot);
+  const cases: Array<[Record<string, unknown>, RegExp]> = [
+    [{ count: 0 }, /count 必须是 1–64 的整数，收到 0/],
+    [{ count: 65 }, /count 必须是 1–64 的整数，收到 65/],
+    [{ count: 1.5 }, /count 必须是 1–64 的整数/],
+    [{ count: Number.NaN }, /count 必须是 1–64 的整数，收到 NaN/],
+    [{ radius: 0 }, /radius 必须是 8–128 的整数，收到 0/],
+    [{ radius: 200 }, /radius 必须是 8–128 的整数，收到 200/],
+    [{ radius: 8.5 }, /radius 必须是 8–128 的整数/],
+    [{ radius: Number.NaN }, /radius 必须是 8–128 的整数，收到 NaN/],
+  ];
+  for (const [extra, pattern] of cases) {
+    const text = (await prims.collectBlock?.({ type: 'iron_ore', ...extra }, context().ctx)) ?? '';
+    assert.match(text, pattern, `参数 ${JSON.stringify(extra)} 应被拒绝`);
+  }
+  assert.equal(findCalls, 0);
+  assert.equal(digCalls, 0);
+});
+
+test('方块掉落：只读注册表真实 drops，不靠静态表或同名兜底', () => {
+  const bot = baseBot({
+    registry: {
+      blocksByName: {
+        stone: { id: 1, drops: [35] },
+        glass: { id: 2, drops: [] },
+        grass_block: { id: 3 },
+        mystery: { id: 4, drops: [999] },
+      },
+      items: { 35: { name: 'cobblestone' } },
+      itemsByName: {},
+    },
+  });
+  assert.deepEqual(blockDropNames(bot, 'stone'), ['cobblestone']);
+  assert.equal(blockDropNames(bot, 'glass'), null, '空 drops 且没有 blockLoot 时是未知，不是确认无掉落');
+  assert.equal(blockDropNames(bot, 'grass_block'), null, '缺 drops 是未知，不退回静态表');
+  assert.equal(blockDropNames(bot, 'mystery'), null, 'drop id 解析不出物品名是未知');
+  assert.equal(blockDropNames(bot, 'nonexistent'), null);
+});
+
+test('方块掉落：blockLoot 优先于空 drops，真实掉落表为空才算确认无掉落', () => {
+  const bot = baseBot({
+    registry: {
+      blocksByName: {
+        oak_leaves: { id: 1, drops: [] },
+        glass: { id: 2, drops: [] },
+        seagrass: { id: 3, drops: [] },
+        tall_grass: { id: 4, drops: [] },
+        spawner: { id: 5, drops: [] },
+        short_grass: { id: 6, drops: [] },
+        brown_mushroom_block: { id: 7, drops: [0] },
+      },
+      blockLoot: {
+        oak_leaves: {
+          block: 'oak_leaves',
+          drops: [
+            { item: 'oak_leaves', dropChance: 0.5, stackSizeRange: [1, 1] },
+            { item: 'oak_sapling', dropChance: 0.5, stackSizeRange: [1, 1] },
+            { item: 'stick', dropChance: 1, stackSizeRange: [1, 1] },
+            { item: 'apple', dropChance: 1, stackSizeRange: [1, 1] },
+          ],
+        },
+        glass: {
+          block: 'glass',
+          drops: [{ item: 'glass', dropChance: 1, stackSizeRange: [1, 1], silkTouch: true }],
+        },
+        seagrass: { block: 'seagrass', drops: [{ item: 'seagrass', dropChance: 1, stackSizeRange: [1, 1] }] },
+        tall_grass: {
+          block: 'tall_grass',
+          drops: [
+            { item: 'grass', dropChance: 0.5, stackSizeRange: [2, 2] },
+            { item: 'wheat_seeds', dropChance: 0.0625, stackSizeRange: [1, 1] },
+          ],
+        },
+        spawner: { block: 'spawner', drops: [] },
+        brown_mushroom_block: {
+          block: 'brown_mushroom_block',
+          drops: [
+            { item: 'brown_mushroom_block', dropChance: 0.5, stackSizeRange: [1, 1], silkTouch: true },
+            { item: 'brown_mushroom', dropChance: 0.5, stackSizeRange: [0, null], noSilkTouch: true },
+          ],
+        },
+      },
+      items: { 0: { name: 'air' } },
+      itemsByName: {
+        oak_leaves: { id: 1 },
+        oak_sapling: { id: 2 },
+        stick: { id: 3 },
+        apple: { id: 4 },
+        glass: { id: 5 },
+        seagrass: { id: 6 },
+        wheat_seeds: { id: 7 },
+        short_grass: { id: 8 },
+        brown_mushroom_block: { id: 9 },
+        brown_mushroom: { id: 10 },
+      },
+    },
+  });
+  assert.deepEqual(blockDropNames(bot, 'oak_leaves'), ['oak_leaves', 'oak_sapling', 'stick', 'apple']);
+  assert.deepEqual(blockDropNames(bot, 'glass'), ['glass'], '空 drops 的方块按 blockLoot 真实规则解析');
+  assert.deepEqual(blockDropNames(bot, 'seagrass'), ['seagrass']);
+  assert.deepEqual(
+    blockDropNames(bot, 'brown_mushroom_block'),
+    ['brown_mushroom_block', 'brown_mushroom'],
+    'drops 含 id 0 时优先读真实掉落表',
+  );
+  assert.deepEqual(blockDropNames(bot, 'spawner'), [], '真实掉落表明确为空才算确认无掉落');
+  assert.equal(blockDropNames(bot, 'tall_grass'), null, 'blockLoot 引用的物品名不在物品注册表里，无法按实际掉落计数');
+  assert.equal(blockDropNames(bot, 'short_grass'), null, 'blockLoot 缺失且 drops 为空：未知而不是确认无掉落');
+});
+
+test('方块掉落：drops 里的 id 0（air）被过滤，过滤后为空仍是未知', () => {
+  const bot = baseBot({
+    registry: {
+      blocksByName: {
+        brown_mushroom_block: { id: 1, drops: [0] },
+        resin_clump: { id: 2, drops: [0] },
+        chorus_plant: { id: 3, drops: [0, 35] },
+        malformed: { id: 4, drops: [{ id: null }, 35] },
+      },
+      items: { 0: { name: 'air' }, 35: { name: 'cobblestone' } },
+      itemsByName: {},
+    },
+  });
+  assert.equal(blockDropNames(bot, 'brown_mushroom_block'), null, '只有 air 的空 drops 是未知，不是确认无掉落');
+  assert.equal(blockDropNames(bot, 'resin_clump'), null, '过滤 air 后为空按未知处理');
+  assert.deepEqual(blockDropNames(bot, 'chorus_plant'), ['cobblestone'], '空气条目被过滤，真实掉落保留');
+  assert.equal(blockDropNames(bot, 'malformed'), null, '畸形 drop id 不按 0/air 静默过滤，按未知处理');
+});
+
+test('收集：读不到或无法确定方块掉落数据时在挖前拒绝，不把空 drops 当确认 0', async () => {
+  const pos = { x: 1, y: 64, z: 0 };
+  const block = { name: 'iron_ore', position: pos, canHarvest: () => true, diggable: true, hardness: 3 };
+  const registries: Array<{
+    label: string;
+    blocksByName: Record<string, unknown>;
+    blockLoot?: Record<string, unknown>;
+  }> = [
+    { label: '缺 drops', blocksByName: { iron_ore: { id: 15 } } },
+    { label: '空 drops 且无 blockLoot', blocksByName: { iron_ore: { id: 15, drops: [] } } },
+    { label: 'drops 只有 id 0', blocksByName: { iron_ore: { id: 15, drops: [0] } } },
+    {
+      label: 'blockLoot 引用不存在的物品',
+      blocksByName: { iron_ore: { id: 15, drops: [] } },
+      blockLoot: {
+        iron_ore: { block: 'iron_ore', drops: [{ item: 'missing_item', dropChance: 1, stackSizeRange: [1, 1] }] },
+      },
+    },
+  ];
+  for (const registry of registries) {
+    let dug = 0;
+    const bot = baseBot({
+      entity: { position: { x: 0, y: 64, z: 0 } },
+      registry: {
+        itemsByName: {},
+        items: { 0: { name: 'air' } },
+        blocksByName: registry.blocksByName,
+        blockLoot: registry.blockLoot,
+      },
+      findBlocks: (options: { count: number }) => [pos].slice(0, options.count),
+      blockAt: (p: { x: number; y: number; z: number }) => (p.x === pos.x ? block : null),
+      inventory: { items: () => [], slots: [] },
+      pathfinder: { setMovements: () => {}, goto: async () => {}, stop: () => {} },
+      dig: async () => {
+        dug += 1;
+      },
+    });
+    const text = await makePrimitives(bot).collectBlock?.({ type: 'iron_ore', count: 1 }, context().ctx);
+    assert.match(text ?? '', /读不到.*掉落/, registry.label);
+    assert.match(text ?? '', /未开始收集/, registry.label);
+    assert.equal(dug, 0, `${registry.label}：挖前拒绝，不挖也不把掉落计 0`);
+  }
+});
+
+test('背包 discard：槽位数量读不到时拒绝丢弃，不按 1 个或整叠猜测', async () => {
+  let tossed = 0;
+  let clicked = 0;
+  const slots: Array<any> = new Array(46).fill(null);
+  slots[36] = { name: 'dirt', slot: 36 }; // count 缺失
+  const bot = baseBot({
+    inventory: { items: () => [slots[36]], slots },
+    tossStack: async () => {
+      tossed += 1;
+    },
+    clickWindow: async () => {
+      clicked += 1;
+    },
+  });
+  const observations = new ObservationStore();
+  recordPlayerObservations(bot, observations);
+  const prims = makePrimitives(bot, { observations });
+  const text = (await prims.inventory?.({ op: 'discard', slot: 'inv:36' }, context().ctx)) ?? '';
+  assert.match(text, /数量读不到或无效/);
+  assert.equal(tossed, 0);
+  assert.equal(clicked, 0);
+  assert.ok(slots[36] != null, '槽位内容原样未动');
+});
+
+test('useEntity：读不到自身或目标位置时拒绝，不跳过 4.5 格距离检查', async () => {
+  for (const [selfPos, targetPos] of [
+    [null, { x: 1, y: 64, z: 0, distanceTo: () => 1 }],
+    [{ x: 0, y: 64, z: 0, distanceTo: () => 1 }, null],
+  ] as const) {
+    let used = 0;
+    const bot = baseBot({
+      entity: { position: selfPos },
+      entities: { 7: { id: 7, name: 'cow', position: targetPos } },
+      activateEntity: async () => {
+        used += 1;
+      },
+    });
+    const text = (await makePrimitives(bot).useEntity?.({ entityId: 7 }, context().ctx)) ?? '';
+    assert.match(text, /读不到.*位置/);
+    assert.match(text, /无法确认/);
+    assert.equal(used, 0);
+  }
+});
+
+test('挖方块：方块读不到 diggable/hardness 数据时如实拒绝，不默认可挖', async () => {
+  let dug = false;
+  const bot = baseBot({
+    entity: { position: { x: 0, y: 64, z: 0 } },
+    blockAt: () => ({
+      name: 'stone',
+      position: { x: 1, y: 64, z: 0 },
+      boundingBox: 'block',
+      canHarvest: () => true,
+    }),
+    heldItem: null,
+    inventory: { items: () => [], slots: [] },
+    lookAt: async () => {},
+    dig: async () => {
+      dug = true;
+    },
+  });
+  const text = await makePrimitives(bot).mineBlock?.({ x: 1, y: 64, z: 0 }, context().ctx);
+  assert.match(text ?? '', /读不到可挖掘性/);
+  assert.equal(dug, false);
+});
+
+test('合成：配方缺少有效产出数量时如实报读取失败，不按 1 个算', async () => {
+  let craftCalls = 0;
+  const bot = baseBot({
+    inventory: { items: () => [], slots: [] },
+    findBlock: () => ({ name: 'crafting_table' }),
+    recipesFor: () => [{ result: {}, delta: [] }],
+    craft: async () => {
+      craftCalls += 1;
+    },
+  });
+  const text = await makePrimitives(bot).craft?.({ item: 'oak_planks', count: 1 }, context().ctx);
+  assert.match(text ?? '', /产出数量/);
+  assert.match(text ?? '', /读取合成配方失败/);
+  assert.equal(craftCalls, 0);
 });

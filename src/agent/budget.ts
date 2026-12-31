@@ -13,6 +13,39 @@ import type { HookRegistration } from '@earendil-works/pi-durable';
 /** 默认不设预算：0 = 只统计、不硬停（用户明确要求默认无预算）。 */
 export const DEFAULT_TOKEN_BUDGET = 0;
 
+/**
+ * 解析 TOKEN_BUDGET 环境变量：空、0、unlimited、none 表示不限（返回 0），正数才是硬预算。
+ *
+ * 只接受明确的非负安全整数文法（纯十进制数字）；不取整、不接受科学计数法（避免
+ * `1e-400` 下溢成 0 后被当成不限），也不接受超过 Number.MAX_SAFE_INTEGER 的数。
+ * 非法值直接抛错，绝不回退成 0（0 是解禁硬停，fail-open）。
+ */
+export function parseTokenBudget(raw: string | undefined): number {
+  const text = String(raw ?? '')
+    .trim()
+    .toLowerCase();
+  if (text === '' || text === 'unlimited' || text === 'none') return DEFAULT_TOKEN_BUDGET;
+  if (!/^\d+$/.test(text)) {
+    throw new Error(`无效的 TOKEN_BUDGET：${JSON.stringify(raw)}（可选 0、空、unlimited、none 或非负安全整数）`);
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) {
+    throw new Error(
+      `无效的 TOKEN_BUDGET：${JSON.stringify(raw)}（应为非负安全整数，不能超过 ${Number.MAX_SAFE_INTEGER}）`,
+    );
+  }
+  return value === 0 ? DEFAULT_TOKEN_BUDGET : value;
+}
+
+/** 校验预算上限：0 或正数（非负安全整数）；undefined 用默认不限（0）。null 等非法值显式报错。 */
+function normalizeLimit(limit: number | undefined): number {
+  if (limit === undefined) return DEFAULT_TOKEN_BUDGET;
+  if (typeof limit !== 'number' || !Number.isSafeInteger(limit) || limit < 0) {
+    throw new Error(`无效的 Token 预算上限：${String(limit)}（应为非负安全整数，0 表示不限）`);
+  }
+  return limit;
+}
+
 export interface TokenBudgetState {
   used: number;
   limit: number;
@@ -34,20 +67,94 @@ export interface TokenBudget {
   snapshot(): TokenBudgetState;
 }
 
-/** 读回上次的累计用量；文件缺失/损坏都当第一次启动。 */
-function readState(path: string): TokenBudgetState | null {
+export interface ParsedBudgetState {
+  /** 已累计的非负安全整数 token 数。 */
+  used: number;
+  /** 预算上限（非负安全整数，0 = 不限）；文件未记录上限时为 0。 */
+  limit: number;
+}
+
+/** JSON.parse reviver 的第三个参数（Node >= 21 提供 source，用于校验数字原始写法）。 */
+interface JsonReviverContext {
+  source?: string;
+}
+
+/**
+ * 解析 state/token-budget.json 的 JSON 内容；主进程恢复累计值、self supervisor 判定耗尽共用。
+ *
+ * 只要求恢复真正需要的字段：
+ * - `used` 必须是非负安全整数（拒绝小数、负数、字符串、溢出）；原始 JSON 数字必须是纯十进制写法
+ *   （拒绝 `1e-400` 这类会下溢成 0、以及 `12.9` 被静默取整的写法）。
+ * - `limit` 若存在必须是合法的非负安全整数（0 = 不限）；缺省视为 0。
+ * - `updatedAt` / `exhausted` 是启动/写入时重算的字段：存在时校验类型，缺省不拒绝最小状态文件
+ *   （例如 `{"used": 10}`）。
+ * 非法/损坏内容显式抛错，绝不把未知当 0 或静默取整。
+ */
+export function parseBudgetState(rawText: string): ParsedBudgetState {
+  let badNumber: { key: 'used' | 'limit'; source: string } | null = null;
+  let parsed: unknown;
   try {
-    const raw = JSON.parse(readFileSync(path, 'utf8')) as Partial<TokenBudgetState>;
-    if (typeof raw.used !== 'number' || !Number.isFinite(raw.used)) return null;
-    return {
-      used: Math.max(0, Math.floor(raw.used)),
-      // limit = 0 表示不限（只统计用量，不做硬停）。
-      limit: typeof raw.limit === 'number' && raw.limit >= 0 ? Math.floor(raw.limit) : DEFAULT_TOKEN_BUDGET,
-      updatedAt: typeof raw.updatedAt === 'number' ? raw.updatedAt : Date.now(),
-      exhausted: raw.exhausted === true,
-    };
-  } catch {
-    return null;
+    parsed = JSON.parse(rawText, (key: string, value: unknown, context?: JsonReviverContext) => {
+      if (
+        (key === 'used' || key === 'limit') &&
+        context?.source !== undefined &&
+        !/^(?:0|[1-9]\d*)$/.test(context.source)
+      ) {
+        badNumber = { key, source: context.source };
+      }
+      return value;
+    });
+  } catch (error: unknown) {
+    throw new Error(`Token 预算状态不是合法 JSON：${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (badNumber != null) {
+    const { key, source } = badNumber as { key: 'used' | 'limit'; source: string };
+    throw new Error(`Token 预算状态 ${key} 非法：${JSON.stringify(source)}（应为非负安全整数）`);
+  }
+  if (parsed == null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Token 预算状态格式非法：应为 JSON 对象');
+  }
+  const raw = parsed as Record<string, unknown>;
+  if (!Object.hasOwn(raw, 'used')) {
+    throw new Error('Token 预算状态 used 非法：缺少 used 字段');
+  }
+  if (typeof raw.used !== 'number' || !Number.isSafeInteger(raw.used) || raw.used < 0) {
+    throw new Error(`Token 预算状态 used 非法：${JSON.stringify(raw.used)}（应为非负安全整数）`);
+  }
+  let limit = DEFAULT_TOKEN_BUDGET;
+  if (Object.hasOwn(raw, 'limit')) {
+    if (typeof raw.limit !== 'number' || !Number.isSafeInteger(raw.limit) || raw.limit < 0) {
+      throw new Error(`Token 预算状态 limit 非法：${JSON.stringify(raw.limit)}（应为非负安全整数）`);
+    }
+    limit = raw.limit;
+  }
+  if (Object.hasOwn(raw, 'updatedAt') && (typeof raw.updatedAt !== 'number' || !Number.isFinite(raw.updatedAt))) {
+    throw new Error(`Token 预算状态 updatedAt 非法：${JSON.stringify(raw.updatedAt)}（应为有限数字）`);
+  }
+  if (Object.hasOwn(raw, 'exhausted') && typeof raw.exhausted !== 'boolean') {
+    throw new Error(`Token 预算状态 exhausted 非法：${JSON.stringify(raw.exhausted)}（应为布尔值）`);
+  }
+  return { used: raw.used, limit };
+}
+
+/**
+ * 读回上次的累计用量。
+ *
+ * 文件不存在 = 第一次启动（used=0）。文件不可读/损坏/字段非法必须显式抛错：
+ * 把未知当 0 会静默清零累计用量并解除硬停。
+ */
+function readState(path: string): ParsedBudgetState | null {
+  let text: string;
+  try {
+    text = readFileSync(path, 'utf8');
+  } catch (error: unknown) {
+    if ((error as NodeJS.ErrnoException | null)?.code === 'ENOENT') return null;
+    throw new Error(`读取 Token 预算状态失败（${path}）：${error instanceof Error ? error.message : String(error)}`);
+  }
+  try {
+    return parseBudgetState(text);
+  } catch (error: unknown) {
+    throw new Error(`Token 预算状态文件非法（${path}）：${error instanceof Error ? error.message : String(error)}`);
   }
 }
 
@@ -78,12 +185,14 @@ function tokenCount(message: { usage?: { totalTokens?: number; input?: number; o
  */
 export function createTokenBudget(options: TokenBudgetOptions): TokenBudget {
   // limit = 0 表示不限：只统计用量，不做硬停。
-  const limit = options.limit == null ? DEFAULT_TOKEN_BUDGET : Math.max(0, Math.floor(options.limit));
+  const limit = normalizeLimit(options.limit);
   const previous = readState(options.statePath);
-  const state: TokenBudgetState =
-    previous == null
-      ? { used: 0, limit, updatedAt: Date.now(), exhausted: false }
-      : { ...previous, limit, updatedAt: Date.now() };
+  const state: TokenBudgetState = {
+    used: previous?.used ?? 0,
+    limit,
+    updatedAt: Date.now(),
+    exhausted: false,
+  };
   state.exhausted = limit > 0 && state.used >= state.limit;
   writeState(options.statePath, state);
 

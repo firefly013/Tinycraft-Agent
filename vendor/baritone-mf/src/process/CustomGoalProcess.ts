@@ -6,6 +6,7 @@ import type { Goal } from '../api/pathing/goals/Goal'
 import type { ICustomGoalProcess } from '../api/process/ICustomGoalProcess'
 import { PathingCommand } from '../api/process/PathingCommand'
 import { PathingCommandType } from '../api/process/PathingCommandType'
+import { goalIsInGoal } from '../api/pathing/goals/goalSupport'
 
 /**
  * As set by ExampleBaritoneControl or something idk
@@ -78,7 +79,9 @@ export class CustomGoalProcess extends BaritoneProcessHelper implements ICustomG
         }
         const feet = this.ctx.playerFeet()
         const start = this.baritone.getPathingBehavior().pathStart()
-        if (this.goal === null || (this.goal.isInGoal(feet.x, feet.y, feet.z) && this.goal.isInGoal(start.x, start.y, start.z))) {
+        if (this.goal === null ||
+          (goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world()) &&
+            goalIsInGoal(this.goal, start.x, start.y, start.z, this.ctx.world()))) {
           this.onLostControl() // we're there xd
           if (this.baritone.settings().disconnectOnArrival.value) {
             this.ctx.world().disconnect?.()

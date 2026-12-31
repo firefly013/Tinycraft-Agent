@@ -4,8 +4,18 @@ import test from 'node:test';
 import { createRequire } from 'node:module';
 import { findFortress, stopFindFortress } from '../src/body/fortress.ts';
 import { navigatorFor } from '../src/body/navigator.ts';
+import { bounded } from '../src/shared/body.ts';
 
 const context = (): any => ({ signal: new AbortController().signal, checkpoint: () => {} });
+
+async function timeoutError(): Promise<Error> {
+  try {
+    await bounded(new Promise<void>(() => {}), context(), undefined, 1, '寻路超时');
+  } catch (error) {
+    return error as Error;
+  }
+  throw new Error('bounded 没有产生超时');
+}
 
 function makeBot(options: {
   dimension?: string;
@@ -62,11 +72,39 @@ test('FindFortress：寻路失败时把原因交回模型', async () => {
   assert.match(text, /NoPath/);
 });
 
-test('FindFortress：停手回执带方向与距离', async () => {
-  const text = await stopFindFortress(makeBot({}), { direction: 'z-', walked: 96 });
+test('FindFortress：停手按当前真实坐标报告进度，不照抄检查点', async () => {
+  const bot = makeBot({});
+  bot.entity.position = { x: 10.5, y: 64, z: 0.5 };
+  const text = await stopFindFortress(bot, {
+    origin: { x: 0, y: 64, z: 0 },
+    direction: 'x+',
+    walked: 96,
+  });
   assert.match(text, /已停手/);
-  assert.match(text, /z-/);
-  assert.match(text, /96/);
+  assert.match(text, /x\+/);
+  assert.match(text, /走了 10 格/);
+  assert.doesNotMatch(text, /96 格/);
+});
+
+test('FindFortress：停手时坐标读不到或检查点缺少起点，如实报告无法确认实际进度', async () => {
+  const unreadable = makeBot({});
+  unreadable.entity.position = { x: Number.NaN, y: 64, z: 0.5 };
+  const text = await stopFindFortress(unreadable, {
+    origin: { x: 0, y: 64, z: 0 },
+    direction: 'x+',
+    walked: 24,
+  });
+  assert.match(text, /已停手/);
+  assert.match(text, /坐标读不到/);
+  assert.match(text, /无法确认实际进度/);
+  assert.doesNotMatch(text, /走了 24 格/);
+
+  const noOrigin = makeBot({});
+  const missing = await stopFindFortress(noOrigin, { direction: 'x+', walked: 24 });
+  assert.match(missing, /已停手/);
+  assert.match(missing, /无法确认实际进度/);
+  assert.match(missing, /24/);
+  assert.doesNotMatch(missing, /走了 24 格/);
 });
 
 test('FindFortress：没有寻路插件时明确失败，不虚报走了 N 格', async () => {
@@ -204,4 +242,288 @@ test('FindFortress：朝向读不到且未给方向时不默认向南走', async
   assert.match(text, /朝向读不到/);
   assert.match(text, /direction/);
   assert.doesNotMatch(text, /朝 z\+/);
+});
+
+test('FindFortress：单段超时按真实位置记录进度，不把未到达段计为已走', async () => {
+  const timeout = await timeoutError();
+  const checkpoints: any[] = [];
+  const bot = makeBot({});
+  bot.pathfinder.goto = async () => {
+    bot.entity.position = { x: 10.5, y: 64, z: 0.5 };
+    throw timeout;
+  };
+  const text = await findFortress(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { direction: 'x+', maxDistance: 24 },
+  );
+  assert.match(text, /朝 x\+ 走了 10 格没发现/);
+  assert.doesNotMatch(text, /走了 24 格/);
+  assert.equal(checkpoints.length, 1);
+  assert.equal(checkpoints[0].walked, 10, '检查点只记真实进度');
+});
+
+test('FindFortress：超时零前进时如实报 0 格，不跳到名义下一段', async () => {
+  const timeout = await timeoutError();
+  const checkpoints: any[] = [];
+  const goalXs: number[] = [];
+  const bot = makeBot({});
+  bot.pathfinder.goto = async (goal: any) => {
+    goalXs.push(goal.x);
+    throw timeout;
+  };
+  const text = await findFortress(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { direction: 'x+', maxDistance: 48 },
+  );
+  assert.deepEqual(goalXs, [24], '零前进时下一段仍是同一目标，不能跳到名义 48');
+  assert.match(text, /朝 x\+ 走了 0 格没发现/);
+  assert.ok(checkpoints.length >= 1);
+  for (const checkpoint of checkpoints) assert.equal(checkpoint.walked, 0);
+});
+
+test('FindFortress：超时后下一段基于真实进度推进，不从名义目标起跳', async () => {
+  const timeout = await timeoutError();
+  const checkpoints: any[] = [];
+  const goalXs: number[] = [];
+  const bot = makeBot({});
+  bot.pathfinder.goto = async (goal: any) => {
+    goalXs.push(goal.x);
+    if (goalXs.length === 1) {
+      bot.entity.position = { x: 10.5, y: 64, z: 0.5 };
+      throw timeout;
+    }
+    if (goalXs.length === 2) {
+      bot.entity.position = { x: 34.5, y: 64, z: 0.5 };
+      throw timeout;
+    }
+    bot.entity.position = { x: 48.5, y: 64, z: 0.5 };
+  };
+  const text = await findFortress(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { direction: 'x+', maxDistance: 48 },
+  );
+  assert.deepEqual(goalXs, [24, 34, 48], '实际到 10 后下一段目标是 34，不是名义 48');
+  assert.match(text, /朝 x\+ 走了 48 格没发现/);
+  assert.deepEqual(
+    checkpoints.map((checkpoint) => checkpoint.walked),
+    [10, 34, 48],
+  );
+});
+
+test('FindFortress：超时后自身坐标读不到时如实停下，不虚报进度', async () => {
+  const timeout = await timeoutError();
+  const checkpoints: unknown[] = [];
+  const bot = makeBot({});
+  bot.pathfinder.goto = async () => {
+    bot.entity.position = { x: Number.NaN, y: 64, z: 0.5 };
+    throw timeout;
+  };
+  const text = await findFortress(
+    bot,
+    { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { direction: 'x+', maxDistance: 48 },
+  );
+  assert.match(text, /坐标读不到/);
+  assert.match(text, /无法确认/);
+  assert.doesNotMatch(text, /走了 (24|48) 格/);
+  assert.deepEqual(checkpoints, []);
+});
+
+test('FindFortress：maxDistance 非法时明确报错，不静默返回 0 格', async () => {
+  for (const value of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '48', 24.5]) {
+    const checkpoints: unknown[] = [];
+    let gotoCalls = 0;
+    const bot = makeBot({});
+    bot.pathfinder.goto = async () => {
+      gotoCalls += 1;
+    };
+    const text = await findFortress(
+      bot,
+      { signal: new AbortController().signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+      { direction: 'x+', maxDistance: value },
+    );
+    assert.match(text, /maxDistance/, `maxDistance=${String(value)} 应报参数错误`);
+    assert.match(text, /无效|必须/);
+    assert.equal(gotoCalls, 0, '非法参数不应开始寻路');
+    assert.deepEqual(checkpoints, []);
+  }
+});
+
+test('FindFortress：检查点坐标或已走距离无效时明确报错', async () => {
+  let gotoCalls = 0;
+  const badOrigin = makeBot({});
+  badOrigin.pathfinder.goto = async () => {
+    gotoCalls += 1;
+  };
+  const originText = await findFortress(
+    badOrigin,
+    context(),
+    { direction: 'x+', maxDistance: 24 },
+    { origin: { x: Number.NaN, y: 64, z: 0 } },
+  );
+  assert.match(originText, /检查点/);
+  assert.match(originText, /origin/);
+  assert.equal(gotoCalls, 0);
+
+  const badWalked = makeBot({});
+  badWalked.pathfinder.goto = async () => {
+    gotoCalls += 1;
+  };
+  const walkedText = await findFortress(
+    badWalked,
+    context(),
+    { direction: 'x+', maxDistance: 24 },
+    { origin: { x: 0, y: 64, z: 0 }, walked: Number.NaN },
+  );
+  assert.match(walkedText, /检查点/);
+  assert.match(walkedText, /walked/);
+  assert.equal(gotoCalls, 0);
+});
+
+test('FindFortress：扫描不受 4 个命中上限约束，不因近处不可读而漏掉可读目标', async () => {
+  const bot = makeBot({});
+  const positions = [
+    { x: 5, y: 64, z: 0 },
+    { x: 6, y: 64, z: 0 },
+    { x: 7, y: 64, z: 0 },
+    { x: 8, y: 64, z: 0 },
+    { x: 40, y: 64, z: 0 },
+  ];
+  bot.findBlocks = (opts: { matching: number[]; count?: number }) => {
+    if (!opts.matching.includes(1)) return [];
+    const sorted = [...positions].sort((a, b) => (a.x - 0.5) ** 2 - (b.x - 0.5) ** 2);
+    const count = opts.count ?? 1;
+    return Number.isFinite(count) ? sorted.slice(0, count) : sorted;
+  };
+  bot.blockAt = (position: { x: number; y: number; z: number }) =>
+    position.x === 40
+      ? { name: 'nether_bricks', position, boundingBox: 'block' }
+      : { name: 'nether_bricks', boundingBox: 'block' };
+  const text = await findFortress(bot, context(), { direction: 'x+', maxDistance: 24 });
+  assert.match(text, /发现下界砖\/要塞：\(40, 64, 0\)/);
+  assert.match(text, /另有 4 个下界砖\/要塞坐标不可读/);
+  assert.doesNotMatch(text, /坐标读不到，算不出距离/);
+});
+
+test('FindFortress：目标高度按记载夹在 60–80 之间', async () => {
+  for (const [y, expected] of [
+    [20, 60],
+    [100, 80],
+  ] as const) {
+    const bot = makeBot({});
+    bot.entity.position = { x: 0.5, y, z: 0.5 };
+    const goalYs: number[] = [];
+    bot.pathfinder.goto = async (goal: any) => {
+      goalYs.push(goal.y);
+    };
+    await findFortress(bot, context(), { direction: 'x+', maxDistance: 24 });
+    assert.deepEqual(goalYs, [expected]);
+  }
+});
+
+test('FindFortress：中断等待时如实报告已走进度，不把取消当寻路失败', async () => {
+  const controller = new AbortController();
+  const bot = makeBot({});
+  bot.pathfinder.goto = () => new Promise<void>(() => {});
+  setTimeout(() => controller.abort(), 5);
+  const text = await findFortress(
+    bot,
+    { signal: controller.signal, checkpoint: () => {} },
+    { direction: 'x+', maxDistance: 24 },
+  );
+  assert.match(text, /被打断/);
+  assert.match(text, /走了 0 格/);
+});
+
+test('FindFortress：goto 被取消时按当前真实坐标投影报告进度，不返回旧检查点', async () => {
+  const controller = new AbortController();
+  const checkpoints: any[] = [];
+  const bot = makeBot({});
+  bot.pathfinder.goto = () => {
+    bot.entity.position = { x: 10.5, y: 64, z: 0.5 };
+    queueMicrotask(() => controller.abort());
+    return new Promise<void>(() => {});
+  };
+  const text = await findFortress(
+    bot,
+    { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { direction: 'x+', maxDistance: 48 },
+  );
+  assert.match(text, /被打断/);
+  assert.match(text, /走了 10 格/);
+  assert.equal(checkpoints.at(-1)?.walked, 10);
+});
+
+test('FindFortress：取消时坐标读不到如实报未知，不猜旧检查点进度', async () => {
+  const controller = new AbortController();
+  const checkpoints: any[] = [];
+  const bot = makeBot({});
+  bot.pathfinder.goto = () => {
+    bot.entity.position = { x: Number.NaN, y: 64, z: 0.5 };
+    queueMicrotask(() => controller.abort());
+    return new Promise<void>(() => {});
+  };
+  const text = await findFortress(
+    bot,
+    { signal: controller.signal, checkpoint: (value: unknown) => checkpoints.push(value) },
+    { direction: 'x+', maxDistance: 48 },
+    { origin: { x: 0, y: 64, z: 0 }, direction: 'x+', walked: 0 },
+  );
+  assert.match(text, /被打断/);
+  assert.match(text, /坐标读不到/);
+  assert.match(text, /无法确认/);
+  assert.doesNotMatch(text, /已经朝 x\+ 走了/);
+  assert.deepEqual(checkpoints, []);
+});
+
+test('FindFortress：检查点已走超过 maxDistance 时不再前进并明确报告', async () => {
+  let gotoCalls = 0;
+  const bot = makeBot({});
+  bot.pathfinder.goto = async () => {
+    gotoCalls += 1;
+  };
+  const text = await findFortress(
+    bot,
+    context(),
+    { direction: 'x+', maxDistance: 48 },
+    { origin: { x: 0, y: 64, z: 0 }, direction: 'x+', walked: 100 },
+  );
+  assert.equal(gotoCalls, 0);
+  assert.match(text, /100 格/);
+  assert.match(text, /maxDistance/);
+  assert.match(text, /48/);
+});
+
+test('FindFortress：direction 优先级为显式合法值 > 检查点方向 > 当前朝向，非法值按未给处理', async () => {
+  const bot = makeBot({});
+  const goals: any[] = [];
+  bot.pathfinder.goto = async (goal: any) => {
+    goals.push(goal);
+  };
+  const invalidText = await findFortress(
+    bot,
+    context(),
+    { direction: 'bad', maxDistance: 24 },
+    { origin: { x: 0, y: 64, z: 0 }, direction: 'z-', walked: 0 },
+  );
+  assert.equal(goals.at(-1).x, 0);
+  assert.equal(goals.at(-1).z, -24);
+  assert.match(invalidText, /朝 z- 走了/);
+
+  const second = makeBot({});
+  const secondGoals: any[] = [];
+  second.pathfinder.goto = async (goal: any) => {
+    secondGoals.push(goal);
+  };
+  await findFortress(
+    second,
+    context(),
+    { direction: 'x+', maxDistance: 24 },
+    { origin: { x: 0, y: 64, z: 0 }, direction: 'z-', walked: 0 },
+  );
+  assert.equal(secondGoals[0].x, 24);
+  assert.equal(secondGoals[0].z, 0);
 });

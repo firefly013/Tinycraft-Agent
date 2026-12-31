@@ -7,6 +7,8 @@ import type { IPathingControlManager } from '../api/pathing/calc/IPathingControl
 import type { IBaritoneProcess } from '../api/process/IBaritoneProcess'
 import type { PathingCommand } from '../api/process/PathingCommand'
 import { PathingCommandType } from '../api/process/PathingCommandType'
+import { goalIsInGoal } from '../api/pathing/goals/goalSupport'
+import type { WorldLike } from '../api/utils/WorldLike'
 import type { IPathingBehavior } from '../api/behavior/IPathingBehavior'
 
 /**
@@ -146,11 +148,19 @@ export class PathingControlManager implements IPathingControlManager {
     }
   }
 
+  private goalWorld (): WorldLike | null {
+    const host = this.baritone as Partial<IBaritone>
+    if (typeof host.getPlayerContext !== 'function') {
+      return null
+    }
+    return host.getPlayerContext().world()
+  }
+
   forceRevalidate (newGoal: Goal): boolean {
     const current = this.behavior.getCurrent()
     if (current !== null) {
       const dest = current.getPath().getDest()
-      if (newGoal.isInGoal(dest.x, dest.y, dest.z)) {
+      if (goalIsInGoal(newGoal, dest.x, dest.y, dest.z, this.goalWorld())) {
         return false
       }
       return !this.goalsEqual(newGoal, current.getPath().getGoal())
@@ -163,7 +173,9 @@ export class PathingControlManager implements IPathingControlManager {
     if (current !== null) {
       const intended = current.getPath().getGoal()
       const end = current.getPath().getDest()
-      if (intended.isInGoal(end.x, end.y, end.z) && !newGoal.isInGoal(end.x, end.y, end.z)) {
+      const world = this.goalWorld()
+      if (goalIsInGoal(intended, end.x, end.y, end.z, world) &&
+        !goalIsInGoal(newGoal, end.x, end.y, end.z, world)) {
         // this path used to end in the goal
         // but the goal has changed, so there's no reason to continue...
         return true

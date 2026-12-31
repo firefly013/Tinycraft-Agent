@@ -2,6 +2,7 @@
 
 import { resolve } from 'node:path'
 import type { LoggerSink } from './logger'
+import type { BreakGuard } from '../pathing/BreakGuard'
 
 export interface BaritonePluginOptions {
   /** Root data directory (settings.txt, per-server world cache and waypoints). Default: <cwd>/baritone */
@@ -13,8 +14,14 @@ export interface BaritonePluginOptions {
    * ExampleBaritoneControl per settings). Default: false (programmatic command entry only).
    */
   chatControl?: boolean
-  /** Module specifier imported by the path worker at startup (for custom goal codecs). */
+  /** Module specifier imported by the path worker at startup (for custom goal codecs / break guard). */
   workerSetupModule?: string
+  /**
+   * Main-thread pre-break guard used by main-thread search contexts and by actual block-break
+   * execution. The path worker reads a guard registered by `workerSetupModule` through
+   * registerBreakGuard (functions cannot cross workerData).
+   */
+  canBreak?: BreakGuard
 }
 
 export interface ResolvedBaritonePluginOptions {
@@ -22,6 +29,7 @@ export interface ResolvedBaritonePluginOptions {
   logger?: LoggerSink
   chatControl: boolean
   workerSetupModule?: string
+  canBreak?: BreakGuard
 }
 
 export function resolveOptions (options: BaritonePluginOptions = {}): ResolvedBaritonePluginOptions {
@@ -29,6 +37,7 @@ export function resolveOptions (options: BaritonePluginOptions = {}): ResolvedBa
     dataDir: resolve(options.dataDir ?? 'baritone'),
     logger: options.logger,
     chatControl: options.chatControl ?? false,
-    workerSetupModule: options.workerSetupModule
+    workerSetupModule: options.workerSetupModule,
+    canBreak: options.canBreak
   }
 }

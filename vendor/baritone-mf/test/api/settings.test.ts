@@ -2,17 +2,17 @@ import { describe, expect, it, vi } from 'vitest'
 import { Color, Setting, Settings, Vec3i } from '../../src/api/Settings'
 
 describe('Settings', () => {
-  it('exposes all 253 settings in declaration order', () => {
+  it('exposes all 254 settings in declaration order', () => {
     const settings = new Settings()
-    expect(settings.allSettings.length).toBe(253)
+    expect(settings.allSettings.length).toBe(254)
     expect(Object.isFrozen(settings.allSettings)).toBe(true)
   })
 
   it('registers unique names and a lowercase lookup map', () => {
     const settings = new Settings()
     const names = settings.allSettings.map(s => s.getName())
-    expect(new Set(names).size).toBe(253)
-    expect(new Set(names.map(n => n.toLowerCase())).size).toBe(253)
+    expect(new Set(names).size).toBe(254)
+    expect(new Set(names.map(n => n.toLowerCase())).size).toBe(254)
     for (const setting of settings.allSettings) {
       expect(setting.getName()).toBeTruthy()
       expect(settings.byLowerName.get(setting.getName().toLowerCase())).toBe(setting)
@@ -27,13 +27,14 @@ describe('Settings', () => {
     expect(settings.allowBreak.value).toBe(true)
     expect(settings.allowSprint.value).toBe(true)
     expect(settings.allowPlace.value).toBe(true)
-    // Verified in reference/baritone Settings.java: these three differ from the
+    // Verified in cabaletta/baritone Settings.java: these three differ from the
     // examples that were once quoted in the task brief.
     expect(settings.allowSwimming.value).toBe(false)
     expect(settings.allowParkour.value).toBe(false)
     expect(settings.allowParkourPlace.value).toBe(false)
     expect(settings.allowInventory.value).toBe(false)
     expect(settings.maxFallHeightNoWater.value).toBe(3)
+    expect(settings.waterPathCost.value).toBe(0)
     expect(settings.blockPlacementPenalty.value).toBe(20)
     expect(settings.primaryTimeoutMS.value).toBe(500)
     expect(settings.failureTimeoutMS.value).toBe(2000)

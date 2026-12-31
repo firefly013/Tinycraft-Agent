@@ -354,12 +354,12 @@ test('当前文档与模型可见提示词不出现已删除的伤害来源镜�
 test('当前行为文档同步：采样未知、组件耐久、远程装备反伤与拾取途中威胁', () => {
   const runscript = doc('RUNSCRIPT.md');
   const prompt = TOOL_TEXT.RunScript?.description ?? '';
-  for (const [label, text] of [
-    ['docs/RUNSCRIPT.md', runscript],
-    ['prompts.ts', prompt],
-  ] as const) {
-    assert.match(text, /samplingKnown/, `${label} 应写明快照采样未知标记`);
-  }
+  // 三类采样完整性标记取代旧合并 samplingKnown；docs 正文由 W2-docs 同步前保留两种写法都能匹配。
+  assert.match(prompt, /entitiesKnown/, 'prompts.ts 应写明实体采样完整性标记');
+  assert.match(prompt, /blocksKnown/, 'prompts.ts 应写明方块采样完整性标记');
+  assert.match(prompt, /fluidsKnown/, 'prompts.ts 应写明液体采样完整性标记');
+  assert.doesNotMatch(prompt, /samplingKnown/, 'prompts.ts 不再使用已拆分的 samplingKnown');
+  assert.match(runscript, /samplingKnown|entitiesKnown/, 'docs/RUNSCRIPT.md 应写明快照采样未知标记');
   assert.match(
     runscript,
     /damage.*max_damage.*removedComponents|removedComponents.*不.*回退/,

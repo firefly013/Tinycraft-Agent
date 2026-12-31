@@ -103,8 +103,11 @@ function meleeReachAllowed(bot: ThreatBotLike, target: MobSighting): boolean {
     { x: prey.x, y: prey.y + 0.5, z: prey.z },
   );
   if (footLine !== true) return false;
-  const selfEye = { x: self.x, y: self.y + playerEyeHeight(bot.entity), z: self.z };
-  const preyEye = { x: prey.x, y: prey.y + mobEyeHeight(target), z: prey.z };
+  const selfEyeHeight = playerEyeHeight(bot.entity);
+  const preyEyeHeight = mobEyeHeight(target);
+  if (selfEyeHeight == null || preyEyeHeight == null) return false;
+  const selfEye = { x: self.x, y: self.y + selfEyeHeight, z: self.z };
+  const preyEye = { x: prey.x, y: prey.y + preyEyeHeight, z: prey.z };
   return hasVanillaLineOfSight(bot, selfEye, preyEye) === true;
 }
 

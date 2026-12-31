@@ -4,10 +4,12 @@ import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
   ThreatTracker,
+  armorVisibilityScale,
   canMobTargetPlayer,
   effectiveFollowRange,
   followRangeFor,
   hasVanillaLineOfSight,
+  mobEyeHeight,
   isInWaterAt,
   isNonMobEntity,
   isSafeFrom,
@@ -72,6 +74,7 @@ function mobSighting(name: string, distance: number, overrides: Partial<MobSight
     damage: 3,
     intervalSec: 1,
     explosive: false,
+    known: true,
     kind: 'hostile' as const,
     inWater: false,
     aggro: true,
@@ -125,6 +128,7 @@ test('扫描：真实注册表分类值 Hostile mobs 识别未知敌对，中立
     id: 10,
     name: 'mystery_hostile',
     position: { x: 2.5, y: 64, z: 0.5 },
+    eyeHeight: 1.62,
     attributes: { 'minecraft:follow_range': { value: 16 } },
   };
   bot.registry.entitiesByName.mystery_hostile = { category: 'Hostile mobs' };
@@ -241,6 +245,11 @@ test('目标条件：canMobTargetPlayer 同维度、存活、可攻击、队伍�
   const raw = { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } };
   const bot = makeBot({ entities: { '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } }, '7': raw } });
   assert.equal(canMobTargetPlayer(bot, raw), true);
+  assert.equal(
+    canMobTargetPlayer(bot, { ...raw, position: { x: Number.NaN, y: 64, z: 0.5 } }),
+    null,
+    '坐标读不到时目标判定是未知而不是 false',
+  );
   assert.equal(canMobTargetPlayer(bot, { ...raw, health: 0 }), false, '死亡目标不可锁定');
   assert.equal(canMobTargetPlayer(bot, { ...raw, dimension: 'minecraft:the_nether' }), false, '不同维度不可锁定');
   assert.equal(canMobTargetPlayer(bot, { ...raw, name: 'enderman' }), false, '中立生物不做通用敌对索敌');
@@ -719,7 +728,7 @@ test('威胁：未知 Hostile mobs 且无 attributes 时保持 followRange=null 
   const bot = makeBot({
     entities: {
       '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
-      '10': { id: 10, name: 'mystery_hostile', position: { x: 5.5, y: 64, z: 0.5 } },
+      '10': { id: 10, name: 'mystery_hostile', position: { x: 5.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
     },
   });
   bot.registry.entitiesByName.mystery_hostile = { category: 'Hostile mobs' };
@@ -1308,7 +1317,8 @@ test('可见度：长度 5 稀疏装备数组按槽位 2–5 读护甲可见比�
   // 16 × 0.7 × (3/4) = 8.4；旧实现读不到 6 槽数组会退化成 0 护甲可见比例 → 最低 2 格。
   assert.ok(Math.abs(range - 8.4) < 1e-9, `期望 8.4，实际 ${range}`);
 
-  // 装备数组存在但全空 = 没有装备观测数据：才走未知/无装备兜底（0 → 最低 2 格）。
+  // 装备数组存在但全空 = 没有装备观测数据：护甲未知时按最大可见度（1）保守计算范围，
+  // 不把未知护甲当无甲而缩小索敌范围。
   const emptyEquipment = makeBot({
     entity: {
       id: 1,
@@ -1318,7 +1328,7 @@ test('可见度：长度 5 稀疏装备数组按槽位 2–5 读护甲可见比�
       equipment: [null, null, null, null, null],
     },
   });
-  assert.equal(effectiveFollowRange(emptyEquipment, { id: 7, name: 'skeleton' }), 2);
+  assert.equal(effectiveFollowRange(emptyEquipment, { id: 7, name: 'skeleton' }), 11.2);
 });
 
 test('扫描：未知位置/名称/水状态的生物不计为扫描完整可知（known=false）', () => {
@@ -1370,4 +1380,341 @@ test('扫描：未知位置/名称/水状态的生物不计为扫描完整可知
     [7],
     '未知目标不吞掉已知可见威胁',
   );
+});
+
+test('威胁：护甲不可读不按无甲缩小范围（隐身 0.7 上限），扫描标记 known=false 且不漏威胁', () => {
+  const invisibleBot = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': {
+        id: 7,
+        name: 'zombie',
+        position: { x: 18.5, y: 64, z: 0.5 },
+        attributes: { 'minecraft:follow_range': { value: 35 } },
+      },
+    },
+  });
+  (invisibleBot.entity as any).effects = { 13: { id: 13, amplifier: 0, duration: 100 } };
+  // 无背包槽、无 equipment：护甲不可读，未知（不是无甲 0）。
+  assert.equal(armorVisibilityScale(invisibleBot), null);
+  // 隐身可见度上限 = 0.7 × 1（未知护甲按最大可见比例）→ 35 × 0.7 = 24.5，18 格仍在范围内。
+  assert.ok(Math.abs((effectiveFollowRange(invisibleBot, invisibleBot.entities['7']) ?? 0) - 24.5) < 1e-9);
+  const scan = scanThreatContext(invisibleBot, 32);
+  assert.equal(scan.known, false, '护甲不可读必须标记扫描未知，不当成完整可知');
+  assert.deepEqual(
+    scan.threats.map((threat) => threat.name),
+    ['zombie'],
+    '未知护甲不能把隐身可见度压到 0.07 而漏掉本应纳入范围的威胁',
+  );
+
+  // 背包槽位不足（长度 ≤ 8）且无 equipment：同样未知。
+  const shortSlots = makeBot({
+    inventory: { slots: new Array(6).fill(null) },
+    entities: {
+      '7': {
+        id: 7,
+        name: 'zombie',
+        position: { x: 18.5, y: 64, z: 0.5 },
+        attributes: { 'minecraft:follow_range': { value: 35 } },
+      },
+    },
+  });
+  (shortSlots.entity as any).effects = [{ id: 13, amplifier: 0 }];
+  assert.equal(armorVisibilityScale(shortSlots), null);
+  assert.equal(scanThreatContext(shortSlots, 32).known, false);
+
+  // 背包/装备读取抛错：返回未知而不是崩溃或当无甲。
+  const throwingInventory = makeBot({
+    entities: {
+      '7': {
+        id: 7,
+        name: 'zombie',
+        position: { x: 18.5, y: 64, z: 0.5 },
+        attributes: { 'minecraft:follow_range': { value: 35 } },
+      },
+    },
+  });
+  Object.defineProperty(throwingInventory, 'inventory', {
+    get() {
+      throw new Error('inventory unreadable');
+    },
+  });
+  (throwingInventory.entity as any).effects = [{ id: 13, amplifier: 0 }];
+  assert.equal(armorVisibilityScale(throwingInventory), null);
+  const throwingScan = scanThreatContext(throwingInventory, 32);
+  assert.equal(throwingScan.known, false);
+  assert.deepEqual(
+    throwingScan.threats.map((threat) => threat.name),
+    ['zombie'],
+  );
+
+  // 装备可读时仍按真实护甲比例：3/4 → 35 × 0.7 × 0.75 = 18.375。
+  (invisibleBot.entity as any).equipment = [
+    null,
+    null,
+    { name: 'diamond_boots' },
+    { name: 'diamond_leggings' },
+    { name: 'diamond_chestplate' },
+    null,
+  ];
+  assert.equal(armorVisibilityScale(invisibleBot), 0.75);
+  assert.ok(Math.abs((effectiveFollowRange(invisibleBot, invisibleBot.entities['7']) ?? 0) - 18.375) < 1e-9);
+  assert.equal(scanThreatContext(invisibleBot, 32).known, true);
+});
+
+test('威胁：未知物种标记扫描未知（known=false），不静默当成零威胁', () => {
+  const bot = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '9': { id: 9, name: 'mystery_unknown', position: { x: 3.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    },
+  });
+  const scan = scanThreatContext(bot, 16);
+  assert.equal(scan.known, false, '物种/分类不可读必须报告未知');
+  assert.deepEqual(scan.threats, []);
+  assert.equal(canMobTargetPlayer(bot, bot.entities['9']), null, '未知物种的目标判定是未知而不是 false');
+  assert.equal(
+    canMobTargetPlayer(bot, { id: 9, name: '', position: { x: 3.5, y: 64, z: 0.5 } }),
+    null,
+    '名字读不到的目标判定也是未知',
+  );
+  // 未锁定玩家的未知物种不会被编造为敌对；但已锁定玩家的未知物种按实际仇恨处理。
+  const locked = { ...bot.entities['9'], target: { id: 1 } };
+  assert.equal(canMobTargetPlayer(bot, locked), true);
+});
+
+test('威胁：眼高读不到时如实未知、不猜默认值；视线无 blockAt 也返回未知', () => {
+  assert.equal(mobEyeHeight({ name: 'unknown_mob' }), null, '无原版数据且无实体读数 = 未知');
+  assert.equal(mobEyeHeight({ name: 'unknown_mob', height: 2 }), null, '不用身高乘系数猜眼高');
+  assert.equal(mobEyeHeight({ name: 'zombie' }), 1.74, '已知物种读原版 eyeHeight');
+  assert.equal(mobEyeHeight({ name: 'zombie', eyeHeight: 1.2 }), 1.2, '实体读数优先');
+
+  // 注册表分类为敌对但眼高读不到：目标判定未知、扫描 known=false，不猜 1.62。
+  const bot = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '10': {
+        id: 10,
+        name: 'mystery_hostile',
+        position: { x: 3.5, y: 64, z: 0.5 },
+        attributes: { 'minecraft:follow_range': { value: 16 } },
+      },
+    },
+  });
+  bot.registry.entitiesByName.mystery_hostile = { category: 'Hostile mobs' };
+  const scan = scanThreatContext(bot, 16);
+  assert.equal(scan.known, false);
+  assert.deepEqual(scan.threats, [], '眼高未知不猜视线可见，也不把未知当安全：known=false');
+  assert.equal(scan.candidates.length, 1, '未知目标仍如实列入候选');
+  assert.equal(canMobTargetPlayer(bot, bot.entities['10']), null);
+
+  // 没有 blockAt 的 bot：眼到眼视线无法判定 = null，不是 true。
+  const noWorld = makeBot({ blockAt: undefined });
+  assert.equal(hasVanillaLineOfSight(noWorld, { x: 0.5, y: 65.62, z: 0.5 }, { x: 5.5, y: 65.62, z: 0.5 }), null);
+});
+
+test('威胁：潜行控制状态读取异常时如实未知，仍按最大可见度保守判定威胁', () => {
+  const bot = makeBot({
+    getControlState: () => {
+      throw new Error('control state unreadable');
+    },
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': {
+        id: 7,
+        name: 'zombie',
+        position: { x: 18.5, y: 64, z: 0.5 },
+        attributes: { 'minecraft:follow_range': { value: 20 } },
+      },
+    },
+  });
+  // 潜行未知按未潜行（最大可见度 1）计算范围，不缩小 20 格范围。
+  assert.equal(effectiveFollowRange(bot, bot.entities['7']), 20);
+  const scan = scanThreatContext(bot, 32);
+  assert.equal(scan.known, false, '潜行状态未知必须标记扫描未知');
+  assert.deepEqual(
+    scan.threats.map((threat) => threat.name),
+    ['zombie'],
+    '未知潜行不把威胁范围缩成 16 而漏掉 18.5 格的僵尸',
+  );
+});
+
+test('威胁：自身眼高读不到时判定未知，不按身高系数或默认玩家眼高猜', () => {
+  const bot = makeBot({
+    entity: { id: 1, position: { x: 0.5, y: 64, z: 0.5 }, height: 1.8 },
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } },
+    },
+  });
+  const scan = scanThreatContext(bot, 16);
+  assert.equal(scan.known, false, '自身眼高未知 → 威胁判定未知');
+  assert.deepEqual(scan.threats, []);
+  assert.equal(scan.candidates.length, 1);
+  assert.equal(scan.candidates[0]?.threat, false);
+  assert.equal(canMobTargetPlayer(bot, bot.entities['7']), null, '眼高未知的目标判定是未知而不是 false/true');
+});
+
+test('威胁：潜行状态、护甲与物种未知时 ThreatTracker.scanContext 传播 known=false', () => {
+  // 未知物种：扫描未知。
+  const speciesBot = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '9': { id: 9, name: 'mystery_unknown', position: { x: 3.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    },
+  });
+  assert.equal(new ThreatTracker(speciesBot).scanContext(16).known, false, '未知物种不声明扫描完整');
+
+  // 未知护甲（真实形态但未同步）：隐身时按最大可见度保守计算并标记未知。
+  const armorBot = synchronizedInvisibleBot();
+  assert.equal(new ThreatTracker(armorBot).scanContext(32).known, false, '背包未同步/护甲未知不声明扫描完整');
+
+  // 未知潜行：控制状态抛错。
+  const sneakBot = makeBot({
+    getControlState: () => {
+      throw new Error('control state unreadable');
+    },
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } },
+    },
+  });
+  const sneakScan = new ThreatTracker(sneakBot).scanContext(16);
+  assert.equal(sneakScan.known, false, '潜行未知不声明扫描完整');
+  assert.deepEqual(
+    sneakScan.threats.map((threat) => threat.name),
+    ['zombie'],
+    '已知可见威胁仍照常列入威胁集合',
+  );
+});
+
+test('威胁：无 blockAt 时 canMobTargetPlayer 因视线未知返回 null', () => {
+  const bot = makeBot({
+    blockAt: undefined,
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } },
+    },
+  });
+  assert.equal(canMobTargetPlayer(bot, bot.entities['7']), null, '没有方块读取接口 → 视线未知，不是可锁定也不是 false');
+  const scan = scanThreatContext(bot, 16);
+  assert.equal(scan.known, false);
+  assert.deepEqual(scan.threats, []);
+});
+
+test('威胁：头部装备读取未知路径标记 known=false；显式给出装备/槽位才算已知', () => {
+  // 既无 slots 又无 equipment 的简化 bot：头部装备未知，即便不隐身也不声称扫描完整。
+  const bare = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } },
+    },
+  });
+  assert.equal(scanThreatContext(bare, 16).known, false, '头部装备未知不能声称扫描完整');
+  // 读取抛错同样未知。
+  const throwing = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } },
+    },
+  });
+  Object.defineProperty(throwing, 'inventory', {
+    get() {
+      throw new Error('inventory unreadable');
+    },
+  });
+  assert.equal(scanThreatContext(throwing, 16).known, false, '背包/头部读取抛错 → 未知');
+  // 显式给出 slots 数组 → 已知。
+  const explicit = makeBot({
+    inventory: { slots: new Array(46).fill(null) },
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': { id: 7, name: 'zombie', position: { x: 5.5, y: 64, z: 0.5 } },
+    },
+  });
+  assert.equal(scanThreatContext(explicit, 16).known, true, '显式给出完整 slots 的假 bot 视为已知');
+});
+
+test('威胁：未知战斗数值的 MobSighting 标记 known=false 并使扫描 known=false', () => {
+  // 注册表分类为敌对但无原版档案/数据的物种：数值是占位估算，known=false。
+  const bot = makeBot({
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '9': { id: 9, name: 'mystery_hostile', position: { x: 3.5, y: 64, z: 0.5 }, eyeHeight: 1.62 },
+    },
+  });
+  bot.registry.entitiesByName.mystery_hostile = { category: 'Hostile mobs' };
+  const scan = scanThreatContext(bot, 16);
+  const sighting = scan.candidates[0];
+  assert.ok(sighting != null);
+  assert.equal(sighting.known, false, '未知战斗数值不能声称 known');
+  assert.equal(scan.known, false, '战斗数值未知计入扫描未知');
+});
+
+/** 真实形态（带协议客户端）的假 bot：slots 都是 null 但尚未收到 window_items（未同步）。 */
+function synchronizedInvisibleBot(): any {
+  const listeners = new Map<string, Array<(...args: any[]) => void>>();
+  const slots: any[] = new Array(46).fill(null);
+  const bot = makeBot({
+    entity: {
+      id: 1,
+      position: { x: 0.5, y: 64, z: 0.5 },
+      eyeHeight: 1.62,
+      effects: [{ id: 13, amplifier: 0 }],
+    },
+    inventory: { slots },
+    _client: {
+      on: (name: string, handler: (...args: any[]) => void) => {
+        const list = listeners.get(name) ?? [];
+        list.push(handler);
+        listeners.set(name, list);
+      },
+      write: () => {},
+    },
+    entities: {
+      '1': { id: 1, name: 'Bot', position: { x: 0.5, y: 64, z: 0.5 } },
+      '7': {
+        id: 7,
+        name: 'zombie',
+        position: { x: 18.5, y: 64, z: 0.5 },
+        attributes: { 'minecraft:follow_range': { value: 35 } },
+      },
+    },
+  });
+  bot.emitClient = (name: string, ...args: any[]) => {
+    for (const handler of listeners.get(name) ?? []) handler(...args);
+  };
+  return bot;
+}
+
+test('威胁：真实形态背包未同步时隐身护甲按最大可见度且 known=false，收到 window_items 后恢复', () => {
+  const bot = synchronizedInvisibleBot();
+  // slots 全 null 但尚未同步：不是“无甲”，按最大可见度 0.7（35 × 0.7 = 24.5），known=false。
+  assert.equal(armorVisibilityScale(bot), null, '未同步不能把空 slots 当成无甲');
+  assert.ok(Math.abs((effectiveFollowRange(bot, bot.entities['7']) ?? 0) - 24.5) < 1e-9);
+  const before = scanThreatContext(bot, 32);
+  assert.equal(before.known, false, '未同步/护甲未知不声明扫描完整');
+  assert.deepEqual(
+    before.threats.map((threat) => threat.name),
+    ['zombie'],
+    '仍按最大可见度纳入 18 格威胁',
+  );
+
+  // 同步后按实际护甲：头盔 + 胸甲 = 2/4 → 35 × 0.7 × 0.5 = 12.25。
+  bot.inventory.slots[5] = { name: 'diamond_helmet', count: 1, slot: 5 };
+  bot.inventory.slots[6] = { name: 'diamond_chestplate', count: 1, slot: 6 };
+  bot.emitClient('window_items', { windowId: 0, items: [] });
+  assert.equal(armorVisibilityScale(bot), 0.5, '同步后按实际护甲计算');
+  assert.ok(Math.abs((effectiveFollowRange(bot, bot.entities['7']) ?? 0) - 12.25) < 1e-9);
+  assert.equal(scanThreatContext(bot, 32).known, true, '同步后可见度与头部均已知');
+
+  // 其他窗口的 window_items 不影响玩家背包同步；respawn/login 后回到未同步。
+  bot.emitClient('respawn');
+  assert.equal(armorVisibilityScale(bot), null, '重生后等待新的完整背包包');
+  bot.emitClient('window_items', { windowId: 3 });
+  assert.equal(armorVisibilityScale(bot), null, '非 0 号窗口不能置为已同步');
+  bot.emitClient('window_items', { windowId: 0 });
+  assert.equal(armorVisibilityScale(bot), 0.5, '收到玩家背包窗口重新同步');
+  bot.emitClient('login');
+  assert.equal(armorVisibilityScale(bot), null, 'login 重置为未同步');
 });

@@ -198,7 +198,8 @@ export class MovementDiagonal extends Movement {
         || (!BTop && BMid && BLow)) { // head bonk B
         return
       }
-      res.cost = multiplier * SQRT_2 + JUMP_ONE_BLOCK_COST + context.jumpPenalty
+      res.cost = multiplier * SQRT_2 + JUMP_ONE_BLOCK_COST + context.jumpPenalty +
+        context.waterPathPenalty(x, y, z, destX, y + 1, destZ)
       res.x = destX
       res.z = destZ
       res.y = y + 1
@@ -255,6 +256,7 @@ export class MovementDiagonal extends Movement {
     }
     res.x = destX
     res.z = destZ
+    res.cost += context.waterPathPenalty(x, y, z, res.x, res.y, res.z)
   }
 
   override updateState (state: MovementState): MovementState {

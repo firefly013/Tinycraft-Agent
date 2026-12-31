@@ -51,6 +51,84 @@ export function normalizeItemName(value: unknown): string {
   return stripNamespace(value);
 }
 
+interface InventorySyncState {
+  synced: boolean;
+}
+
+/**
+ * 每个真实 mineflayer bot 的背包同步状态。bot.inventory.slots 在创建时就是 46 个 null，
+ * 不能据“没有物品”推断已收到服务端背包；只认协议事件 `window_items`（windowId=0）置为已同步。
+ * login/respawn 会重置服务端窗口状态，必须先回到未同步，等下一次完整背包包。
+ */
+const inventorySyncStates = new WeakMap<object, InventorySyncState>();
+
+type EventSource = { on?: (event: string, listener: (...args: any[]) => void) => unknown };
+
+function protocolClientOf(bot: unknown): EventSource | null {
+  if (bot == null || typeof bot !== 'object') return null;
+  const client = (bot as { _client?: unknown })._client;
+  if (client == null || typeof client !== 'object') return null;
+  return typeof (client as EventSource).on === 'function' ? (client as EventSource) : null;
+}
+
+/**
+ * 为真实 bot 挂上背包同步跟踪（幂等）。简化假 bot 没有协议客户端，不建立跟踪，
+ * 由 `isInventorySynced` 按“显式给出 slots 或装备数组”判定数据已知。
+ * 在创建 bot 后的首个同步调用点（ThreatTracker 构造）就挂上，保证早于任何网络包。
+ */
+export function trackInventorySync(bot: unknown): void {
+  if (bot == null || typeof bot !== 'object') return;
+  if (inventorySyncStates.has(bot)) return;
+  const client = protocolClientOf(bot);
+  if (client == null) return;
+  const state: InventorySyncState = { synced: false };
+  try {
+    inventorySyncStates.set(bot, state);
+    client.on?.('login', () => {
+      state.synced = false;
+    });
+    client.on?.('respawn', () => {
+      state.synced = false;
+    });
+    client.on?.('window_items', (packet: { windowId?: unknown } | null | undefined) => {
+      if (packet != null && packet.windowId === 0) state.synced = true;
+    });
+    const botSource = bot as EventSource;
+    if (typeof botSource.on === 'function') {
+      botSource.on('setWindowItems:0', () => {
+        state.synced = true;
+      });
+    }
+  } catch {
+    // 事件接口挂载失败：不能假装已同步，撤销跟踪点，由上层按未知处理。
+    inventorySyncStates.delete(bot);
+  }
+}
+
+/**
+ * 背包数据是否已知/已同步。
+ * - 真实形态（有协议客户端）：只信窗口协议事件维护的同步状态，初始为未同步；
+ * - 简化假 bot（无协议客户端）：显式给出 inventory.slots 或 entity.equipment 数组 = 已知，
+ *   都没有 = 未知（不把缺失当成空背包/无甲）。
+ */
+export function isInventorySynced(bot: unknown): boolean {
+  if (bot == null || typeof bot !== 'object') return false;
+  let state = inventorySyncStates.get(bot);
+  if (state == null) {
+    trackInventorySync(bot);
+    state = inventorySyncStates.get(bot);
+  }
+  if (state != null) return state.synced;
+  if (protocolClientOf(bot) != null) return false;
+  try {
+    if (Array.isArray((bot as { inventory?: { slots?: unknown } }).inventory?.slots)) return true;
+    if (Array.isArray((bot as { entity?: { equipment?: unknown } }).entity?.equipment)) return true;
+  } catch {
+    return false;
+  }
+  return false;
+}
+
 export type ResolveItemResult = { ok: true; name: string; def: any } | { ok: false; message: string };
 
 /**

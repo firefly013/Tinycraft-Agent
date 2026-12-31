@@ -14,7 +14,8 @@
 import { Worker } from 'node:worker_threads'
 import { resolveWorkerEntry } from './resolve'
 import { BlockPos } from '../api/utils/BlockPos'
-import type { Goal } from '../api/pathing/goals/Goal'
+import type { Goal, GoalJSON } from '../api/pathing/goals/Goal'
+import type { PathFailureReason } from '../api/utils/PathCalculationResult'
 import type { DimensionInfo } from '../cache/DimensionInfo'
 import type { ChunkSnapshot } from '../utils/WorldView'
 import type { BlockOptionalMetaLookup } from '../api/utils/BlockOptionalMetaLookup'
@@ -49,6 +50,8 @@ export interface PathWorkerClientInit {
   createWorker?: (data: PathWorkerInitData) => PathWorkerLike
   /** Injectable worker factory for the dedicated scan thread (defaults to pathWorker entry). */
   createScanWorker?: (data: PathWorkerInitData) => PathWorkerLike
+  /** Injectable worker factory for the dedicated read-only preflight thread. */
+  createPreflightWorker?: (data: PathWorkerInitData) => PathWorkerLike
 }
 
 export interface PathSearchRequest {
@@ -104,7 +107,31 @@ export interface SearchOutcome {
   positions: BlockCoord[] | null
   steps: PathStepDescriptor[] | null
   numNodesConsidered: number
+  /** Present on failure: 'exhausted' (proven no path) vs 'timeout' (search deadline). */
+  failureReason?: PathFailureReason
+  /** Present on success: final path position satisfies the goal. */
+  reachedGoal?: boolean
   error?: string
+}
+
+export interface PathPreflightHandlers {
+  /** Cancels the preflight search; the outcome resolves with status 'canceled'. */
+  signal?: AbortSignal
+  onProgress?: (progress: SearchProgress) => void
+}
+
+export interface PathPreflightOutcome {
+  status: 'success' | 'noPath' | 'timeout' | 'canceled' | 'error'
+  positions: BlockCoord[] | null
+  steps: PathStepDescriptor[] | null
+  numNodesConsidered: number
+  /** True only when the search reached the goal (successful result type SUCCESS_TO_GOAL). */
+  reachedGoal: boolean
+  error?: string
+}
+
+export interface PreflightWorkerLike {
+  preflight(request: PathSearchRequest, handlers?: PathPreflightHandlers): Promise<PathPreflightOutcome>
 }
 
 interface ActiveSearch {
@@ -113,6 +140,22 @@ interface ActiveSearch {
   onProgress?: (progress: SearchProgress) => void
   resolve: (outcome: SearchOutcome) => void
   reject: (error: Error) => void
+}
+
+interface PreflightTask {
+  request: PathSearchRequest
+  goalJSON: GoalJSON
+  handlers: PathPreflightHandlers
+  resolve: (outcome: PathPreflightOutcome) => void
+  settled: boolean
+  cancelFlag: Int32Array | null
+  removeAbort: (() => void) | null
+}
+
+interface ActivePreflight {
+  id: number
+  cancelFlag: Int32Array
+  task: PreflightTask
 }
 
 function defaultCreateWorker (data: PathWorkerInitData): PathWorkerLike {
@@ -134,6 +177,33 @@ function toCoord (pos: ScanPositionLike): BlockCoord {
   return [pos.x, pos.y, pos.z]
 }
 
+function buildSearchRequestMessage (
+  id: number,
+  request: PathSearchRequest,
+  goalJSON: GoalJSON,
+  dimension: DimensionInfo,
+  cancelBuffer: SharedArrayBuffer
+): SearchRequestMessage {
+  return {
+    type: 'search',
+    id,
+    start: [request.start.x, request.start.y, request.start.z],
+    ...(request.realStart === undefined
+      ? {}
+      : { realStart: [request.realStart.x, request.realStart.y, request.realStart.z] as BlockCoord }),
+    goal: goalJSON,
+    context: request.context,
+    previousPath: request.previousPath === null
+      ? null
+      : request.previousPath.map(p => [p.x, p.y, p.z]),
+    primaryTimeoutMS: request.primaryTimeoutMS,
+    failureTimeoutMS: request.failureTimeoutMS,
+    dimension,
+    ...(request.avoidance === undefined ? {} : { avoidance: request.avoidance }),
+    cancelBuffer
+  }
+}
+
 // Replay scheduling batches (not behavior limits): keeps each main-thread turn small while the
 // scan worker's mirror catches up.
 const SCAN_REPLAY_CHUNK_BATCH = 8
@@ -151,6 +221,7 @@ export class PathWorkerClient {
   private readonly workerSetupModule: string | undefined
   private readonly createWorker: (data: PathWorkerInitData) => PathWorkerLike
   private readonly createScanWorker: (data: PathWorkerInitData) => PathWorkerLike
+  private readonly createPreflightWorker: (data: PathWorkerInitData) => PathWorkerLike
   private worker: PathWorkerLike | null = null
   private scanWorker: PathWorkerLike | null = null
   private scanReady = false
@@ -158,9 +229,17 @@ export class PathWorkerClient {
   private readonly scanWaiters: ScanWaiter[] = []
   /** Live scan-worker messages queued while its initial mirror replay is streaming. */
   private scanMessageQueue: MainToWorkerMessage[] = []
+  private preflightWorker: PathWorkerLike | null = null
+  private preflightReady = false
+  private preflightStarting: Promise<PathWorkerLike> | null = null
+  private readonly preflightWaiters: ScanWaiter[] = []
+  private preflightMessageQueue: MainToWorkerMessage[] = []
+  private activePreflight: ActivePreflight | null = null
+  private readonly preflightQueue: PreflightTask[] = []
   private terminated = false
   private nextId = 1
   private nextScanId = 1
+  private nextPreflightId = 1
   private active: ActiveSearch | null = null
   private readonly pendingScans = new Map<number, {
     resolve: (outcome: PathScanOutcome) => void
@@ -178,6 +257,7 @@ export class PathWorkerClient {
     this.workerSetupModule = init.workerSetupModule
     this.createWorker = init.createWorker ?? defaultCreateWorker
     this.createScanWorker = init.createScanWorker ?? init.createWorker ?? defaultCreateWorker
+    this.createPreflightWorker = init.createPreflightWorker ?? init.createWorker ?? defaultCreateWorker
   }
 
   private initData (): PathWorkerInitData {
@@ -234,6 +314,8 @@ export class PathWorkerClient {
       positions: message.positions,
       steps: message.steps,
       numNodesConsidered: message.numNodesConsidered,
+      ...(message.failureReason === undefined ? {} : { failureReason: message.failureReason }),
+      ...(message.reachedGoal === undefined ? {} : { reachedGoal: message.reachedGoal }),
       ...(message.error === undefined ? {} : { error: message.error })
     }
     active.resolve(outcome)
@@ -356,13 +438,18 @@ export class PathWorkerClient {
     }
   }
 
-  private streamReplayToScanWorker (worker: PathWorkerLike): void {
+  private streamReplayToMirrorWorker (
+    worker: PathWorkerLike,
+    isCurrent: () => boolean,
+    queue: MainToWorkerMessage[],
+    onDone: () => void
+  ): void {
     const chunkKeys = [...this.replayChunks.keys()]
     const cacheKeys = [...this.replayCacheChunks.keys()]
     let chunkIndex = 0
     let cacheIndex = 0
     const step = (): void => {
-      if (this.scanWorker !== worker) {
+      if (!isCurrent()) {
         return
       }
       if (chunkIndex < chunkKeys.length) {
@@ -397,18 +484,29 @@ export class PathWorkerClient {
         return
       }
       // Replay done: flush live updates that arrived while replaying, in their original order.
-      const queued = this.scanMessageQueue.splice(0)
+      const queued = queue.splice(0)
       for (const message of queued) {
         worker.postMessage(message)
       }
-      this.scanReady = true
-      this.settleScanWaiters(worker)
+      onDone()
     }
     if (chunkKeys.length === 0 && cacheKeys.length === 0) {
       step()
     } else {
       setImmediate(step)
     }
+  }
+
+  private streamReplayToScanWorker (worker: PathWorkerLike): void {
+    this.streamReplayToMirrorWorker(
+      worker,
+      () => this.scanWorker === worker,
+      this.scanMessageQueue,
+      () => {
+        this.scanReady = true
+        this.settleScanWaiters(worker)
+      }
+    )
   }
 
   private forwardToScanWorker (message: MainToWorkerMessage): void {
@@ -420,6 +518,253 @@ export class PathWorkerClient {
       return
     }
     this.scanWorker.postMessage(message)
+  }
+
+  private ensurePreflightWorker (): Promise<PathWorkerLike> {
+    if (this.terminated) {
+      return Promise.reject(new Error('path worker client terminated'))
+    }
+    if (this.preflightWorker !== null && this.preflightReady) {
+      return Promise.resolve(this.preflightWorker)
+    }
+    if (this.preflightStarting !== null) {
+      return this.preflightStarting
+    }
+    this.preflightStarting = new Promise<PathWorkerLike>((resolve, reject) => {
+      this.preflightWaiters.push({ resolve, reject })
+      setImmediate(() => {
+        this.beginPreflightWorker()
+      })
+    })
+    return this.preflightStarting
+  }
+
+  private beginPreflightWorker (): void {
+    if (this.terminated) {
+      this.failPreflightWaiters(new Error('path worker client terminated'))
+      return
+    }
+    let worker: PathWorkerLike
+    try {
+      worker = this.createPreflightWorker(this.initData())
+    } catch (error) {
+      this.failPreflightWaiters(error instanceof Error ? error : new Error(String(error)))
+      return
+    }
+    this.preflightWorker = worker
+    this.preflightReady = false
+    this.preflightMessageQueue = []
+    worker.on('message', (raw: unknown) => {
+      this.handlePreflightMessage(raw as WorkerToMainMessage)
+    })
+    worker.on('error', (error: Error) => {
+      this.onPreflightWorkerFailure(worker, error)
+    })
+    worker.on('exit', (code: number) => {
+      if (this.preflightWorker === worker) {
+        this.onPreflightWorkerFailure(worker, new Error(`preflight worker exited with code ${code}`))
+      }
+    })
+    this.streamReplayToMirrorWorker(
+      worker,
+      () => this.preflightWorker === worker,
+      this.preflightMessageQueue,
+      () => {
+        this.preflightReady = true
+        this.settlePreflightWaiters(worker)
+      }
+    )
+  }
+
+  private onPreflightWorkerFailure (worker: PathWorkerLike, error: Error): void {
+    if (this.preflightWorker !== worker) {
+      return
+    }
+    this.preflightWorker = null
+    this.preflightReady = false
+    this.preflightMessageQueue = []
+    const active = this.activePreflight
+    this.activePreflight = null
+    if (active !== null) {
+      this.settlePreflight(active.task, {
+        status: 'error',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error.message
+      })
+    }
+    this.failPreflightWaiters(error)
+    if (this.preflightQueue.length > 0) {
+      setImmediate(() => this.pumpPreflight())
+    }
+  }
+
+  private settlePreflightWaiters (worker: PathWorkerLike): void {
+    const waiters = this.preflightWaiters.splice(0)
+    this.preflightStarting = null
+    for (const waiter of waiters) {
+      waiter.resolve(worker)
+    }
+  }
+
+  private failPreflightWaiters (error: Error): void {
+    const waiters = this.preflightWaiters.splice(0)
+    this.preflightStarting = null
+    for (const waiter of waiters) {
+      waiter.reject(error)
+    }
+  }
+
+  private forwardToPreflightWorker (message: MainToWorkerMessage): void {
+    if (this.preflightWorker === null) {
+      return
+    }
+    if (!this.preflightReady) {
+      this.preflightMessageQueue.push(message)
+      return
+    }
+    this.preflightWorker.postMessage(message)
+  }
+
+  private settlePreflight (task: PreflightTask, outcome: PathPreflightOutcome): void {
+    if (task.settled) {
+      return
+    }
+    task.settled = true
+    if (task.removeAbort !== null) {
+      task.removeAbort()
+      task.removeAbort = null
+    }
+    task.resolve(outcome)
+  }
+
+  private pumpPreflight (): void {
+    if (this.terminated || this.activePreflight !== null) {
+      return
+    }
+    while (this.preflightQueue.length > 0) {
+      const task = this.preflightQueue.shift()!
+      if (task.settled) {
+        continue
+      }
+      this.ensurePreflightWorker().then(
+        worker => {
+          if (task.settled) {
+            this.pumpPreflight()
+            return
+          }
+          if (this.terminated || this.preflightWorker !== worker) {
+            this.settlePreflight(task, {
+              status: 'error',
+              positions: null,
+              steps: null,
+              numNodesConsidered: 0,
+              reachedGoal: false,
+              error: 'path worker client terminated'
+            })
+            this.pumpPreflight()
+            return
+          }
+          this.startPreflightTask(worker, task)
+        },
+        (error: unknown) => {
+          this.settlePreflight(task, {
+            status: 'error',
+            positions: null,
+            steps: null,
+            numNodesConsidered: 0,
+            reachedGoal: false,
+            error: error instanceof Error ? error.message : String(error)
+          })
+          this.pumpPreflight()
+        }
+      )
+      return
+    }
+  }
+
+  private startPreflightTask (worker: PathWorkerLike, task: PreflightTask): void {
+    if (task.settled) {
+      this.pumpPreflight()
+      return
+    }
+    const id = this.nextPreflightId++
+    const cancelBuffer = new SharedArrayBuffer(4)
+    const cancelFlag = new Int32Array(cancelBuffer)
+    task.cancelFlag = cancelFlag
+    this.activePreflight = { id, cancelFlag, task }
+    const message = buildSearchRequestMessage(id, task.request, task.goalJSON, this.dimension, cancelBuffer)
+    try {
+      worker.postMessage(message)
+    } catch (error) {
+      if (this.activePreflight !== null && this.activePreflight.task === task) {
+        this.activePreflight = null
+      }
+      this.settlePreflight(task, {
+        status: 'error',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error instanceof Error ? error.message : String(error)
+      })
+      this.pumpPreflight()
+    }
+  }
+
+  private handlePreflightMessage (message: WorkerToMainMessage): void {
+    if (message.type !== 'progress' && message.type !== 'result') {
+      return
+    }
+    const active = this.activePreflight
+    if (active === null || message.id !== active.id) {
+      return
+    }
+    if (message.type === 'progress') {
+      active.task.handlers.onProgress?.({ positions: message.positions, steps: message.steps })
+      return
+    }
+    this.activePreflight = null
+    let outcome: PathPreflightOutcome
+    if (message.status === 'success') {
+      outcome = {
+        status: 'success',
+        positions: message.positions,
+        steps: message.steps,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: message.reachedGoal === true
+      }
+    } else if (message.status === 'failure') {
+      const timeout = message.failureReason === 'timeout'
+      outcome = {
+        status: timeout ? 'timeout' : 'noPath',
+        positions: null,
+        steps: null,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: false
+      }
+    } else if (message.status === 'cancelled') {
+      outcome = {
+        status: 'canceled',
+        positions: null,
+        steps: null,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: false
+      }
+    } else {
+      outcome = {
+        status: 'error',
+        positions: null,
+        steps: null,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: false,
+        error: message.error ?? 'unknown error'
+      }
+    }
+    this.settlePreflight(active.task, outcome)
+    this.pumpPreflight()
   }
 
   private failActive (error: Error): void {
@@ -451,6 +796,7 @@ export class PathWorkerClient {
       copied: false
     })
     this.forwardToScanWorker(message)
+    this.forwardToPreflightWorker(message)
   }
 
   chunkUnload (chunkX: number, chunkZ: number): void {
@@ -458,6 +804,7 @@ export class PathWorkerClient {
     this.ensureWorker().postMessage(message)
     this.replayChunks.delete(`${chunkX},${chunkZ}`)
     this.forwardToScanWorker(message)
+    this.forwardToPreflightWorker(message)
   }
 
   blockUpdate (x: number, y: number, z: number, stateId: number): void {
@@ -475,12 +822,14 @@ export class PathWorkerClient {
       }
     }
     this.forwardToScanWorker(message)
+    this.forwardToPreflightWorker(message)
   }
 
   cacheChunk (message: CacheChunkMessage): void {
     this.ensureWorker().postMessage(message)
     this.replayCacheChunks.set(`${message.x},${message.z}`, message)
     this.forwardToScanWorker(message)
+    this.forwardToPreflightWorker(message)
   }
 
   /** Propagates a main CachedWorld chunk expiry to both workers and drops it from replay state. */
@@ -491,6 +840,7 @@ export class PathWorkerClient {
     }
     this.replayCacheChunks.delete(`${chunkX},${chunkZ}`)
     this.forwardToScanWorker(message)
+    this.forwardToPreflightWorker(message)
   }
 
   /** Propagates a main CachedWorld region prune to both workers and drops it from replay state. */
@@ -508,6 +858,7 @@ export class PathWorkerClient {
       }
     }
     this.forwardToScanWorker(message)
+    this.forwardToPreflightWorker(message)
   }
 
   /**
@@ -557,6 +908,83 @@ export class PathWorkerClient {
     })
   }
 
+  /**
+   * Read-only route preflight: runs A* on a dedicated replay worker using the same world mirror
+   * snapshot semantics, without setting a goal, touching the main path search/process/input, or
+   * mutating any current path. Returns success/noPath/timeout/canceled (plus error for engine
+   * failures, never masquerading as noPath). Requests are serialized among themselves; an
+   * AbortSignal cancels its request (queued or running) via the shared cancel flag.
+   */
+  preflight (request: PathSearchRequest, handlers: PathPreflightHandlers = {}): Promise<PathPreflightOutcome> {
+    let goalJSON: GoalJSON
+    try {
+      goalJSON = request.goal.toJSON()
+    } catch (error) {
+      return Promise.resolve({
+        status: 'error',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error instanceof Error ? error.message : String(error)
+      })
+    }
+    return new Promise<PathPreflightOutcome>((resolve) => {
+      const task: PreflightTask = {
+        request,
+        goalJSON,
+        handlers,
+        resolve,
+        settled: false,
+        cancelFlag: null,
+        removeAbort: null
+      }
+      const signal = handlers.signal
+      if (signal?.aborted) {
+        this.settlePreflight(task, {
+          status: 'canceled',
+          positions: null,
+          steps: null,
+          numNodesConsidered: 0,
+          reachedGoal: false
+        })
+        return
+      }
+      if (signal !== undefined) {
+        const onAbort = (): void => {
+          if (task.settled) {
+            return
+          }
+          if (task.cancelFlag !== null) {
+            Atomics.store(task.cancelFlag, 0, 1)
+          }
+          if (this.activePreflight !== null && this.activePreflight.task === task) {
+            this.activePreflight = null
+            this.pumpPreflight()
+          } else {
+            const index = this.preflightQueue.indexOf(task)
+            if (index !== -1) {
+              this.preflightQueue.splice(index, 1)
+            }
+          }
+          this.settlePreflight(task, {
+            status: 'canceled',
+            positions: null,
+            steps: null,
+            numNodesConsidered: 0,
+            reachedGoal: false
+          })
+        }
+        signal.addEventListener('abort', onAbort, { once: true })
+        task.removeAbort = () => {
+          signal.removeEventListener('abort', onAbort)
+        }
+      }
+      this.preflightQueue.push(task)
+      this.pumpPreflight()
+    })
+  }
+
   async search (request: PathSearchRequest, handlers: PathSearchHandlers = {}): Promise<SearchOutcome> {
     // Serialize before touching any pending search so a bad goal doesn't disturb it.
     const goalJSON = request.goal.toJSON()
@@ -578,24 +1006,7 @@ export class PathWorkerClient {
         active.onProgress = handlers.onProgress
       }
       this.active = active
-      const message: SearchRequestMessage = {
-        type: 'search',
-        id,
-        start: [request.start.x, request.start.y, request.start.z],
-        ...(request.realStart === undefined
-          ? {}
-          : { realStart: [request.realStart.x, request.realStart.y, request.realStart.z] as BlockCoord }),
-        goal: goalJSON,
-        context: request.context,
-        previousPath: request.previousPath === null
-          ? null
-          : request.previousPath.map(p => [p.x, p.y, p.z]),
-        primaryTimeoutMS: request.primaryTimeoutMS,
-        failureTimeoutMS: request.failureTimeoutMS,
-        dimension: this.dimension,
-        ...(request.avoidance === undefined ? {} : { avoidance: request.avoidance }),
-        cancelBuffer
-      }
+      const message = buildSearchRequestMessage(id, request, goalJSON, this.dimension, cancelBuffer)
       try {
         worker.postMessage(message)
       } catch (err) {
@@ -619,14 +1030,41 @@ export class PathWorkerClient {
     this.terminated = true
     const worker = this.worker
     const scanWorker = this.scanWorker
+    const preflightWorker = this.preflightWorker
     this.worker = null
     this.scanWorker = null
     this.scanReady = false
     this.scanMessageQueue = []
+    this.preflightWorker = null
+    this.preflightReady = false
+    this.preflightMessageQueue = []
     const error = new Error('path worker client terminated')
     this.failActive(error)
     this.failPendingScans(error)
     this.failScanWaiters(error)
+    this.failPreflightWaiters(error)
+    const activePreflight = this.activePreflight
+    this.activePreflight = null
+    if (activePreflight !== null) {
+      this.settlePreflight(activePreflight.task, {
+        status: 'error',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error.message
+      })
+    }
+    for (const task of this.preflightQueue.splice(0)) {
+      this.settlePreflight(task, {
+        status: 'error',
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error.message
+      })
+    }
     this.replayChunks.clear()
     this.replayCacheChunks.clear()
     if (worker !== null) {
@@ -634,6 +1072,9 @@ export class PathWorkerClient {
     }
     if (scanWorker !== null) {
       await scanWorker.terminate()
+    }
+    if (preflightWorker !== null) {
+      await preflightWorker.terminate()
     }
   }
 }

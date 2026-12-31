@@ -3,7 +3,7 @@ import {
   Settings,
   applySettingsSnapshot,
   chunkToCacheMessage
-} from "../chunk-BUN6GPND.mjs";
+} from "../chunk-CXX6TP6Y.mjs";
 import "../chunk-AY6SANSI.mjs";
 
 // src/worker/packerWorker.ts

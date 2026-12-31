@@ -188,6 +188,10 @@ it will take an otherwise equivalent route that doesn't require it to put out fi
   public readonly jumpPenalty: Setting<number> = define<number>("Double", 2, "Additional penalty for hitting the space bar (ascend, diagonal ascend, pillar, or parkour) because it uses hunger")
   /** Walking on water uses up hunger really quick, so penalize it */
   public readonly walkOnWaterOnePenalty: Setting<number> = define<number>("Double", 3, "Walking on water uses up hunger really quick, so penalize it")
+  /** Additional path cost for any movement that enters, stays in, or leaves a water block.
+0 preserves upstream behavior. Set it very high (e.g. 1000000) to strongly prefer dry routes while still allowing water when no dry route exists.
+Values above 500000 are capped to 500000 so one penalized movement stays below the COST_INF sentinel. */
+  public readonly waterPathCost: Setting<number> = define<number>("Double", 0, "Additional path cost for any movement that enters, stays in, or leaves a water block.\n0 preserves upstream behavior. Set it very high (e.g. 1000000) to strongly prefer dry routes while still allowing water when no dry route exists.\nValues above 500000 are capped to 500000 so one penalized movement stays below the COST_INF sentinel.")
   /** Don't allow breaking blocks next to liquids.
 <p>
 Enable if you have mods adding custom fluid physics. */

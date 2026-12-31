@@ -77,6 +77,7 @@ test('未知生物的安全距离按未知处理：safeDistanceFor null、isSafe
     aggro: true,
     threat: true,
     followRange: null,
+    known: false,
     attacks: [],
   };
   assert.equal(isSafeFrom([unknown]), false, '未知安全距离不能判安全');

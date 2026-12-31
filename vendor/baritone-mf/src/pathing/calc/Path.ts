@@ -88,6 +88,10 @@ export class Path extends PathBase {
     return this.context.settings
   }
 
+  protected override goalWorld (): CalculationContext['world'] {
+    return this.context.world
+  }
+
   getGoal (): Goal {
     return this.goal
   }

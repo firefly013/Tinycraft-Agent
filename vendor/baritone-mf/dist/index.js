@@ -500,6 +500,10 @@ var Settings = class {
   jumpPenalty = define("Double", 2, "Additional penalty for hitting the space bar (ascend, diagonal ascend, pillar, or parkour) because it uses hunger");
   /** Walking on water uses up hunger really quick, so penalize it */
   walkOnWaterOnePenalty = define("Double", 3, "Walking on water uses up hunger really quick, so penalize it");
+  /** Additional path cost for any movement that enters, stays in, or leaves a water block.
+  0 preserves upstream behavior. Set it very high (e.g. 1000000) to strongly prefer dry routes while still allowing water when no dry route exists.
+  Values above 500000 are capped to 500000 so one penalized movement stays below the COST_INF sentinel. */
+  waterPathCost = define("Double", 0, "Additional path cost for any movement that enters, stays in, or leaves a water block.\n0 preserves upstream behavior. Set it very high (e.g. 1000000) to strongly prefer dry routes while still allowing water when no dry route exists.\nValues above 500000 are capped to 500000 so one penalized movement stays below the COST_INF sentinel.");
   /** Don't allow breaking blocks next to liquids.
   <p>
   Enable if you have mods adding custom fluid physics. */
@@ -1469,10 +1473,19 @@ var Mth = {
 };
 
 // src/api/pathing/goals/goalSupport.ts
+function goalIsInGoal(goal, x, y, z, world) {
+  if (world !== void 0 && world !== null) {
+    const aware = goal;
+    if (typeof aware.isInGoalWithWorld === "function") {
+      return aware.isInGoalWithWorld(x, y, z, world);
+    }
+  }
+  return goal.isInGoal(x, y, z);
+}
 var CODECS_KEY = /* @__PURE__ */ Symbol.for("baritone-mf.goalCodecs");
 function goalCodecs() {
-  const host = globalThis;
-  const existing = host[CODECS_KEY];
+  const host2 = globalThis;
+  const existing = host2[CODECS_KEY];
   if (existing instanceof Map) {
     return existing;
   }
@@ -1480,7 +1493,7 @@ function goalCodecs() {
     throw new Error("Global goal codec registry is not a Map");
   }
   const codecs = /* @__PURE__ */ new Map();
-  host[CODECS_KEY] = codecs;
+  host2[CODECS_KEY] = codecs;
   return codecs;
 }
 function registerGoalCodec(type, fromJSON) {
@@ -2093,6 +2106,9 @@ var GoalComposite = class _GoalComposite {
       }
     }
     return false;
+  }
+  isInGoalWithWorld(x, y, z, world) {
+    return this.goalList.some((goal) => goalIsInGoal(goal, x, y, z, world));
   }
   heuristic(x, y, z) {
     const [px, py, pz] = resolvePosition(x, y, z);
@@ -2816,6 +2832,9 @@ var JankyGoalComposite = class _JankyGoalComposite {
   isInGoal(x, y, z) {
     return this.primary.isInGoal(x, y, z) || this.fallback.isInGoal(x, y, z);
   }
+  isInGoalWithWorld(x, y, z, world) {
+    return goalIsInGoal(this.primary, x, y, z, world) || goalIsInGoal(this.fallback, x, y, z, world);
+  }
   heuristic(x, y, z) {
     const [px, py, pz] = resolvePosition(x, y, z);
     return this.primary.heuristic(px, py, pz);
@@ -2865,6 +2884,256 @@ var GoalXZMaintainY = class extends GoalXZ {
 };
 registerGoalCodec("GoalXZMaintainY", (json) => {
   return new GoalXZMaintainY(jsonNumber(json, "x"), jsonNumber(json, "z"));
+});
+
+// src/api/pathing/goals/GoalPlaceBlock.ts
+import { Vec3 as Vec32 } from "vec3";
+
+// src/api/utils/HitResult.ts
+var BlockHitResult = class {
+  constructor(location, direction, blockPos, inside = false, miss = false) {
+    this.location = location;
+    this.direction = direction;
+    this.blockPos = blockPos;
+    this.inside = inside;
+    this.miss = miss;
+  }
+  location;
+  direction;
+  blockPos;
+  inside;
+  miss;
+  getType() {
+    return "BLOCK" /* BLOCK */;
+  }
+  getLocation() {
+    return this.location;
+  }
+  getDirection() {
+    return this.direction;
+  }
+  getBlockPos() {
+    return this.blockPos;
+  }
+  isInside() {
+    return this.inside;
+  }
+  isMiss() {
+    return this.miss;
+  }
+};
+var MissHitResult = class {
+  constructor(location) {
+    this.location = location;
+  }
+  location;
+  getType() {
+    return "MISS" /* MISS */;
+  }
+  getLocation() {
+    return this.location;
+  }
+};
+
+// src/api/pathing/goals/GoalPlaceBlock.ts
+var DEFAULT_RANGE = 3;
+var HEAD_HEIGHT = 1.62;
+function faceDirections(options) {
+  if (options.faces === void 0) {
+    return [...Direction.values()];
+  }
+  return [...options.faces];
+}
+function shapeFaceCenters(state, faceDir) {
+  const centers = [];
+  for (const shape of state.getShapes()) {
+    if (shape.length !== 6) {
+      continue;
+    }
+    const x1 = shape[0];
+    const y1 = shape[1];
+    const z1 = shape[2];
+    const x2 = shape[3];
+    const y2 = shape[4];
+    const z2 = shape[5];
+    const halfX = (x2 - x1) / 2;
+    const halfY = (y2 - y1) / 2;
+    const halfZ = (z2 - z1) / 2;
+    const cx = (x1 + x2) / 2 + halfX * faceDir.getStepX();
+    const cy = (y1 + y2) / 2 + halfY * faceDir.getStepY();
+    const cz = (z1 + z2) / 2 + halfZ * faceDir.getStepZ();
+    centers.push(new Vec32(cx, cy, cz));
+  }
+  return centers;
+}
+var GoalPlaceBlock = class _GoalPlaceBlock {
+  x;
+  y;
+  z;
+  range;
+  rangeSq;
+  LOS;
+  faces;
+  boundWorld;
+  constructor(a, b, c, d) {
+    let options;
+    if (typeof a === "number") {
+      this.x = Math.floor(a);
+      this.y = Math.floor(b);
+      this.z = Math.floor(c);
+      options = d ?? {};
+    } else {
+      this.x = a.x;
+      this.y = a.y;
+      this.z = a.z;
+      if (b !== void 0 && typeof b.getBlockState === "function") {
+        const world = b;
+        const explicit = c ?? {};
+        options = { ...explicit, world: explicit.world ?? world };
+      } else {
+        options = b ?? {};
+      }
+    }
+    const range = options.range ?? DEFAULT_RANGE;
+    if (!Number.isFinite(range) || range < 0) {
+      throw new Error(`Invalid GoalPlaceBlock range: ${String(range)}`);
+    }
+    this.range = range;
+    this.rangeSq = range * range;
+    this.LOS = options.LOS ?? true;
+    this.faces = faceDirections(options);
+    this.boundWorld = options.world ?? null;
+  }
+  getGoalPos() {
+    return new BlockPos(this.x, this.y, this.z);
+  }
+  withinRange(px, py, pz) {
+    const dx = px - this.x;
+    const dy = py - this.y;
+    const dz = pz - this.z;
+    if (dx * dx + dy * dy + dz * dz > this.rangeSq) {
+      return false;
+    }
+    return !(Math.abs(dx) + Math.abs(dy < 0 ? dy + 1 : dy) + Math.abs(dz) < 1);
+  }
+  isInGoal(x, y, z) {
+    const [px, py, pz] = resolvePosition(x, y, z);
+    if (this.boundWorld !== null) {
+      return this.isInGoalWithWorld(px, py, pz, this.boundWorld);
+    }
+    return this.withinRange(px, py, pz);
+  }
+  isInGoalWithWorld(x, y, z, world) {
+    if (!this.withinRange(x, y, z)) {
+      return false;
+    }
+    const head = new Vec32(x + 0.5, y + HEAD_HEIGHT, z + 0.5);
+    const reach = getGoalSettings().blockReachDistance.value;
+    for (const dir of this.faces) {
+      const ref = new BlockPos(this.x + dir.getStepX(), this.y + dir.getStepY(), this.z + dir.getStepZ());
+      const refState = world.getState(ref.x, ref.y, ref.z);
+      if (refState === null || refState.isAir()) {
+        continue;
+      }
+      const faceDir = dir.getOpposite();
+      const centers = shapeFaceCenters(refState, faceDir);
+      for (const localCenter of centers) {
+        const faceCenter = new Vec32(
+          ref.x + localCenter.x,
+          ref.y + localCenter.y,
+          ref.z + localCenter.z
+        );
+        const delta = faceCenter.minus(head);
+        const dist = delta.norm();
+        if (dist < 1e-6 || dist > reach) {
+          continue;
+        }
+        if (!this.LOS) {
+          return true;
+        }
+        const endpoint = head.plus(delta.scaled(reach / dist));
+        const hit = world.clip(head, endpoint, { block: "outline", fluid: "none" });
+        if (hit.getType() !== "BLOCK" /* BLOCK */) {
+          continue;
+        }
+        const blockHit = hit;
+        if (blockHit.getBlockPos().equals(ref) && blockHit.getDirection() === faceDir) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  heuristic(x, y, z) {
+    const [px, py, pz] = resolvePosition(x, y, z);
+    const xDiff = px - this.x;
+    const yDiff = py - this.y;
+    const zDiff = pz - this.z;
+    return GoalBlock.calculate(xDiff, yDiff < 0 ? yDiff + 1 : yDiff, zDiff);
+  }
+  heuristicAtGoal() {
+    return 0;
+  }
+  equals(o) {
+    if (this === o) {
+      return true;
+    }
+    if (!(o instanceof _GoalPlaceBlock) || o.constructor !== this.constructor) {
+      return false;
+    }
+    if (this.x !== o.x || this.y !== o.y || this.z !== o.z || this.range !== o.range || this.LOS !== o.LOS || this.faces.length !== o.faces.length) {
+      return false;
+    }
+    for (let i = 0; i < this.faces.length; i++) {
+      if (this.faces[i] !== o.faces[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+  toString() {
+    return `GoalPlaceBlock{x=${maybeCensor(this.x)},y=${maybeCensor(this.y)},z=${maybeCensor(this.z)},range=${this.range}}`;
+  }
+  toJSON() {
+    return {
+      type: "GoalPlaceBlock",
+      x: this.x,
+      y: this.y,
+      z: this.z,
+      range: this.range,
+      LOS: this.LOS,
+      faces: this.faces.map((face) => face.name)
+    };
+  }
+};
+registerGoalCodec("GoalPlaceBlock", (json) => {
+  const rawFaces = json.faces;
+  let faces;
+  if (rawFaces !== void 0) {
+    if (!Array.isArray(rawFaces) || rawFaces.some((face) => typeof face !== "string")) {
+      throw new Error("Invalid GoalPlaceBlock JSON: faces must be an array of direction names");
+    }
+    faces = rawFaces.map((name) => {
+      const direction = Direction.byName(name);
+      if (direction === null) {
+        throw new Error(`Invalid GoalPlaceBlock JSON: unknown face direction ${String(name)}`);
+      }
+      return direction;
+    });
+  }
+  const los = json.LOS;
+  if (los !== void 0 && typeof los !== "boolean") {
+    throw new Error("Invalid GoalPlaceBlock JSON: LOS must be a boolean");
+  }
+  const range = json.range === void 0 ? DEFAULT_RANGE : jsonNumber(json, "range");
+  return new GoalPlaceBlock(
+    new BlockPos(jsonNumber(json, "x"), jsonNumber(json, "y"), jsonNumber(json, "z")),
+    {
+      range,
+      ...los === void 0 ? {} : { LOS: los },
+      ...faces === void 0 ? {} : { faces }
+    }
+  );
 });
 
 // src/api/event/events/TickEvent.ts
@@ -21174,59 +21443,13 @@ var ToolSet = class _ToolSet {
 };
 
 // src/pathing/movement/MovementHelper.ts
-import { Vec3 as Vec36 } from "vec3";
+import { Vec3 as Vec37 } from "vec3";
 
 // src/utils/RotationUtils.ts
-import { Vec3 as Vec34 } from "vec3";
-
-// src/api/utils/HitResult.ts
-var BlockHitResult = class {
-  constructor(location, direction, blockPos, inside = false, miss = false) {
-    this.location = location;
-    this.direction = direction;
-    this.blockPos = blockPos;
-    this.inside = inside;
-    this.miss = miss;
-  }
-  location;
-  direction;
-  blockPos;
-  inside;
-  miss;
-  getType() {
-    return "BLOCK" /* BLOCK */;
-  }
-  getLocation() {
-    return this.location;
-  }
-  getDirection() {
-    return this.direction;
-  }
-  getBlockPos() {
-    return this.blockPos;
-  }
-  isInside() {
-    return this.inside;
-  }
-  isMiss() {
-    return this.miss;
-  }
-};
-var MissHitResult = class {
-  constructor(location) {
-    this.location = location;
-  }
-  location;
-  getType() {
-    return "MISS" /* MISS */;
-  }
-  getLocation() {
-    return this.location;
-  }
-};
+import { Vec3 as Vec35 } from "vec3";
 
 // src/utils/RayTraceUtils.ts
-import { Vec3 as Vec32 } from "vec3";
+import { Vec3 as Vec33 } from "vec3";
 function worldOfEntity(entity) {
   if (typeof entity.level === "function") return entity.level();
   if (typeof entity.getLevel === "function") return entity.getLevel();
@@ -21274,12 +21497,12 @@ var RayTraceUtils = class _RayTraceUtils {
     return world.clip(start, end, { block: "outline", fluid: "none" });
   }
   static inferSneakingEyePosition(entity) {
-    return new Vec32(entity.getX(), entity.getY() + entity.getEyeHeight("crouching"), entity.getZ());
+    return new Vec33(entity.getX(), entity.getY() + entity.getEyeHeight("crouching"), entity.getZ());
   }
 };
 
 // src/utils/VecUtils.ts
-import { Vec3 as Vec33 } from "vec3";
+import { Vec3 as Vec34 } from "vec3";
 function positionOf(entity) {
   const value = entity.position;
   return typeof value === "function" ? value.call(entity) : value;
@@ -21330,7 +21553,7 @@ var VecUtils = class _VecUtils {
     if (isBaseFireBlock(state)) {
       yDiff = 0;
     }
-    return new Vec33(
+    return new Vec34(
       pos.getX() + xDiff,
       pos.getY() + yDiff,
       pos.getZ() + zDiff
@@ -21345,7 +21568,7 @@ var VecUtils = class _VecUtils {
    * @see #calculateBlockCenter(WorldLike, BlockPos)
    */
   static getBlockPosCenter(pos) {
-    return new Vec33(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
+    return new Vec34(pos.getX() + 0.5, pos.getY() + 0.5, pos.getZ() + 0.5);
   }
   /**
    * Gets the distance from the specified position to the assumed center of the specified block position.
@@ -21417,17 +21640,17 @@ var RotationUtils = class _RotationUtils {
    * Offsets from the root block position to the center of each side.
    */
   static BLOCK_SIDE_MULTIPLIERS = [
-    new Vec34(0.5, 0, 0.5),
+    new Vec35(0.5, 0, 0.5),
     // Down
-    new Vec34(0.5, 1, 0.5),
+    new Vec35(0.5, 1, 0.5),
     // Up
-    new Vec34(0.5, 0.5, 0),
+    new Vec35(0.5, 0.5, 0),
     // North
-    new Vec34(0.5, 0.5, 1),
+    new Vec35(0.5, 0.5, 1),
     // South
-    new Vec34(0, 0.5, 0.5),
+    new Vec35(0, 0.5, 0.5),
     // West
-    new Vec34(1, 0.5, 0.5)
+    new Vec35(1, 0.5, 0.5)
     // East
   ];
   constructor() {
@@ -21441,8 +21664,8 @@ var RotationUtils = class _RotationUtils {
    */
   static calcRotationFromCoords(orig, dest) {
     return _RotationUtils.calcRotationFromVec3d(
-      new Vec34(orig.getX(), orig.getY(), orig.getZ()),
-      new Vec34(dest.getX(), dest.getY(), dest.getZ())
+      new Vec35(orig.getX(), orig.getY(), orig.getZ()),
+      new Vec35(dest.getX(), dest.getY(), dest.getZ())
     );
   }
   /**
@@ -21485,7 +21708,7 @@ var RotationUtils = class _RotationUtils {
     const flatX = Math.sin(-rotation.getYaw() * _RotationUtils.DEG_TO_RAD_F - Math.PI);
     const pitchBase = -Math.cos(-rotation.getPitch() * _RotationUtils.DEG_TO_RAD_F);
     const pitchHeight = Math.sin(-rotation.getPitch() * _RotationUtils.DEG_TO_RAD_F);
-    return new Vec34(flatX * pitchBase, pitchHeight, flatZ * pitchBase);
+    return new Vec35(flatX * pitchBase, pitchHeight, flatZ * pitchBase);
   }
   /** @deprecated use calcLookDirectionFromRotation */
   static calcVec3dFromRotation(rotation) {
@@ -21543,7 +21766,7 @@ var RotationUtils = class _RotationUtils {
       possibleRotation = _RotationUtils.reachableOffset(
         ctx,
         pos,
-        new Vec34(pos.getX() + xDiff, pos.getY() + yDiff, pos.getZ() + zDiff),
+        new Vec35(pos.getX() + xDiff, pos.getY() + yDiff, pos.getZ() + zDiff),
         blockReachDistance,
         wouldSneak
       );
@@ -21612,7 +21835,7 @@ var RotationUtils = class _RotationUtils {
 };
 
 // src/api/utils/AABB.ts
-import { Vec3 as Vec35 } from "vec3";
+import { Vec3 as Vec36 } from "vec3";
 var AABB = class _AABB {
   constructor(minX, minY, minZ, maxX, maxY, maxZ) {
     this.minX = minX;
@@ -21635,7 +21858,7 @@ var AABB = class _AABB {
     return x >= this.minX && x <= this.maxX && y >= this.minY && y <= this.maxY && z >= this.minZ && z <= this.maxZ;
   }
   getCenter() {
-    return new Vec35(
+    return new Vec36(
       (this.minX + this.maxX) / 2,
       (this.minY + this.maxY) / 2,
       (this.minZ + this.maxZ) / 2
@@ -22508,6 +22731,9 @@ var MovementHelper = class _MovementHelper {
       if (mult >= COST_INF) {
         return COST_INF;
       }
+      if (!context.canBreakAt(x, y, z, state)) {
+        return COST_INF;
+      }
       if (_MovementHelper.avoidBreaking(context, x, y, z, state)) {
         return COST_INF;
       }
@@ -22638,7 +22864,7 @@ var MovementHelper = class _MovementHelper {
         const faceZ = (placeAt.getZ() + against1.getZ() + 1) * 0.5;
         const place = RotationUtils.calcRotationFromVec3d(
           wouldSneak ? RayTraceUtils.inferSneakingEyePosition(ctx.player()) : ctx.playerHead(),
-          new Vec36(faceX, faceY, faceZ),
+          new Vec37(faceX, faceY, faceZ),
           ctx.playerRotations()
         );
         const actual = baritone2.getLookBehavior().getAimProcessor().peekRotation(place);
@@ -22845,7 +23071,7 @@ function arraysEqual(a, b) {
 }
 
 // src/behavior/InventoryBehavior.ts
-import { Vec3 as Vec37 } from "vec3";
+import { Vec3 as Vec38 } from "vec3";
 
 // src/utils/BlockPlacement.ts
 var EPS2 = 1e-7;
@@ -24971,8 +25197,8 @@ var InventoryBehavior = class extends Behavior {
     return true;
   }
   stationaryForInventoryMove() {
-    const host = this.baritone;
-    const pauser = typeof host.getInventoryPauserProcess === "function" ? host.getInventoryPauserProcess() : void 0;
+    const host2 = this.baritone;
+    const pauser = typeof host2.getInventoryPauserProcess === "function" ? host2.getInventoryPauserProcess() : void 0;
     return pauser !== void 0 ? pauser.stationaryForInventoryMove() : false;
   }
   firstValidThrowaway() {
@@ -25020,8 +25246,8 @@ var InventoryBehavior = class extends Behavior {
     return false;
   }
   selectThrowawayForLocation(select, x, y, z) {
-    const host = this.baritone;
-    const builder = typeof host.getBuilderProcess === "function" ? host.getBuilderProcess() : void 0;
+    const host2 = this.baritone;
+    const builder = typeof host2.getBuilderProcess === "function" ? host2.getBuilderProcess() : void 0;
     let maybe = null;
     if (builder !== void 0) {
       const existing = this.baritone.bsi?.get0(x, y, z) ?? BlockStateInterface.get(this.ctx, new BlockPos(x, y, z));
@@ -25031,7 +25257,7 @@ var InventoryBehavior = class extends Behavior {
     const placementContext = (stack) => {
       const pos = player.position();
       const hit = new BlockHitResult(
-        new Vec37(pos.x, pos.y, pos.z),
+        new Vec38(pos.x, pos.y, pos.z),
         Direction.UP,
         this.ctx.playerFeet(),
         false
@@ -25103,6 +25329,32 @@ var InventoryBehavior = class extends Behavior {
   }
 };
 
+// src/pathing/BreakGuard.ts
+var REGISTRY_KEY = /* @__PURE__ */ Symbol.for("baritone-mf.breakGuard");
+function host() {
+  return globalThis;
+}
+function registerBreakGuard(guard) {
+  if (guard === null) {
+    delete host()[REGISTRY_KEY];
+    return;
+  }
+  if (typeof guard !== "function") {
+    throw new Error("Break guard must be a function or null");
+  }
+  host()[REGISTRY_KEY] = guard;
+}
+function getRegisteredBreakGuard() {
+  const value = host()[REGISTRY_KEY];
+  if (value === void 0 || value === null) {
+    return null;
+  }
+  if (typeof value !== "function") {
+    throw new Error("Global break guard registry is not a function");
+  }
+  return value;
+}
+
 // src/pathing/movement/CalculationContext.ts
 var MINING_CACHE_BITS = 16;
 var MINING_CACHE_SIZE = 1 << MINING_CACHE_BITS;
@@ -25160,6 +25412,9 @@ var CalculationContext = class _CalculationContext {
   maxFallHeightNoWater;
   maxFallHeightBucket;
   waterWalkSpeed;
+  waterPathCost;
+  breakGuard;
+  breakGuardWorld;
   breakBlockAdditionalCost;
   backtrackCostFavoringCoefficient;
   jumpPenalty;
@@ -25227,6 +25482,12 @@ var CalculationContext = class _CalculationContext {
       waterSpeed = Math.min(waterSpeed, SWIM_ONE_BLOCK_COST);
     }
     this.waterWalkSpeed = waterSpeed;
+    this.waterPathCost = settings.waterPathCost.value;
+    this.breakGuard = baritone2.getBreakGuard?.() ?? getRegisteredBreakGuard();
+    this.breakGuardWorld = {
+      getBlockState: (x, y, z) => world.getState(x, y, z),
+      isLoaded: (x, z) => world.isLoaded(x, z)
+    };
     this.breakBlockAdditionalCost = settings.blockBreakAdditionalPenalty.value;
     this.backtrackCostFavoringCoefficient = settings.backtrackCostFavoringCoefficient.value;
     this.jumpPenalty = settings.jumpPenalty.value;
@@ -25326,6 +25587,34 @@ var CalculationContext = class _CalculationContext {
   }
   placeBucketCost() {
     return this.placeBlockCost;
+  }
+  /** Extra cost for a movement entering, staying in, or leaving a water block. */
+  waterPathPenalty(x, y, z, destX, destY, destZ) {
+    if (!(this.waterPathCost > 0)) {
+      return 0;
+    }
+    if (!MovementHelper.isWater(this.get(x, y, z)) && !MovementHelper.isWater(this.get(destX, destY, destZ))) {
+      return 0;
+    }
+    return Math.min(this.waterPathCost, COST_INF / 2);
+  }
+  /** Whether the configured break guard allows breaking the given block in this context's world. */
+  canBreakAt(x, y, z, state) {
+    const guard = this.breakGuard;
+    if (guard === null) {
+      return true;
+    }
+    const pos = new BlockPos(x, y, z);
+    try {
+      return guard(pos, {
+        name: state.getBlock().name,
+        stateId: state.stateId,
+        state
+      }, this.breakGuardWorld) !== false;
+    } catch (error) {
+      console.error("Break guard threw; treating block at " + pos.toString() + " as protected: " + String(error));
+      return false;
+    }
   }
   isPossiblyProtected(_x, _y, _z) {
     return false;
@@ -25738,10 +26027,11 @@ var MovementDownward = class _MovementDownward extends Movement {
     }
     const down = context.get(x, y - 1, z);
     const downBlock = down.getBlock();
+    const waterPenalty = context.waterPathPenalty(x, y, z, x, y - 1, z);
     if (downBlock.name === "ladder" || downBlock.name === "vine") {
-      return LADDER_DOWN_ONE_COST;
+      return LADDER_DOWN_ONE_COST + waterPenalty;
     } else {
-      return FALL_N_BLOCKS_COST[1] + MovementHelper.getMiningDurationTicks(context, x, y - 1, z, down, false);
+      return FALL_N_BLOCKS_COST[1] + MovementHelper.getMiningDurationTicks(context, x, y - 1, z, down, false) + waterPenalty;
     }
   }
   updateState(state) {
@@ -25794,11 +26084,12 @@ var MovementPillar = class _MovementPillar extends Movement {
     if (MovementHelper.isFenceGate(toBreakBlock)) {
       return COST_INF;
     }
+    const waterPenalty = context.waterPathPenalty(x, y, z, x, y + 1, z);
     let srcUp = null;
     if (MovementHelper.isWater(toBreak) && MovementHelper.isWater(fromState)) {
       srcUp = context.get(x, y + 1, z);
       if (MovementHelper.isWater(srcUp)) {
-        return LADDER_UP_ONE_COST;
+        return LADDER_UP_ONE_COST + waterPenalty;
       }
     }
     let placeCost = 0;
@@ -25837,9 +26128,9 @@ var MovementPillar = class _MovementPillar extends Movement {
       }
     }
     if (ladder) {
-      return LADDER_UP_ONE_COST + hardness * 5;
+      return LADDER_UP_ONE_COST + hardness * 5 + waterPenalty;
     } else {
-      return JUMP_ONE_BLOCK_COST + placeCost + context.jumpPenalty + hardness;
+      return JUMP_ONE_BLOCK_COST + placeCost + context.jumpPenalty + hardness + waterPenalty;
     }
   }
   updateState(state) {
@@ -25939,7 +26230,7 @@ var MovementPillar = class _MovementPillar extends Movement {
 };
 
 // src/pathing/movement/movements/MovementTraverse.ts
-import { Vec3 as Vec38 } from "vec3";
+import { Vec3 as Vec39 } from "vec3";
 var MovementTraverse = class _MovementTraverse extends Movement {
   /**
    * Did we have to place a bridge block or was it always there
@@ -25959,6 +26250,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
     return validPositionSet(this.src, this.dest);
   }
   static cost(context, x, y, z, destX, destZ) {
+    const waterPenalty = context.waterPathPenalty(x, y, z, destX, y, destZ);
     const pb0 = context.get(destX, y + 1, destZ);
     const pb1 = context.get(destX, y, destZ);
     const destOn = context.get(destX, y - 1, destZ);
@@ -25998,13 +26290,13 @@ var MovementTraverse = class _MovementTraverse extends Movement {
         if (!water && !sneaking && context.canSprint) {
           WC *= SPRINT_MULTIPLIER;
         }
-        return WC;
+        return WC + waterPenalty;
       }
       if (MovementHelper.isClimbable(srcDownBlock)) {
         hardness1 *= 5;
         hardness2 *= 5;
       }
-      return WC + hardness1 + hardness2;
+      return WC + hardness1 + hardness2 + waterPenalty;
     } else {
       if (MovementHelper.isClimbable(srcDownBlock)) {
         return COST_INF;
@@ -26033,7 +26325,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
             continue;
           }
           if (MovementHelper.canPlaceAgainst(context, againstX, againstY, againstZ)) {
-            return WC + placeCost + hardness1 + hardness2;
+            return WC + placeCost + hardness1 + hardness2 + waterPenalty;
           }
         }
         if (srcDownBlock.name === "soul_sand" || MovementHelper.isSlab(srcDownBlock) && srcDown.getValue("type") !== "double") {
@@ -26047,7 +26339,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
           return COST_INF;
         }
         WC = WC * (SNEAK_ONE_BLOCK_COST / WALK_ONE_BLOCK_COST);
-        return WC + placeCost + hardness1 + hardness2;
+        return WC + placeCost + hardness1 + hardness2 + waterPenalty;
       }
       return COST_INF;
     }
@@ -26202,7 +26494,7 @@ var MovementTraverse = class _MovementTraverse extends Movement {
         const goalLook = this.src.below();
         const backToFace = RotationUtils.calcRotationFromVec3d(
           this.ctx.playerHead(),
-          new Vec38(faceX, faceY, faceZ),
+          new Vec39(faceX, faceY, faceZ),
           this.ctx.playerRotations()
         );
         const pitch = backToFace.getPitch();
@@ -26335,6 +26627,7 @@ var MovementAscend = class _MovementAscend extends Movement {
       return COST_INF;
     }
     totalCost += MovementHelper.getMiningDurationTicks(context, destX, y + 2, destZ, true);
+    totalCost += context.waterPathPenalty(x, y, z, destX, y + 1, destZ);
     return totalCost;
   }
   updateState(state) {
@@ -26410,7 +26703,7 @@ var MovementAscend = class _MovementAscend extends Movement {
 };
 
 // src/pathing/movement/movements/MovementDescend.ts
-import { Vec3 as Vec39 } from "vec3";
+import { Vec3 as Vec310 } from "vec3";
 var MovementDescend = class _MovementDescend extends Movement {
   numTicks = 0;
   forceSafeModeFlag = false;
@@ -26477,7 +26770,7 @@ var MovementDescend = class _MovementDescend extends Movement {
     res.x = destX;
     res.y = y - 1;
     res.z = destZ;
-    res.cost = totalCost;
+    res.cost = totalCost + context.waterPathPenalty(x, y, z, destX, y - 1, destZ);
   }
   static dynamicFallCost(context, x, y, z, destX, destZ, frontBreak, below, res) {
     if (frontBreak !== 0 && MovementHelper.isFallingBlock(context.get(destX, y + 2, destZ).getBlock())) {
@@ -26498,6 +26791,9 @@ var MovementDescend = class _MovementDescend extends Movement {
       const unprotectedFallHeight = fallHeight - (y - effectiveStartHeight);
       const tentativeCost = WALK_OFF_BLOCK_COST + FALL_N_BLOCKS_COST[unprotectedFallHeight] + frontBreak + costSoFar;
       if (reachedMinimum && MovementHelper.isWater(ontoBlock) && !MovementHelper.isWaterloggedSolidTop(ontoBlock)) {
+        if (unprotectedFallHeight > context.maxFallHeightNoWater + 1) {
+          return false;
+        }
         if (!MovementHelper.canWalkThrough(context, destX, newY, destZ, ontoBlock)) {
           return false;
         }
@@ -26513,14 +26809,14 @@ var MovementDescend = class _MovementDescend extends Movement {
         res.x = destX;
         res.y = newY;
         res.z = destZ;
-        res.cost = tentativeCost;
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY, destZ);
         return false;
       }
       if (reachedMinimum && context.allowFallIntoLava && MovementHelper.isLava(ontoBlock)) {
         res.x = destX;
         res.y = newY;
         res.z = destZ;
-        res.cost = tentativeCost;
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY, destZ);
         return false;
       }
       if (unprotectedFallHeight <= 11 && MovementHelper.isClimbable(ontoBlock.getBlock())) {
@@ -26542,7 +26838,7 @@ var MovementDescend = class _MovementDescend extends Movement {
         res.x = destX;
         res.y = newY + 1;
         res.z = destZ;
-        res.cost = tentativeCost;
+        res.cost = tentativeCost + context.waterPathPenalty(x, y, z, destX, newY + 1, destZ);
         return false;
       }
       if (reachedMinimum && context.hasWaterBucket && unprotectedFallHeight <= context.maxFallHeightBucket + 1) {
@@ -26552,7 +26848,7 @@ var MovementDescend = class _MovementDescend extends Movement {
         res.x = destX;
         res.y = newY + 1;
         res.z = destZ;
-        res.cost = tentativeCost + context.placeBucketCost();
+        res.cost = tentativeCost + context.placeBucketCost() + context.waterPathPenalty(x, y, z, destX, newY + 1, destZ);
         return true;
       } else {
         return false;
@@ -26582,7 +26878,7 @@ var MovementDescend = class _MovementDescend extends Movement {
       state.setTarget(new MovementTarget(
         RotationUtils.calcRotationFromVec3d(
           this.ctx.playerHead(),
-          new Vec39(destX, this.dest.getY(), destZ),
+          new Vec310(destX, this.dest.getY(), destZ),
           this.ctx.playerRotations()
         ).withPitch(this.ctx.playerRotations().getPitch()),
         false
@@ -26652,6 +26948,9 @@ var MovementFall = class _MovementFall extends Movement {
     return validPositionSet(...positions);
   }
   willPlaceBucket() {
+    if (!this.baritone.settings().allowWaterBucketFall.value) {
+      return false;
+    }
     const context = new CalculationContext(this.baritone);
     const result = new MutableMoveResult();
     return MovementDescend.dynamicFallCost(
@@ -26666,6 +26965,23 @@ var MovementFall = class _MovementFall extends Movement {
       result
     );
   }
+  /** Whether this dry landing is valid under the current settings without using a bucket. */
+  canLandWithoutBucket() {
+    const context = new CalculationContext(this.baritone);
+    const result = new MutableMoveResult();
+    const bucket = MovementDescend.dynamicFallCost(
+      context,
+      this.src.x,
+      this.src.y,
+      this.src.z,
+      this.dest.x,
+      this.dest.z,
+      0,
+      context.get(this.dest.x, this.src.y - 2, this.dest.z),
+      result
+    );
+    return !bucket && result.cost < COST_INF && result.x === this.dest.x && result.y === this.dest.y && result.z === this.dest.z;
+  }
   updateState(state) {
     super.updateState(state);
     if (state.getStatus() !== MovementStatus.RUNNING) {
@@ -26679,21 +26995,26 @@ var MovementFall = class _MovementFall extends Movement {
     );
     let targetRotation = null;
     const destState = this.ctx.world().getBlockState(this.dest);
-    const destBlock = destState.getBlock();
     if (this.ctx.world().getBlockState(this.dest.below()).getBlock().name === "magma_block" && !MovementHelper.hasFrostWalker(this.ctx) && MovementHelper.steppingOnBlocks(this.ctx).every((block) => MovementHelper.canWalkThrough(this.ctx, block))) {
       state.setInput("SNEAK" /* SNEAK */, true);
     }
     const isWater2 = MovementHelper.isWater(destState);
-    if (!isWater2 && this.willPlaceBucket() && !playerFeet.equals(this.dest)) {
-      const bucketSlot = findSlotMatchingItem(this.ctx.player(), "water_bucket");
-      if (!isHotbarSlot(bucketSlot) || worldIsUltraWarm(this.ctx)) {
+    if (!isWater2 && !playerFeet.equals(this.dest)) {
+      const needsBucket = this.willPlaceBucket();
+      if (!needsBucket && !this.canLandWithoutBucket()) {
         return state.setStatus(MovementStatus.UNREACHABLE);
       }
-      if (this.ctx.player().position().y - this.dest.getY() < this.ctx.playerController().getBlockReachDistance() && !this.ctx.player().onGround()) {
-        this.ctx.player().getInventory().selected = bucketSlot;
-        targetRotation = new Rotation(toDest.getYaw(), 90);
-        if (this.ctx.isLookingAt(this.dest) || this.ctx.isLookingAt(this.dest.below())) {
-          state.setInput("CLICK_RIGHT" /* CLICK_RIGHT */, true);
+      if (needsBucket) {
+        const bucketSlot = findSlotMatchingItem(this.ctx.player(), "water_bucket");
+        if (!isHotbarSlot(bucketSlot) || worldIsUltraWarm(this.ctx)) {
+          return state.setStatus(MovementStatus.UNREACHABLE);
+        }
+        if (this.ctx.player().position().y - this.dest.getY() < this.ctx.playerController().getBlockReachDistance() && !this.ctx.player().onGround()) {
+          this.ctx.player().getInventory().selected = bucketSlot;
+          targetRotation = new Rotation(toDest.getYaw(), 90);
+          if (this.ctx.isLookingAt(this.dest) || this.ctx.isLookingAt(this.dest.below())) {
+            state.setInput("CLICK_RIGHT" /* CLICK_RIGHT */, true);
+          }
         }
       }
     }
@@ -26932,7 +27253,7 @@ var MovementDiagonal = class _MovementDiagonal extends Movement {
       if (!(ATop && AMid && ALow) && !(BTop && BMid && BLow) || MovementHelper.avoidWalkingInto(pb0, settings) || MovementHelper.avoidWalkingInto(pb2, settings) || MovementHelper.avoidWalkingInto(pb1Ascend, settings) || MovementHelper.avoidWalkingInto(pb3Ascend, settings) || ATop && AMid && MovementHelper.canWalkOn(context, x, y, destZ, pb0) || BTop && BMid && MovementHelper.canWalkOn(context, destX, y, z, pb2) || !ATop && AMid && ALow || !BTop && BMid && BLow) {
         return;
       }
-      res.cost = multiplier * SQRT_22 + JUMP_ONE_BLOCK_COST + context.jumpPenalty;
+      res.cost = multiplier * SQRT_22 + JUMP_ONE_BLOCK_COST + context.jumpPenalty + context.waterPathPenalty(x, y, z, destX, y + 1, destZ);
       res.x = destX;
       res.z = destZ;
       res.y = y + 1;
@@ -26980,6 +27301,7 @@ var MovementDiagonal = class _MovementDiagonal extends Movement {
     }
     res.x = destX;
     res.z = destZ;
+    res.cost += context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
   }
   updateState(state) {
     super.updateState(state);
@@ -27192,7 +27514,7 @@ var MovementParkour = class _MovementParkour extends Movement {
           res.x = destX;
           res.y = y + 1;
           res.z = destZ;
-          res.cost = i * SPRINT_ONE_BLOCK_COST + context.jumpPenalty;
+          res.cost = i * SPRINT_ONE_BLOCK_COST + context.jumpPenalty + context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
           return;
         }
         break;
@@ -27203,7 +27525,7 @@ var MovementParkour = class _MovementParkour extends Movement {
           res.x = destX;
           res.y = y;
           res.z = destZ;
-          res.cost = _MovementParkour.costFromJumpDistance(i) + context.jumpPenalty;
+          res.cost = _MovementParkour.costFromJumpDistance(i) + context.jumpPenalty + context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
           return;
         }
         break;
@@ -27242,7 +27564,7 @@ var MovementParkour = class _MovementParkour extends Movement {
           res.x = destX;
           res.y = y;
           res.z = destZ;
-          res.cost = _MovementParkour.costFromJumpDistance(i) + placeCost + context.jumpPenalty;
+          res.cost = _MovementParkour.costFromJumpDistance(i) + placeCost + context.jumpPenalty + context.waterPathPenalty(x, y, z, res.x, res.y, res.z);
           return;
         }
       }
@@ -27564,10 +27886,10 @@ var Moves = class _Moves {
 };
 
 // src/pathing/path/PathExecutor.ts
-import { Vec3 as Vec311 } from "vec3";
+import { Vec3 as Vec312 } from "vec3";
 
 // src/pathing/path/SprintJump.ts
-import { Vec3 as Vec310 } from "vec3";
+import { Vec3 as Vec311 } from "vec3";
 
 // src/api/utils/Attributes.ts
 var Attributes = {
@@ -27706,7 +28028,7 @@ var SprintJump = class _SprintJump {
     jump.ux = dir.getX() / spacing;
     jump.uz = dir.getZ() / spacing;
     const playerPos = player.position();
-    const pos = new Vec310(playerPos.x - jump.originX, playerPos.y, playerPos.z - jump.originZ);
+    const pos = new Vec311(playerPos.x - jump.originX, playerPos.y, playerPos.z - jump.originZ);
     const vel = player.getDeltaMovement();
     if (n < 3 || Math.abs(jump.across(pos)) > 0.2 || Math.abs(jump.across(vel)) > 0.08) {
       return null;
@@ -27867,7 +28189,7 @@ var SprintJump = class _SprintJump {
    */
   steer(ctx) {
     const playerPos = ctx.player().position();
-    const pos = new Vec310(playerPos.x - this.originX, playerPos.y, playerPos.z - this.originZ);
+    const pos = new Vec311(playerPos.x - this.originX, playerPos.y, playerPos.z - this.originZ);
     const vel = ctx.player().getDeltaMovement();
     let throttle = 1;
     let accel = _SprintJump.JUMP_BOOST + this.groundAccel;
@@ -27931,6 +28253,10 @@ var CutoffPath = class extends IPath {
 
 // src/utils/pathing/PathBase.ts
 var PathBase = class extends IPath {
+  /** World view for world-aware goal checks when this path has one. */
+  goalWorld() {
+    return null;
+  }
   cutoffAtLoadedChunks(bsi0) {
     const settings = this.settings();
     if (settings === null || !settings.cutoffAtLoadBoundary.value) {
@@ -27955,7 +28281,7 @@ var PathBase = class extends IPath {
     if (this.length() < min) {
       return this;
     }
-    if (destination === null || destination.isInGoal(this.getDest().x, this.getDest().y, this.getDest().z)) {
+    if (destination === null || goalIsInGoal(destination, this.getDest().x, this.getDest().y, this.getDest().z, this.goalWorld())) {
       return this;
     }
     const factor = settings.pathCutoffFactor.value;
@@ -28611,7 +28937,7 @@ var PathExecutor = class _PathExecutor {
     }
     const len = i - this.pathPosition - 0.4;
     return [
-      new Vec311(
+      new Vec312(
         flatDir.getX() * len + movement.getDest().x + 0.5,
         movement.getDest().y,
         flatDir.getZ() * len + movement.getDest().z + 0.5
@@ -28825,6 +29151,38 @@ function toPlain(value) {
   }
   return value;
 }
+function fromPlain(raw) {
+  if (raw !== null && typeof raw === "object" && !Array.isArray(raw) && "__type" in raw) {
+    const tagged = raw;
+    switch (tagged.__type) {
+      case "Color":
+        return new Color(tagged.r, tagged.g, tagged.b);
+      case "Vec3i":
+        return new Vec3i(tagged.x, tagged.y, tagged.z);
+      case "Map": {
+        const map = /* @__PURE__ */ new Map();
+        for (const [k, v] of tagged.entries) {
+          map.set(k, v);
+        }
+        return map;
+      }
+    }
+  }
+  return raw;
+}
+function applySettingsSnapshot(settings, snapshot) {
+  const byName = /* @__PURE__ */ new Map();
+  for (const setting of settings.allSettings) {
+    byName.set(setting.getName(), setting);
+  }
+  for (const [name, raw] of Object.entries(snapshot)) {
+    const setting = byName.get(name);
+    if (setting === void 0) {
+      continue;
+    }
+    setting.value = fromPlain(raw);
+  }
+}
 
 // src/worker/contextSnapshot.ts
 var EQUIPMENT_SLOTS2 = ["head", "chest", "legs", "feet", "mainhand", "offhand"];
@@ -28924,8 +29282,8 @@ function buildCalculationContextSnapshot(baritone2, worldBorder, customContext) 
   }
   return snapshot;
 }
-function buildAvoidanceSnapshot(baritone2) {
-  const settings = baritone2.settings();
+function buildAvoidanceSnapshot(baritone2, settingsOverride) {
+  const settings = settingsOverride ?? baritone2.settings();
   if (!settings.avoidance.value) {
     return { spawners: [], entities: [] };
   }
@@ -29151,6 +29509,9 @@ var RemotePath = class extends PathBase {
   settings() {
     return this.context.settings;
   }
+  goalWorld() {
+    return this.context.world;
+  }
   movements() {
     return this.movementsList;
   }
@@ -29232,6 +29593,9 @@ var PathingBehavior = class extends Behavior {
   pausedThisTick = false;
   cancelRequested = false;
   calcFailedLastTickValue = false;
+  calcTimedOutLastTickValue = false;
+  pendingCalcTimeout = false;
+  lastCalcFailureReasonValue = null;
   inProgress = null;
   expectedSegmentStart = null;
   toDispatch = [];
@@ -29259,8 +29623,8 @@ var PathingBehavior = class extends Behavior {
     if (this.injectedWorker !== null) {
       return this.injectedWorker;
     }
-    const host = this.baritone;
-    const worker = host.pathWorker;
+    const host2 = this.baritone;
+    const worker = host2.pathWorker;
     if (worker === null || worker === void 0) {
       throw new Error("No path worker available (world not initialized yet)");
     }
@@ -29272,6 +29636,8 @@ var PathingBehavior = class extends Behavior {
   dispatchEvents() {
     const curr = this.toDispatch.splice(0, this.toDispatch.length);
     this.calcFailedLastTickValue = curr.includes("CALC_FAILED" /* CALC_FAILED */);
+    this.calcTimedOutLastTickValue = this.pendingCalcTimeout;
+    this.pendingCalcTimeout = false;
     for (const event of curr) {
       this.baritone.getGameEventHandler().onPathEvent?.(event);
     }
@@ -29334,7 +29700,7 @@ var PathingBehavior = class extends Behavior {
     if (this.current.failed() || this.current.finished()) {
       this.current = null;
       const feet = this.ctx.playerFeet();
-      if (this.goal === null || this.goal.isInGoal(feet.x, feet.y, feet.z)) {
+      if (this.goal === null || goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world())) {
         this.baritone.logDebug("All done. At " + String(this.goal));
         this.queuePathEvent("AT_GOAL" /* AT_GOAL */);
         this.next = null;
@@ -29386,7 +29752,7 @@ var PathingBehavior = class extends Behavior {
     }
     const current = this.current;
     const dest = current.getPath().getDest();
-    if (this.goal === null || this.goal.isInGoal(dest.x, dest.y, dest.z)) {
+    if (this.goal === null || goalIsInGoal(this.goal, dest.x, dest.y, dest.z, this.ctx.world())) {
       return;
     }
     const ticksRemaining = this.ticksRemainingInSegment(false);
@@ -29410,7 +29776,7 @@ var PathingBehavior = class extends Behavior {
       return false;
     }
     const feet = this.ctx.playerFeet();
-    if (this.goal.isInGoal(feet.x, feet.y, feet.z)) {
+    if (goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world())) {
       return false;
     }
     if (this.current !== null) {
@@ -29482,6 +29848,17 @@ var PathingBehavior = class extends Behavior {
   calcFailedLastTick() {
     return this.calcFailedLastTickValue;
   }
+  /**
+   * Why the last failed search stopped: 'exhausted' (proven no path) or 'timeout' (search
+   * deadline; non-terminal and retryable). Null after a successful search or before any failure.
+   */
+  getLastCalcFailureReason() {
+    return this.lastCalcFailureReasonValue;
+  }
+  /** True after a search timed out, until the next tick's event dispatch consumes it. */
+  calcTimedOutLastTick() {
+    return this.calcTimedOutLastTickValue || this.pendingCalcTimeout;
+  }
   softCancelIfSafe() {
     this.inProgress?.cancel();
     if (!this.isSafeToCancel()) {
@@ -29502,6 +29879,24 @@ var PathingBehavior = class extends Behavior {
       this.baritone.getInputOverrideHandler().getBlockBreakHelper?.().stopBreakingBlock();
     }
   }
+  /**
+   * Executor-side break guard rejected the block currently being mined. Stop the active
+   * movement (failed executor makes tickPath start a fresh search) without emitting CANCELED or
+   * dropping the goal process. When no executor is active, only stop the forced dig input.
+   */
+  cancelForBreakGuard() {
+    if (this.current !== null) {
+      this.current.cancel();
+      this.inProgress?.cancel();
+      this.inProgress = null;
+      return;
+    }
+    this.inProgress?.cancel();
+    this.inProgress = null;
+    this.baritone.getInputOverrideHandler().setInputForceState("CLICK_LEFT" /* CLICK_LEFT */, false);
+    this.baritone.getInputOverrideHandler().clearAllKeys();
+    this.baritone.getInputOverrideHandler().getBlockBreakHelper?.().stopBreakingBlock();
+  }
   forceCancel() {
     this.cancelEverything();
     this.secretInternalSegmentCancel();
@@ -29516,7 +29911,7 @@ var PathingBehavior = class extends Behavior {
       if (this.goal === null || this.startPosition === null) {
         return null;
       }
-      if (this.goal.isInGoal(currentPos.x, currentPos.y, currentPos.z)) {
+      if (goalIsInGoal(this.goal, currentPos.x, currentPos.y, currentPos.z, this.ctx.world())) {
         this.resetEstimatedTicksToGoal();
         return 0;
       }
@@ -29612,13 +30007,13 @@ var PathingBehavior = class extends Behavior {
     }
     const previousPath = this.current === null ? null : this.current.getPath().positions().map((p) => ({ x: p.x, y: p.y, z: p.z }));
     const worldBorder = this.ctx.world().getWorldBorder?.() ?? VANILLA_DEFAULT_WORLD_BORDER;
-    const borderSnapshot = {
+    const borderSnapshot2 = {
       minX: worldBorder.getMinX(),
       maxX: worldBorder.getMaxX(),
       minZ: worldBorder.getMinZ(),
       maxZ: worldBorder.getMaxZ()
     };
-    const snapshot = buildCalculationContextSnapshot(this.baritone, borderSnapshot, context);
+    const snapshot = buildCalculationContextSnapshot(this.baritone, borderSnapshot2, context);
     const avoidance = buildAvoidanceSnapshot(this.baritone);
     const worker = this.resolveWorker();
     const search = new WorkerSearch(worker, transformed, new BetterBlockPos(start));
@@ -29684,6 +30079,7 @@ var PathingBehavior = class extends Behavior {
     withGoalSettings(this.baritone.settings(), () => {
       let executor = null;
       let resultType;
+      let failureReason = null;
       try {
         if (outcome.status === "success") {
           if (outcome.positions === null || outcome.steps === null) {
@@ -29691,10 +30087,11 @@ var PathingBehavior = class extends Behavior {
           }
           const path = new RemotePath(outcome.positions, outcome.steps, search.getGoal(), outcome.numNodesConsidered, context);
           const dest = path.getDest();
-          resultType = search.getGoal().isInGoal(dest.x, dest.y, dest.z) ? "SUCCESS_TO_GOAL" /* SUCCESS_TO_GOAL */ : "SUCCESS_SEGMENT" /* SUCCESS_SEGMENT */;
+          resultType = goalIsInGoal(search.getGoal(), dest.x, dest.y, dest.z, context.world) ? "SUCCESS_TO_GOAL" /* SUCCESS_TO_GOAL */ : "SUCCESS_SEGMENT" /* SUCCESS_SEGMENT */;
           executor = new PathExecutor(this, path);
         } else if (outcome.status === "failure") {
           resultType = "FAILURE" /* FAILURE */;
+          failureReason = outcome.failureReason ?? "exhausted";
         } else if (outcome.status === "cancelled") {
           resultType = "CANCELLATION" /* CANCELLATION */;
         } else {
@@ -29714,12 +30111,19 @@ var PathingBehavior = class extends Behavior {
           if (positionsContain(executor.getPath().positions(), this.expectedSegmentStart)) {
             this.queuePathEvent("CALC_FINISHED_NOW_EXECUTING" /* CALC_FINISHED_NOW_EXECUTING */);
             this.current = executor;
+            this.lastCalcFailureReasonValue = null;
             this.resetEstimatedTicksToGoal(start);
           } else {
             this.baritone.logDebug("Warning: discarding orphan path segment with incorrect start");
           }
         } else if (resultType !== "CANCELLATION" /* CANCELLATION */ && resultType !== "EXCEPTION" /* EXCEPTION */) {
-          this.queuePathEvent("CALC_FAILED" /* CALC_FAILED */);
+          const reason = failureReason ?? "exhausted";
+          this.lastCalcFailureReasonValue = reason;
+          if (reason === "timeout") {
+            this.pendingCalcTimeout = true;
+          } else {
+            this.queuePathEvent("CALC_FAILED" /* CALC_FAILED */);
+          }
         }
       } else {
         if (this.next === null) {
@@ -29730,7 +30134,7 @@ var PathingBehavior = class extends Behavior {
             } else {
               this.baritone.logDebug("Warning: discarding orphan next segment with incorrect start");
             }
-          } else {
+          } else if (failureReason !== "timeout") {
             this.queuePathEvent("NEXT_CALC_FAILED" /* NEXT_CALC_FAILED */);
           }
         } else {
@@ -29739,7 +30143,7 @@ var PathingBehavior = class extends Behavior {
       }
       if (talkAboutIt && this.current !== null) {
         const dest = this.current.getPath().getDest();
-        if (goal.isInGoal(dest.x, dest.y, dest.z)) {
+        if (goalIsInGoal(goal, dest.x, dest.y, dest.z, context.world)) {
           this.baritone.logDebug(
             "Finished finding a path from " + start.toString() + " to " + goal.toString() + ". " + this.current.getPath().getNumNodesConsidered() + " nodes considered"
           );
@@ -29924,11 +30328,59 @@ var BlockBreakHelper = class _BlockBreakHelper {
   static BASE_BREAK_DELAY = 1;
   ctx;
   settings;
+  hooks;
   wasHitting = false;
   breakDelayTimer = 0;
-  constructor(ctx, settings) {
+  constructor(ctx, settings, hooks = {}) {
     this.ctx = ctx;
     this.settings = settings;
+    this.hooks = hooks;
+  }
+  resolveGuard() {
+    if (this.hooks.getGuard !== void 0) {
+      return this.hooks.getGuard();
+    }
+    return getRegisteredBreakGuard();
+  }
+  guardWorld() {
+    const world = this.ctx.world();
+    return {
+      getBlockState: (x, y, z) => world.getState(x, y, z),
+      isLoaded: (x, z) => world.isLoaded(x, z)
+    };
+  }
+  /**
+   * Re-evaluates the guard against the live world immediately before a dig action. A guard error
+   * fails closed (the block is treated as protected).
+   */
+  canDigAt(pos) {
+    const guard = this.resolveGuard();
+    if (guard === null) {
+      return true;
+    }
+    try {
+      const state = this.ctx.world().getState(pos.x, pos.y, pos.z);
+      if (state === null) {
+        return false;
+      }
+      return guard(pos, {
+        name: state.getBlock().name,
+        stateId: state.stateId,
+        state
+      }, this.guardWorld()) !== false;
+    } catch (error) {
+      console.error("Break guard threw during dig; treating block at " + pos.toString() + " as protected: " + String(error));
+      return false;
+    }
+  }
+  denyBreak(pos) {
+    this.wasHitting = false;
+    if (this.ctx.player() !== null) {
+      const controller = this.ctx.playerController();
+      controller.setHittingBlock(false);
+      controller.resetBlockRemoving();
+    }
+    this.hooks.onGuardDenied?.(pos);
   }
   stopBreakingBlock() {
     if (this.ctx.player() !== null && this.wasHitting) {
@@ -29947,13 +30399,18 @@ var BlockBreakHelper = class _BlockBreakHelper {
     if (isLeftClick && isBlockTrace) {
       const controller = this.ctx.playerController();
       const blockTrace = trace;
+      const targetPos = blockTrace.getBlockPos();
+      if (!this.canDigAt(targetPos)) {
+        this.denyBreak(targetPos);
+        return;
+      }
       controller.setHittingBlock(this.wasHitting);
       if (controller.hasBrokenBlock()) {
         controller.syncHeldItem();
-        controller.clickBlock(blockTrace.getBlockPos(), blockTrace.getDirection());
+        controller.clickBlock(targetPos, blockTrace.getDirection());
         this.ctx.player().swing();
       } else {
-        if (controller.onPlayerDamageBlock(blockTrace.getBlockPos(), blockTrace.getDirection())) {
+        if (controller.onPlayerDamageBlock(targetPos, blockTrace.getDirection())) {
           this.ctx.player().swing();
         }
         if (controller.hasBrokenBlock()) {
@@ -30073,8 +30530,16 @@ var InputOverrideHandler = class extends AbstractGameEventListener {
     this.baritone = baritone2;
     this.explicitBot = bot ?? null;
     this.ctx = baritone2.getPlayerContext();
-    this.blockBreakHelper = new BlockBreakHelper(this.ctx, baritone2.settings());
+    this.blockBreakHelper = new BlockBreakHelper(this.ctx, baritone2.settings(), {
+      getGuard: () => this.baritone.getBreakGuard?.() ?? getRegisteredBreakGuard(),
+      onGuardDenied: (pos) => this.handleGuardDenied(pos)
+    });
     this.blockPlaceHelper = new BlockPlaceHelper(this.ctx, baritone2.settings());
+  }
+  handleGuardDenied(pos) {
+    this.baritone.logDebug?.("Break guard denied breaking " + pos.toString() + "; stopping and replanning");
+    this.setInputForceState("CLICK_LEFT" /* CLICK_LEFT */, false);
+    this.baritone.getPathingBehavior().cancelForBreakGuard?.();
   }
   /** Late-bind the mineflayer bot (tickDriver calls this during wiring). */
   setBot(bot) {
@@ -30321,11 +30786,18 @@ var PathingControlManager = class {
       default:
     }
   }
+  goalWorld() {
+    const host2 = this.baritone;
+    if (typeof host2.getPlayerContext !== "function") {
+      return null;
+    }
+    return host2.getPlayerContext().world();
+  }
   forceRevalidate(newGoal) {
     const current = this.behavior.getCurrent();
     if (current !== null) {
       const dest = current.getPath().getDest();
-      if (newGoal.isInGoal(dest.x, dest.y, dest.z)) {
+      if (goalIsInGoal(newGoal, dest.x, dest.y, dest.z, this.goalWorld())) {
         return false;
       }
       return !this.goalsEqual(newGoal, current.getPath().getGoal());
@@ -30337,7 +30809,8 @@ var PathingControlManager = class {
     if (current !== null) {
       const intended = current.getPath().getGoal();
       const end = current.getPath().getDest();
-      if (intended.isInGoal(end.x, end.y, end.z) && !newGoal.isInGoal(end.x, end.y, end.z)) {
+      const world = this.goalWorld();
+      if (goalIsInGoal(intended, end.x, end.y, end.z, world) && !goalIsInGoal(newGoal, end.x, end.y, end.z, world)) {
         return true;
       }
     }
@@ -30480,7 +30953,7 @@ var CustomGoalProcess = class extends BaritoneProcessHelper {
         }
         const feet = this.ctx.playerFeet();
         const start = this.baritone.getPathingBehavior().pathStart();
-        if (this.goal === null || this.goal.isInGoal(feet.x, feet.y, feet.z) && this.goal.isInGoal(start.x, start.y, start.z)) {
+        if (this.goal === null || goalIsInGoal(this.goal, feet.x, feet.y, feet.z, this.ctx.world()) && goalIsInGoal(this.goal, start.x, start.y, start.z, this.ctx.world())) {
           this.onLostControl();
           if (this.baritone.settings().disconnectOnArrival.value) {
             this.ctx.world().disconnect?.();
@@ -32317,8 +32790,8 @@ function scanWorldBorderSnapshot(baritone2) {
   };
 }
 function resolveScanWorker(baritone2) {
-  const host = baritone2;
-  const worker = host.pathWorker;
+  const host2 = baritone2;
+  const worker = host2.pathWorker;
   if (worker === void 0 || worker === null || typeof worker.scan !== "function") {
     return null;
   }
@@ -32500,9 +32973,9 @@ var MineProcess = class _MineProcess extends BaritoneProcessHelper {
     return command;
   }
   scheduleRescan(task) {
-    const host = this.baritone;
-    if (typeof host.getExecutor === "function") {
-      host.getExecutor().execute(task);
+    const host2 = this.baritone;
+    if (typeof host2.getExecutor === "function") {
+      host2.getExecutor().execute(task);
       return;
     }
     queueMicrotask(() => {
@@ -32765,9 +33238,9 @@ var MineProcess = class _MineProcess extends BaritoneProcessHelper {
     return ret;
   }
   static scannerFor(baritone2) {
-    const host = baritone2;
-    if (typeof host.getWorldScanner === "function") {
-      return host.getWorldScanner();
+    const host2 = baritone2;
+    if (typeof host2.getWorldScanner === "function") {
+      return host2.getWorldScanner();
     }
     return FasterWorldScanner.INSTANCE;
   }
@@ -33100,7 +33573,7 @@ var GetToBlockProcess = class extends BaritoneProcessHelper {
     }
     const feet = this.ctx.playerFeet();
     const pathStart = this.baritone.getPathingBehavior().pathStart();
-    if (goal.isInGoal(feet.x, feet.y, feet.z) && goal.isInGoal(pathStart.x, pathStart.y, pathStart.z) && isSafeToCancel) {
+    if (goalIsInGoal(goal, feet.x, feet.y, feet.z, this.ctx.world()) && goalIsInGoal(goal, pathStart.x, pathStart.y, pathStart.z, this.ctx.world()) && isSafeToCancel) {
       if (this.rightClickOnArrival(gettingTo.getBlock())) {
         if (this.rightClick()) {
           this.onLostControl();
@@ -33272,9 +33745,9 @@ var GetToBlockProcess = class extends BaritoneProcessHelper {
     return new GoalGetToBlock(pos);
   }
   blockStateAt(pos) {
-    const host = this.baritone;
-    if (host.bsi !== void 0 && host.bsi !== null) {
-      return host.bsi.get0(pos.x, pos.y, pos.z);
+    const host2 = this.baritone;
+    if (host2.bsi !== void 0 && host2.bsi !== null) {
+      return host2.bsi.get0(pos.x, pos.y, pos.z);
     }
     return BlockStateInterface.get(this.ctx, pos);
   }
@@ -33617,7 +34090,7 @@ var ExploreProcess = class extends BaritoneProcessHelper {
 };
 
 // src/process/FarmProcess.ts
-import { Vec3 as Vec312 } from "vec3";
+import { Vec3 as Vec313 } from "vec3";
 var HORIZONTALS = [
   Direction.NORTH,
   Direction.SOUTH,
@@ -33780,8 +34253,8 @@ var FarmProcess = class extends BaritoneProcessHelper {
     return inventory;
   }
   worldScanner() {
-    const host = this.baritone;
-    const scanner = typeof host.getWorldScanner === "function" ? host.getWorldScanner() : void 0;
+    const host2 = this.baritone;
+    const scanner = typeof host2.getWorldScanner === "function" ? host2.getWorldScanner() : void 0;
     if (scanner === void 0 || typeof scanner.scanChunkRadius !== "function") {
       throw new Error("FarmProcess requires WorldScanner (IBaritone.getWorldScanner is not available)");
     }
@@ -33940,7 +34413,7 @@ var FarmProcess = class extends BaritoneProcessHelper {
       const rot = RotationUtils.reachableOffset(
         this.ctx,
         pos,
-        new Vec312(pos.getX() + 0.5, pos.getY() + 1, pos.getZ() + 0.5),
+        new Vec313(pos.getX() + 0.5, pos.getY() + 1, pos.getZ() + 0.5),
         blockReachDistance,
         false
       );
@@ -33964,7 +34437,7 @@ var FarmProcess = class extends BaritoneProcessHelper {
           continue;
         }
         const faceCenter = pos.getCenter().add(
-          new Vec312(dir.getStepX(), dir.getStepY(), dir.getStepZ()).scale(0.5)
+          new Vec313(dir.getStepX(), dir.getStepY(), dir.getStepZ()).scale(0.5)
         );
         const rot = RotationUtils.reachableOffset(this.ctx, pos, faceCenter, blockReachDistance, false);
         if (rot !== null && isSafeToCancel && inventory.throwaway(true, (stack) => this.isCocoa(stack))) {
@@ -34270,8 +34743,8 @@ var BackfillProcess = class extends BaritoneProcessHelper {
     return [...this.blocksToReplace.keys()].filter((pos) => world.getBlockState(pos).is(Blocks.AIR)).filter((pos) => this.placementPlausible(pos, dirt)).filter((pos) => !this.partOfCurrentMovement(pos)).sort((a, b) => feet.distSqr(b) - feet.distSqr(a));
   }
   placementPlausible(pos, state) {
-    const host = this.baritone;
-    const builder = typeof host.getBuilderProcess === "function" ? host.getBuilderProcess() : void 0;
+    const host2 = this.baritone;
+    const builder = typeof host2.getBuilderProcess === "function" ? host2.getBuilderProcess() : void 0;
     if (builder !== void 0 && typeof builder.placementPlausible === "function") {
       return builder.placementPlausible(pos, state);
     }
@@ -34306,7 +34779,7 @@ var BackfillProcess = class extends BaritoneProcessHelper {
 
 // src/process/ElytraProcess.ts
 import { join as join3 } from "path";
-import { Vec3 as Vec316 } from "vec3";
+import { Vec3 as Vec317 } from "vec3";
 
 // src/process/elytra/pathfinder/Size.ts
 var Size = class _Size {
@@ -35494,7 +35967,7 @@ var PathSegment = class {
 };
 
 // src/process/elytra/pathfinder/Raytracer.ts
-import { Vec3 as Vec313 } from "vec3";
+import { Vec3 as Vec314 } from "vec3";
 var Raytracer = class _Raytracer {
   static MISS = 0;
   static FINISHED = 1;
@@ -35719,7 +36192,7 @@ var Raytracer = class _Raytracer {
       if (by < 0 || by >= Chunk.HEIGHT || !chunk.isSolid(bx & 15, by, bz & 15)) {
         return null;
       }
-      return new Vec313(fx, fy, fz);
+      return new Vec314(fx, fy, fz);
     }
     const dx = vx / targetLen;
     const dy = vy / targetLen;
@@ -35759,9 +36232,9 @@ var Raytracer = class _Raytracer {
       }
       if (result === _Raytracer.HIT) {
         if (step.hitLen < 0) {
-          return new Vec313(fx, fy, fz);
+          return new Vec314(fx, fy, fz);
         }
-        return new Vec313(fx + dx * step.hitLen, fy + dy * step.hitLen, fz + dz * step.hitLen);
+        return new Vec314(fx + dx * step.hitLen, fy + dy * step.hitLen, fz + dz * step.hitLen);
       }
       switch (step.exitPlane) {
         case _Raytracer.PLANE_XY:
@@ -36927,7 +37400,7 @@ var NetherPathfinderContext = class {
 };
 
 // src/process/elytra/ElytraBehavior.ts
-import { Vec3 as Vec315 } from "vec3";
+import { Vec3 as Vec316 } from "vec3";
 
 // src/api/utils/Pair.ts
 function valueEquals(x, y) {
@@ -36979,7 +37452,7 @@ var BaritoneMath = class _BaritoneMath {
 };
 
 // src/process/elytra/NetherPath.ts
-import { Vec3 as Vec314 } from "vec3";
+import { Vec3 as Vec315 } from "vec3";
 var NetherPath = class _NetherPath {
   static EMPTY_PATH = new _NetherPath([]);
   backing;
@@ -37003,7 +37476,7 @@ var NetherPath = class _NetherPath {
   }
   getVec(index) {
     const pos = this.get(index);
-    return new Vec314(pos.x, pos.y, pos.z);
+    return new Vec315(pos.x, pos.y, pos.z);
   }
   subList(fromIndex, toIndex) {
     return new _NetherPath(this.backing.slice(fromIndex, toIndex));
@@ -37268,15 +37741,15 @@ var StateDescription = {
 };
 
 // src/process/elytra/ElytraBehavior.ts
-var ZERO_VEC = new Vec315(0, 0, 0);
+var ZERO_VEC = new Vec316(0, 0, 0);
 function addVec(a, b) {
-  return new Vec315(a.x + b.x, a.y + b.y, a.z + b.z);
+  return new Vec316(a.x + b.x, a.y + b.y, a.z + b.z);
 }
 function subVec(a, b) {
-  return new Vec315(a.x - b.x, a.y - b.y, a.z - b.z);
+  return new Vec316(a.x - b.x, a.y - b.y, a.z - b.z);
 }
 function scaleVec(a, scalar) {
-  return new Vec315(a.x * scalar, a.y * scalar, a.z * scalar);
+  return new Vec316(a.x * scalar, a.y * scalar, a.z * scalar);
 }
 function normVec(a) {
   return Math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z);
@@ -37286,7 +37759,7 @@ function lengthSqrVec(a) {
 }
 function normalizeVec(a) {
   const length = normVec(a);
-  return length < 1e-4 ? new Vec315(0, 0, 0) : new Vec315(a.x / length, a.y / length, a.z / length);
+  return length < 1e-4 ? new Vec316(0, 0, 0) : new Vec316(a.x / length, a.y / length, a.z / length);
 }
 function chunkPosOf(pos) {
   return { x: pos.x >> 4, z: pos.z >> 4 };
@@ -37527,7 +38000,7 @@ var PathManager = class {
     if (this.behavior.appendDestination) {
       const dest = this.behavior.destinationFixed();
       const last = path.length > 0 ? path[path.length - 1] : null;
-      if (last !== null && this.behavior.clearView(new Vec315(dest.x, dest.y, dest.z), new Vec315(last.x, last.y, last.z), false)) {
+      if (last !== null && this.behavior.clearView(new Vec316(dest.x, dest.y, dest.z), new Vec316(last.x, last.y, last.z), false)) {
         path.push(new BetterBlockPos(dest));
       } else {
         this.behavior.logDirect("unable to land at " + String(dest));
@@ -37926,16 +38399,16 @@ var ElytraBehavior = class _ElytraBehavior {
         }
         for (const candidate of candidates) {
           const augment = candidate.second();
-          let dest = new Vec315(candidate.first().x, candidate.first().y + augment, candidate.first().z);
+          let dest = new Vec316(candidate.first().x, candidate.first().y + augment, candidate.first().z);
           if (this.landingMode) {
-            dest = new Vec315(dest.x + 0.5, dest.y + 0.5, dest.z + 0.5);
+            dest = new Vec316(dest.x + 0.5, dest.y + 0.5, dest.z + 0.5);
           }
           if (augment !== 0) {
             if (i + lookahead >= path.size()) {
               continue;
             }
             if (start.distanceTo(dest) < 40) {
-              if (!this.clearView(dest, new Vec315(path.getVec(i + lookahead).x, path.getVec(i + lookahead).y + augment, path.getVec(i + lookahead).z), false) || !this.clearView(dest, path.getVec(i + lookahead), false)) {
+              if (!this.clearView(dest, new Vec316(path.getVec(i + lookahead).x, path.getVec(i + lookahead).y + augment, path.getVec(i + lookahead).z), false) || !this.clearView(dest, path.getVec(i + lookahead), false)) {
                 continue;
               }
             } else {
@@ -37972,14 +38445,14 @@ var ElytraBehavior = class _ElytraBehavior {
     const player = this.ctx.player();
     const useOnDescend = !settings.elytraConserveFireworks.value || player.position().y < goingTo.y + 5;
     const motion = player.getDeltaMovement();
-    const currentSpeed = lengthSqrVec(new Vec315(
+    const currentSpeed = lengthSqrVec(new Vec316(
       motion.x,
       // ignore y component if we are BOTH below where we want to be AND descending
       player.position().y < goingTo.y ? Math.max(0, motion.y) : motion.y,
       motion.z
     ));
     const elytraFireworkSpeed = settings.elytraFireworkSpeed.value;
-    if (this.remainingFireworkTicks <= 0 && (forceUseFirework || !isBoosted && useOnDescend && (player.position().y < goingTo.y - 5 || start.distanceTo(new Vec315(goingTo.x + 0.5, player.position().y, goingTo.z + 0.5)) > 5) && currentSpeed < elytraFireworkSpeed * elytraFireworkSpeed)) {
+    if (this.remainingFireworkTicks <= 0 && (forceUseFirework || !isBoosted && useOnDescend && (player.position().y < goingTo.y - 5 || start.distanceTo(new Vec316(goingTo.x + 0.5, player.position().y, goingTo.z + 0.5)) > 5) && currentSpeed < elytraFireworkSpeed * elytraFireworkSpeed)) {
       const inventoryBehavior = this.baritone.getInventoryBehavior?.();
       if (inventoryBehavior === void 0) {
         throw new Error("ElytraBehavior requires baritone.getInventoryBehavior()");
@@ -38140,8 +38613,8 @@ var ElytraBehavior = class _ElytraBehavior {
     if (this.baritone.settings().elytraRenderHitboxRaytraces.value) {
       let clear = true;
       for (let i = 0; i < 8; i++) {
-        const s = new Vec315(src[i * 3], src[i * 3 + 1], src[i * 3 + 2]);
-        const d = new Vec315(dst[i * 3], dst[i * 3 + 1], dst[i * 3 + 2]);
+        const s = new Vec316(src[i * 3], src[i * 3 + 1], src[i * 3 + 2]);
+        const d = new Vec316(dst[i * 3], dst[i * 3 + 1], dst[i * 3 + 2]);
         if (!this.clearView(s, d, false)) {
           clear = false;
         }
@@ -38302,7 +38775,7 @@ var ElytraBehavior = class _ElytraBehavior {
       hitbox = hitbox.move(motion.x, motion.y, motion.z);
       displacement.push(addVec(displacement[displacement.length - 1], motion));
       if (i >= ticksBoostDelay && remainingTicksBoosted-- > 0) {
-        motion = new Vec315(
+        motion = new Vec316(
           motion.x + lookDirection.x * 0.1 + (lookDirection.x * 1.5 - motion.x) * 0.5,
           motion.y + lookDirection.y * 0.1 + (lookDirection.y * 1.5 - motion.y) * 0.5,
           motion.z + lookDirection.z * 0.1 + (lookDirection.z * 1.5 - motion.z) * 0.5
@@ -38341,7 +38814,7 @@ var ElytraBehavior = class _ElytraBehavior {
     motionX *= Math.fround(0.99);
     motionY *= Math.fround(0.98);
     motionZ *= Math.fround(0.99);
-    return new Vec315(motionX, motionY, motionZ);
+    return new Vec316(motionX, motionY, motionZ);
   }
   // any call to this must be done with the lock held
   passable(boi, x, y, z, ignoreLava) {
@@ -38462,8 +38935,8 @@ var ElytraBehavior = class _ElytraBehavior {
     }
     if (isOOB) {
       for (let i = 0; i < count; i++) {
-        const start = new Vec315(src[i * 3], src[i * 3 + 1], src[i * 3 + 2]);
-        const end = new Vec315(dst[i * 3], dst[i * 3 + 1], dst[i * 3 + 2]);
+        const start = new Vec316(src[i * 3], src[i * 3 + 1], src[i * 3 + 2]);
+        const end = new Vec316(dst[i * 3], dst[i * 3 + 1], dst[i * 3 + 2]);
         if (world.clip(start, end, { block: "collider", fluid: "none" }).getType() !== "MISS" /* MISS */) {
           return false;
         }
@@ -38478,8 +38951,8 @@ var ElytraBehavior = class _ElytraBehavior {
     const minHeight = world.getMinY();
     const isOOB = startY >= maxHeight || endY >= maxHeight || startY < minHeight || endY < minHeight;
     if (isOOB) {
-      const start = new Vec315(startX, startY, startZ);
-      const end = new Vec315(endX, endY, endZ);
+      const start = new Vec316(startX, startY, startZ);
+      const end = new Vec316(endX, endY, endZ);
       return world.clip(start, end, { block: "collider", fluid: "none" }).getType() === "MISS" /* MISS */;
     }
     return this.npfContext.raytrace(startX, startY, startZ, endX, endY, endZ);
@@ -38689,7 +39162,7 @@ var ElytraProcess = class _ElytraProcess extends BaritoneProcessHelper {
       const endPos = this.landingSpot !== null ? this.landingSpot : behavior.pathManager.path.getLast();
       if (player.isFallFlying() && endPos !== null) {
         const from = player.position();
-        const to = new Vec316(endPos.x + 0.5, from.y, endPos.z + 0.5);
+        const to = new Vec317(endPos.x + 0.5, from.y, endPos.z + 0.5);
         const rotation = RotationUtils.calcRotationFromVec3d(from, to, this.ctx.playerRotations());
         this.baritone.getLookBehavior().updateTarget(new Rotation(rotation.getYaw(), 0), false);
         if (player.position().y < endPos.y - this.landingColumnHeight) {
@@ -40781,7 +41254,7 @@ var SchematicSystem = class _SchematicSystem {
 };
 
 // src/process/BuilderProcess.ts
-import { Vec3 as Vec317 } from "vec3";
+import { Vec3 as Vec318 } from "vec3";
 
 // src/utils/BuilderStateMatch.ts
 var ORIENTATION_PROPS = /* @__PURE__ */ new Set([
@@ -40919,19 +41392,19 @@ function aabbSideMultipliers(side) {
   switch (side) {
     case Direction.UP:
       return [
-        new Vec317(0.5, 1, 0.5),
-        new Vec317(0.1, 1, 0.5),
-        new Vec317(0.9, 1, 0.5),
-        new Vec317(0.5, 1, 0.1),
-        new Vec317(0.5, 1, 0.9)
+        new Vec318(0.5, 1, 0.5),
+        new Vec318(0.1, 1, 0.5),
+        new Vec318(0.9, 1, 0.5),
+        new Vec318(0.5, 1, 0.1),
+        new Vec318(0.5, 1, 0.9)
       ];
     case Direction.DOWN:
       return [
-        new Vec317(0.5, 0, 0.5),
-        new Vec317(0.1, 0, 0.5),
-        new Vec317(0.9, 0, 0.5),
-        new Vec317(0.5, 0, 0.1),
-        new Vec317(0.5, 0, 0.9)
+        new Vec318(0.5, 0, 0.5),
+        new Vec318(0.1, 0, 0.5),
+        new Vec318(0.9, 0, 0.5),
+        new Vec318(0.5, 0, 0.1),
+        new Vec318(0.5, 0, 0.9)
       ];
     case Direction.NORTH:
     case Direction.SOUTH:
@@ -40939,7 +41412,7 @@ function aabbSideMultipliers(side) {
     case Direction.WEST: {
       const x = side.getStepX() === 0 ? 0.5 : (1 + side.getStepX()) / 2;
       const z = side.getStepZ() === 0 ? 0.5 : (1 + side.getStepZ()) / 2;
-      return [new Vec317(x, 0.25, z), new Vec317(x, 0.75, z)];
+      return [new Vec318(x, 0.25, z), new Vec318(x, 0.75, z)];
     }
     default:
       throw new Error(`Unexpected side ${String(side)}`);
@@ -41311,8 +41784,8 @@ var BuilderProcess = class extends BaritoneProcessHelper {
   stopAtHeight = 0;
   constructor(baritone2) {
     super(baritone2);
-    const host = baritone2;
-    const bus = typeof host.getGameEventHandler === "function" ? host.getGameEventHandler() : null;
+    const host2 = baritone2;
+    const bus = typeof host2.getGameEventHandler === "function" ? host2.getGameEventHandler() : null;
     if (bus !== null && bus !== void 0 && typeof bus.registerEventListener === "function") {
       bus.registerEventListener({
         onBlockChange: (event) => {
@@ -41331,8 +41804,8 @@ var BuilderProcess = class extends BaritoneProcessHelper {
   build(nameOrFile, schematicOrOrigin, originArg) {
     if (originArg === void 0) {
       const origin2 = schematicOrOrigin;
-      const host = this.baritone;
-      const gameDirectory = host.getGameDirectory?.() ?? (typeof host.settingsFile === "function" ? dirname3(host.settingsFile()) : ".");
+      const host2 = this.baritone;
+      const gameDirectory = host2.getGameDirectory?.() ?? (typeof host2.settingsFile === "function" ? dirname3(host2.settingsFile()) : ".");
       const file = join4(gameDirectory, "schematics", nameOrFile);
       return this.build(nameOrFile, file, origin2);
     }
@@ -41613,7 +42086,7 @@ var BuilderProcess = class extends BaritoneProcessHelper {
         const placeZ = placeAgainstPos.z + aabb.minZ * placementMultiplier.z + aabb.maxZ * (1 - placementMultiplier.z);
         const rot = RotationUtils.calcRotationFromVec3d(
           RayTraceUtils.inferSneakingEyePosition(this.ctx.player()),
-          new Vec317(placeX, placeY, placeZ),
+          new Vec318(placeX, placeY, placeZ),
           this.ctx.playerRotations()
         );
         const actualRot = this.baritone.getLookBehavior().getAimProcessor().peekRotation(rot);
@@ -42070,7 +42543,7 @@ var BuilderProcess = class extends BaritoneProcessHelper {
       }
       const position = player.position();
       const hit = new BlockHitResult(
-        new Vec317(position.x, position.y, position.z),
+        new Vec318(position.x, position.y, position.z),
         Direction.UP,
         this.ctx.playerFeet(),
         false
@@ -42299,8 +42772,8 @@ var CommandException = class extends Error {
   getMessage() {
     return this.message;
   }
-  handle(_command, _args, host) {
-    host.logDirect(this.getMessage(), ChatFormatting.RED);
+  handle(_command, _args, host2) {
+    host2.logDirect(this.getMessage(), ChatFormatting.RED);
   }
 };
 
@@ -42320,8 +42793,8 @@ var CommandUnhandledException = class extends Error {
   getMessage() {
     return this.message;
   }
-  handle(_command, _args, host) {
-    host.logDirect(
+  handle(_command, _args, host2) {
+    host2.logDirect(
       "An unhandled exception occurred. The error is in your game's log, please report this at https://github.com/cabaletta/baritone/issues",
       ChatFormatting.RED
     );
@@ -44685,8 +45158,8 @@ var CommandNotFoundException = class extends CommandException {
     super(`Command not found: ${command}`);
     this.command = command;
   }
-  handle(_command, _args, host) {
-    host.logDirect(this.getMessage(), ChatFormatting.GRAY);
+  handle(_command, _args, host2) {
+    host2.logDirect(this.getMessage(), ChatFormatting.GRAY);
   }
 };
 
@@ -48189,10 +48662,10 @@ var WorldProvider = class {
 };
 
 // src/mineflayer/MineflayerPlayerContext.ts
-import { Vec3 as Vec323 } from "vec3";
+import { Vec3 as Vec324 } from "vec3";
 
 // src/api/utils/IPlayerContext.ts
-import { Vec3 as Vec318 } from "vec3";
+import { Vec3 as Vec319 } from "vec3";
 var IPlayerContext = class {
   entitiesStream() {
     return this.entities();
@@ -48212,7 +48685,7 @@ var IPlayerContext = class {
   }
   playerHead() {
     const p = this.player().position();
-    return new Vec318(p.x, p.y + this.player().getEyeHeight(), p.z);
+    return new Vec319(p.x, p.y + this.player().getEyeHeight(), p.z);
   }
   playerMotion() {
     return this.player().getDeltaMovement();
@@ -48234,7 +48707,7 @@ var IPlayerContext = class {
 };
 
 // src/mineflayer/player.ts
-import { Vec3 as Vec319 } from "vec3";
+import { Vec3 as Vec320 } from "vec3";
 var TO_DEG = 180 / Math.PI;
 var TO_RAD = Math.PI / 180;
 var QUICK_BAR_START = 36;
@@ -48518,7 +48991,7 @@ var MineflayerPlayer = class {
   }
   getEyePosition(_partialTicks) {
     const p = this.bot.entity.position;
-    return new Vec319(p.x, p.y + this.getEyeHeight(), p.z);
+    return new Vec320(p.x, p.y + this.getEyeHeight(), p.z);
   }
   getFoodData() {
     const food = this.bot.food ?? 20;
@@ -48540,7 +49013,7 @@ var MineflayerPlayer = class {
   blockStateAt(x, y, z) {
     const blockAt = this.bot.blockAt;
     if (typeof blockAt !== "function") return null;
-    const block = blockAt.call(this.bot, new Vec319(x, y, z), false);
+    const block = blockAt.call(this.bot, new Vec320(x, y, z), false);
     return block == null ? null : BlockState.fromStateId(block.stateId);
   }
   onClimbable() {
@@ -48761,7 +49234,7 @@ function fluidBlockHeight(state, sameAbove) {
 }
 
 // src/mineflayer/MineflayerPlayerController.ts
-import { Vec3 as Vec320 } from "vec3";
+import { Vec3 as Vec321 } from "vec3";
 import registryLoader2 from "prismarine-registry";
 var registry4 = registryLoader2("1.21.4");
 var ACTION_START_DESTROY_BLOCK = 0;
@@ -48803,9 +49276,9 @@ var MineflayerPlayerController = class {
   destroyDelay = 0;
   lastSentHeldSlot = -1;
   fallbackSequence = 0;
-  constructor(bot, host) {
+  constructor(bot, host2) {
     this.bot = bot;
-    this.host = host;
+    this.host = host2;
   }
   nextSequence() {
     const fn = this.bot._nextSequence;
@@ -48821,7 +49294,7 @@ var MineflayerPlayerController = class {
   sendBlockDig(status, pos, face) {
     this.write("block_dig", {
       status,
-      location: new Vec320(pos.x, pos.y, pos.z),
+      location: new Vec321(pos.x, pos.y, pos.z),
       face: face === null ? 0 : direction3DData(face),
       sequence: this.nextSequence()
     });
@@ -49002,7 +49475,7 @@ var MineflayerPlayerController = class {
     const location = result.getLocation();
     this.write("block_place", {
       hand: hand === "off_hand" ? 1 : 0,
-      location: new Vec320(blockPos.x, blockPos.y, blockPos.z),
+      location: new Vec321(blockPos.x, blockPos.y, blockPos.z),
       direction: direction3DData(result.getDirection()),
       cursorX: location.x - blockPos.x,
       cursorY: location.y - blockPos.y,
@@ -49039,7 +49512,7 @@ var MineflayerPlayerController = class {
 };
 
 // src/utils/BlockClip.ts
-import { Vec3 as Vec321 } from "vec3";
+import { Vec3 as Vec322 } from "vec3";
 var FLOAT_MIN_VALUE = 1401298464324817e-60;
 var CLIP_EPSILON = 1e-7;
 function lerp(t, start, end) {
@@ -49126,7 +49599,7 @@ function clipBoxes(boxes, start, end, pos, delta) {
   }
   const t = bestT.value;
   return new BlockHitResult(
-    new Vec321(start.x + t * dx, start.y + t * dy, start.z + t * dz),
+    new Vec322(start.x + t * dx, start.y + t * dy, start.z + t * dz),
     hitDirection,
     pos,
     false
@@ -49139,7 +49612,7 @@ function clipShape(boxes, start, end, pos, delta) {
   if (delta.x * delta.x + delta.y * delta.y + delta.z * delta.z < CLIP_EPSILON) {
     return null;
   }
-  const vec32 = new Vec321(
+  const vec32 = new Vec322(
     start.x + delta.x * 1e-3,
     start.y + delta.y * 1e-3,
     start.z + delta.z * 1e-3
@@ -49199,7 +49672,7 @@ function clip(world, start, end, options) {
   let i = Mth.floor(d3);
   let j = Mth.floor(d4);
   let k = Mth.floor(d5);
-  const delta = new Vec321(end.x - start.x, end.y - start.y, end.z - start.z);
+  const delta = new Vec322(end.x - start.x, end.y - start.y, end.z - start.z);
   const tester = (pos) => {
     const state = world.getBlockState(pos);
     let blockHit = null;
@@ -49259,7 +49732,7 @@ function clip(world, start, end, options) {
 }
 
 // src/mineflayer/worldBridge.ts
-import { Vec3 as Vec322 } from "vec3";
+import { Vec3 as Vec323 } from "vec3";
 
 // src/api/event/events/BlockChangeEvent.ts
 var BlockChangeEvent = class {
@@ -49357,7 +49830,7 @@ function captureChunkUncached(bot, chunkX, chunkZ) {
     }
     return { chunkX, chunkZ, minY, height, states };
   }
-  const pos = new Vec322(0, 0, 0);
+  const pos = new Vec323(0, 0, 0);
   let index = 0;
   for (let y = 0; y < height; y++) {
     const worldY = minY + y;
@@ -49372,7 +49845,7 @@ function captureChunkUncached(bot, chunkX, chunkZ) {
 }
 var MineflayerLoadedChunkSource = class {
   bot;
-  scratch = new Vec322(0, 0, 0);
+  scratch = new Vec323(0, 0, 0);
   constructor(bot) {
     this.bot = bot;
   }
@@ -49598,7 +50071,7 @@ var MineflayerEntity = class _MineflayerEntity {
     return typeof raw === "number" && (raw & 16) !== 0;
   }
   get position() {
-    return this.entity.position ?? new Vec323(0, 0, 0);
+    return this.entity.position ?? new Vec324(0, 0, 0);
   }
   getX() {
     return this.position.x;
@@ -49965,7 +50438,8 @@ function resolveOptions(options = {}) {
     dataDir: resolve4(options.dataDir ?? "baritone"),
     logger: options.logger,
     chatControl: options.chatControl ?? false,
-    workerSetupModule: options.workerSetupModule
+    workerSetupModule: options.workerSetupModule,
+    canBreak: options.canBreak
   };
 }
 
@@ -50019,6 +50493,22 @@ function defaultCreateWorker3(data2) {
 function toCoord(pos) {
   return [pos.x, pos.y, pos.z];
 }
+function buildSearchRequestMessage(id, request, goalJSON, dimension, cancelBuffer) {
+  return {
+    type: "search",
+    id,
+    start: [request.start.x, request.start.y, request.start.z],
+    ...request.realStart === void 0 ? {} : { realStart: [request.realStart.x, request.realStart.y, request.realStart.z] },
+    goal: goalJSON,
+    context: request.context,
+    previousPath: request.previousPath === null ? null : request.previousPath.map((p) => [p.x, p.y, p.z]),
+    primaryTimeoutMS: request.primaryTimeoutMS,
+    failureTimeoutMS: request.failureTimeoutMS,
+    dimension,
+    ...request.avoidance === void 0 ? {} : { avoidance: request.avoidance },
+    cancelBuffer
+  };
+}
 var SCAN_REPLAY_CHUNK_BATCH = 8;
 var SCAN_REPLAY_CACHE_BATCH = 64;
 var PathWorkerClient = class {
@@ -50028,6 +50518,7 @@ var PathWorkerClient = class {
   workerSetupModule;
   createWorker;
   createScanWorker;
+  createPreflightWorker;
   worker = null;
   scanWorker = null;
   scanReady = false;
@@ -50035,9 +50526,17 @@ var PathWorkerClient = class {
   scanWaiters = [];
   /** Live scan-worker messages queued while its initial mirror replay is streaming. */
   scanMessageQueue = [];
+  preflightWorker = null;
+  preflightReady = false;
+  preflightStarting = null;
+  preflightWaiters = [];
+  preflightMessageQueue = [];
+  activePreflight = null;
+  preflightQueue = [];
   terminated = false;
   nextId = 1;
   nextScanId = 1;
+  nextPreflightId = 1;
   active = null;
   pendingScans = /* @__PURE__ */ new Map();
   /** Replay state for the lazily created scan worker (kept in sync with world updates). */
@@ -50050,6 +50549,7 @@ var PathWorkerClient = class {
     this.workerSetupModule = init.workerSetupModule;
     this.createWorker = init.createWorker ?? defaultCreateWorker3;
     this.createScanWorker = init.createScanWorker ?? init.createWorker ?? defaultCreateWorker3;
+    this.createPreflightWorker = init.createPreflightWorker ?? init.createWorker ?? defaultCreateWorker3;
   }
   initData() {
     return {
@@ -50103,6 +50603,8 @@ var PathWorkerClient = class {
       positions: message.positions,
       steps: message.steps,
       numNodesConsidered: message.numNodesConsidered,
+      ...message.failureReason === void 0 ? {} : { failureReason: message.failureReason },
+      ...message.reachedGoal === void 0 ? {} : { reachedGoal: message.reachedGoal },
       ...message.error === void 0 ? {} : { error: message.error }
     };
     active.resolve(outcome);
@@ -50213,13 +50715,13 @@ var PathWorkerClient = class {
       waiter.reject(error);
     }
   }
-  streamReplayToScanWorker(worker) {
+  streamReplayToMirrorWorker(worker, isCurrent, queue, onDone) {
     const chunkKeys = [...this.replayChunks.keys()];
     const cacheKeys = [...this.replayCacheChunks.keys()];
     let chunkIndex = 0;
     let cacheIndex = 0;
     const step = () => {
-      if (this.scanWorker !== worker) {
+      if (!isCurrent()) {
         return;
       }
       if (chunkIndex < chunkKeys.length) {
@@ -50253,18 +50755,28 @@ var PathWorkerClient = class {
         setImmediate(step);
         return;
       }
-      const queued = this.scanMessageQueue.splice(0);
+      const queued = queue.splice(0);
       for (const message of queued) {
         worker.postMessage(message);
       }
-      this.scanReady = true;
-      this.settleScanWaiters(worker);
+      onDone();
     };
     if (chunkKeys.length === 0 && cacheKeys.length === 0) {
       step();
     } else {
       setImmediate(step);
     }
+  }
+  streamReplayToScanWorker(worker) {
+    this.streamReplayToMirrorWorker(
+      worker,
+      () => this.scanWorker === worker,
+      this.scanMessageQueue,
+      () => {
+        this.scanReady = true;
+        this.settleScanWaiters(worker);
+      }
+    );
   }
   forwardToScanWorker(message) {
     if (this.scanWorker === null) {
@@ -50275,6 +50787,243 @@ var PathWorkerClient = class {
       return;
     }
     this.scanWorker.postMessage(message);
+  }
+  ensurePreflightWorker() {
+    if (this.terminated) {
+      return Promise.reject(new Error("path worker client terminated"));
+    }
+    if (this.preflightWorker !== null && this.preflightReady) {
+      return Promise.resolve(this.preflightWorker);
+    }
+    if (this.preflightStarting !== null) {
+      return this.preflightStarting;
+    }
+    this.preflightStarting = new Promise((resolve5, reject) => {
+      this.preflightWaiters.push({ resolve: resolve5, reject });
+      setImmediate(() => {
+        this.beginPreflightWorker();
+      });
+    });
+    return this.preflightStarting;
+  }
+  beginPreflightWorker() {
+    if (this.terminated) {
+      this.failPreflightWaiters(new Error("path worker client terminated"));
+      return;
+    }
+    let worker;
+    try {
+      worker = this.createPreflightWorker(this.initData());
+    } catch (error) {
+      this.failPreflightWaiters(error instanceof Error ? error : new Error(String(error)));
+      return;
+    }
+    this.preflightWorker = worker;
+    this.preflightReady = false;
+    this.preflightMessageQueue = [];
+    worker.on("message", (raw) => {
+      this.handlePreflightMessage(raw);
+    });
+    worker.on("error", (error) => {
+      this.onPreflightWorkerFailure(worker, error);
+    });
+    worker.on("exit", (code) => {
+      if (this.preflightWorker === worker) {
+        this.onPreflightWorkerFailure(worker, new Error(`preflight worker exited with code ${code}`));
+      }
+    });
+    this.streamReplayToMirrorWorker(
+      worker,
+      () => this.preflightWorker === worker,
+      this.preflightMessageQueue,
+      () => {
+        this.preflightReady = true;
+        this.settlePreflightWaiters(worker);
+      }
+    );
+  }
+  onPreflightWorkerFailure(worker, error) {
+    if (this.preflightWorker !== worker) {
+      return;
+    }
+    this.preflightWorker = null;
+    this.preflightReady = false;
+    this.preflightMessageQueue = [];
+    const active = this.activePreflight;
+    this.activePreflight = null;
+    if (active !== null) {
+      this.settlePreflight(active.task, {
+        status: "error",
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error.message
+      });
+    }
+    this.failPreflightWaiters(error);
+    if (this.preflightQueue.length > 0) {
+      setImmediate(() => this.pumpPreflight());
+    }
+  }
+  settlePreflightWaiters(worker) {
+    const waiters = this.preflightWaiters.splice(0);
+    this.preflightStarting = null;
+    for (const waiter of waiters) {
+      waiter.resolve(worker);
+    }
+  }
+  failPreflightWaiters(error) {
+    const waiters = this.preflightWaiters.splice(0);
+    this.preflightStarting = null;
+    for (const waiter of waiters) {
+      waiter.reject(error);
+    }
+  }
+  forwardToPreflightWorker(message) {
+    if (this.preflightWorker === null) {
+      return;
+    }
+    if (!this.preflightReady) {
+      this.preflightMessageQueue.push(message);
+      return;
+    }
+    this.preflightWorker.postMessage(message);
+  }
+  settlePreflight(task, outcome) {
+    if (task.settled) {
+      return;
+    }
+    task.settled = true;
+    if (task.removeAbort !== null) {
+      task.removeAbort();
+      task.removeAbort = null;
+    }
+    task.resolve(outcome);
+  }
+  pumpPreflight() {
+    if (this.terminated || this.activePreflight !== null) {
+      return;
+    }
+    while (this.preflightQueue.length > 0) {
+      const task = this.preflightQueue.shift();
+      if (task.settled) {
+        continue;
+      }
+      this.ensurePreflightWorker().then(
+        (worker) => {
+          if (task.settled) {
+            this.pumpPreflight();
+            return;
+          }
+          if (this.terminated || this.preflightWorker !== worker) {
+            this.settlePreflight(task, {
+              status: "error",
+              positions: null,
+              steps: null,
+              numNodesConsidered: 0,
+              reachedGoal: false,
+              error: "path worker client terminated"
+            });
+            this.pumpPreflight();
+            return;
+          }
+          this.startPreflightTask(worker, task);
+        },
+        (error) => {
+          this.settlePreflight(task, {
+            status: "error",
+            positions: null,
+            steps: null,
+            numNodesConsidered: 0,
+            reachedGoal: false,
+            error: error instanceof Error ? error.message : String(error)
+          });
+          this.pumpPreflight();
+        }
+      );
+      return;
+    }
+  }
+  startPreflightTask(worker, task) {
+    if (task.settled) {
+      this.pumpPreflight();
+      return;
+    }
+    const id = this.nextPreflightId++;
+    const cancelBuffer = new SharedArrayBuffer(4);
+    const cancelFlag = new Int32Array(cancelBuffer);
+    task.cancelFlag = cancelFlag;
+    this.activePreflight = { id, cancelFlag, task };
+    const message = buildSearchRequestMessage(id, task.request, task.goalJSON, this.dimension, cancelBuffer);
+    try {
+      worker.postMessage(message);
+    } catch (error) {
+      if (this.activePreflight !== null && this.activePreflight.task === task) {
+        this.activePreflight = null;
+      }
+      this.settlePreflight(task, {
+        status: "error",
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error instanceof Error ? error.message : String(error)
+      });
+      this.pumpPreflight();
+    }
+  }
+  handlePreflightMessage(message) {
+    if (message.type !== "progress" && message.type !== "result") {
+      return;
+    }
+    const active = this.activePreflight;
+    if (active === null || message.id !== active.id) {
+      return;
+    }
+    if (message.type === "progress") {
+      active.task.handlers.onProgress?.({ positions: message.positions, steps: message.steps });
+      return;
+    }
+    this.activePreflight = null;
+    let outcome;
+    if (message.status === "success") {
+      outcome = {
+        status: "success",
+        positions: message.positions,
+        steps: message.steps,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: message.reachedGoal === true
+      };
+    } else if (message.status === "failure") {
+      const timeout = message.failureReason === "timeout";
+      outcome = {
+        status: timeout ? "timeout" : "noPath",
+        positions: null,
+        steps: null,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: false
+      };
+    } else if (message.status === "cancelled") {
+      outcome = {
+        status: "canceled",
+        positions: null,
+        steps: null,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: false
+      };
+    } else {
+      outcome = {
+        status: "error",
+        positions: null,
+        steps: null,
+        numNodesConsidered: message.numNodesConsidered,
+        reachedGoal: false,
+        error: message.error ?? "unknown error"
+      };
+    }
+    this.settlePreflight(active.task, outcome);
+    this.pumpPreflight();
   }
   failActive(error) {
     const active = this.active;
@@ -50304,12 +51053,14 @@ var PathWorkerClient = class {
       copied: false
     });
     this.forwardToScanWorker(message);
+    this.forwardToPreflightWorker(message);
   }
   chunkUnload(chunkX, chunkZ) {
     const message = { type: "chunkUnload", chunkX, chunkZ };
     this.ensureWorker().postMessage(message);
     this.replayChunks.delete(`${chunkX},${chunkZ}`);
     this.forwardToScanWorker(message);
+    this.forwardToPreflightWorker(message);
   }
   blockUpdate(x, y, z, stateId) {
     const message = { type: "blockUpdate", x, y, z, stateId };
@@ -50326,11 +51077,13 @@ var PathWorkerClient = class {
       }
     }
     this.forwardToScanWorker(message);
+    this.forwardToPreflightWorker(message);
   }
   cacheChunk(message) {
     this.ensureWorker().postMessage(message);
     this.replayCacheChunks.set(`${message.x},${message.z}`, message);
     this.forwardToScanWorker(message);
+    this.forwardToPreflightWorker(message);
   }
   /** Propagates a main CachedWorld chunk expiry to both workers and drops it from replay state. */
   cacheChunkEvict(chunkX, chunkZ) {
@@ -50340,6 +51093,7 @@ var PathWorkerClient = class {
     }
     this.replayCacheChunks.delete(`${chunkX},${chunkZ}`);
     this.forwardToScanWorker(message);
+    this.forwardToPreflightWorker(message);
   }
   /** Propagates a main CachedWorld region prune to both workers and drops it from replay state. */
   cacheRegionEvict(regionX, regionZ) {
@@ -50356,6 +51110,7 @@ var PathWorkerClient = class {
       }
     }
     this.forwardToScanWorker(message);
+    this.forwardToPreflightWorker(message);
   }
   /**
    * Run a world scan on the dedicated scan worker thread. Nothing is sent to the A* worker, so a
@@ -50399,6 +51154,82 @@ var PathWorkerClient = class {
       }
     });
   }
+  /**
+   * Read-only route preflight: runs A* on a dedicated replay worker using the same world mirror
+   * snapshot semantics, without setting a goal, touching the main path search/process/input, or
+   * mutating any current path. Returns success/noPath/timeout/canceled (plus error for engine
+   * failures, never masquerading as noPath). Requests are serialized among themselves; an
+   * AbortSignal cancels its request (queued or running) via the shared cancel flag.
+   */
+  preflight(request, handlers = {}) {
+    let goalJSON;
+    try {
+      goalJSON = request.goal.toJSON();
+    } catch (error) {
+      return Promise.resolve({
+        status: "error",
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error instanceof Error ? error.message : String(error)
+      });
+    }
+    return new Promise((resolve5) => {
+      const task = {
+        request,
+        goalJSON,
+        handlers,
+        resolve: resolve5,
+        settled: false,
+        cancelFlag: null,
+        removeAbort: null
+      };
+      const signal = handlers.signal;
+      if (signal?.aborted) {
+        this.settlePreflight(task, {
+          status: "canceled",
+          positions: null,
+          steps: null,
+          numNodesConsidered: 0,
+          reachedGoal: false
+        });
+        return;
+      }
+      if (signal !== void 0) {
+        const onAbort = () => {
+          if (task.settled) {
+            return;
+          }
+          if (task.cancelFlag !== null) {
+            Atomics.store(task.cancelFlag, 0, 1);
+          }
+          if (this.activePreflight !== null && this.activePreflight.task === task) {
+            this.activePreflight = null;
+            this.pumpPreflight();
+          } else {
+            const index = this.preflightQueue.indexOf(task);
+            if (index !== -1) {
+              this.preflightQueue.splice(index, 1);
+            }
+          }
+          this.settlePreflight(task, {
+            status: "canceled",
+            positions: null,
+            steps: null,
+            numNodesConsidered: 0,
+            reachedGoal: false
+          });
+        };
+        signal.addEventListener("abort", onAbort, { once: true });
+        task.removeAbort = () => {
+          signal.removeEventListener("abort", onAbort);
+        };
+      }
+      this.preflightQueue.push(task);
+      this.pumpPreflight();
+    });
+  }
   async search(request, handlers = {}) {
     const goalJSON = request.goal.toJSON();
     const worker = this.ensureWorker();
@@ -50417,20 +51248,7 @@ var PathWorkerClient = class {
         active.onProgress = handlers.onProgress;
       }
       this.active = active;
-      const message = {
-        type: "search",
-        id,
-        start: [request.start.x, request.start.y, request.start.z],
-        ...request.realStart === void 0 ? {} : { realStart: [request.realStart.x, request.realStart.y, request.realStart.z] },
-        goal: goalJSON,
-        context: request.context,
-        previousPath: request.previousPath === null ? null : request.previousPath.map((p) => [p.x, p.y, p.z]),
-        primaryTimeoutMS: request.primaryTimeoutMS,
-        failureTimeoutMS: request.failureTimeoutMS,
-        dimension: this.dimension,
-        ...request.avoidance === void 0 ? {} : { avoidance: request.avoidance },
-        cancelBuffer
-      };
+      const message = buildSearchRequestMessage(id, request, goalJSON, this.dimension, cancelBuffer);
       try {
         worker.postMessage(message);
       } catch (err) {
@@ -50452,14 +51270,41 @@ var PathWorkerClient = class {
     this.terminated = true;
     const worker = this.worker;
     const scanWorker = this.scanWorker;
+    const preflightWorker = this.preflightWorker;
     this.worker = null;
     this.scanWorker = null;
     this.scanReady = false;
     this.scanMessageQueue = [];
+    this.preflightWorker = null;
+    this.preflightReady = false;
+    this.preflightMessageQueue = [];
     const error = new Error("path worker client terminated");
     this.failActive(error);
     this.failPendingScans(error);
     this.failScanWaiters(error);
+    this.failPreflightWaiters(error);
+    const activePreflight = this.activePreflight;
+    this.activePreflight = null;
+    if (activePreflight !== null) {
+      this.settlePreflight(activePreflight.task, {
+        status: "error",
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error.message
+      });
+    }
+    for (const task of this.preflightQueue.splice(0)) {
+      this.settlePreflight(task, {
+        status: "error",
+        positions: null,
+        steps: null,
+        numNodesConsidered: 0,
+        reachedGoal: false,
+        error: error.message
+      });
+    }
     this.replayChunks.clear();
     this.replayCacheChunks.clear();
     if (worker !== null) {
@@ -50468,14 +51313,118 @@ var PathWorkerClient = class {
     if (scanWorker !== null) {
       await scanWorker.terminate();
     }
+    if (preflightWorker !== null) {
+      await preflightWorker.terminate();
+    }
   }
 };
+
+// src/pathing/PathPreflight.ts
+function isGoalRenderPos2(goal) {
+  return typeof goal.getGoalPos === "function";
+}
+function errorOutcome(error) {
+  return {
+    status: "error",
+    positions: null,
+    steps: null,
+    numNodesConsidered: 0,
+    reachedGoal: false,
+    error
+  };
+}
+function resolveSettings3(baritone2, input) {
+  if (input === void 0) {
+    const current = baritone2.settings();
+    return { settings: current, snapshot: snapshotSettings(current) };
+  }
+  if (input instanceof Settings) {
+    return { settings: input, snapshot: snapshotSettings(input) };
+  }
+  const settings = new Settings();
+  applySettingsSnapshot(settings, input);
+  return { settings, snapshot: snapshotSettings(settings) };
+}
+function borderSnapshot(baritone2) {
+  const border = baritone2.getPlayerContext().world().getWorldBorder?.() ?? VANILLA_DEFAULT_WORLD_BORDER;
+  return {
+    minX: border.getMinX(),
+    maxX: border.getMaxX(),
+    minZ: border.getMinZ(),
+    maxZ: border.getMaxZ()
+  };
+}
+function resolvePreflightWorker(baritone2) {
+  const host2 = baritone2;
+  const worker = host2.pathWorker;
+  if (worker === void 0 || worker === null || typeof worker.preflight !== "function") {
+    return null;
+  }
+  return worker;
+}
+async function preflightPath(baritone2, goal, options = {}) {
+  const worker = resolvePreflightWorker(baritone2);
+  if (worker === null) {
+    return errorOutcome("No path worker available (world not initialized yet)");
+  }
+  if (options.signal?.aborted === true) {
+    return {
+      status: "canceled",
+      positions: null,
+      steps: null,
+      numNodesConsidered: 0,
+      reachedGoal: false
+    };
+  }
+  const { settings, snapshot: settingsSnapshot } = resolveSettings3(baritone2, options.settings);
+  const ctx = baritone2.getPlayerContext();
+  const world = ctx.world();
+  let snapshot;
+  try {
+    snapshot = buildCalculationContextSnapshot(baritone2, borderSnapshot(baritone2));
+  } catch (error) {
+    return errorOutcome(error instanceof Error ? error.message : String(error));
+  }
+  snapshot.settings = settingsSnapshot;
+  let transformed = goal;
+  if (settings.simplifyUnloadedYCoord.value && isGoalRenderPos2(goal)) {
+    const pos = goal.getGoalPos();
+    if (!world.hasChunk(pos.x >> 4, pos.z >> 4)) {
+      transformed = new GoalXZ(pos.x, pos.z);
+    }
+  }
+  const pathStart = baritone2.getPathingBehavior().pathStart();
+  const start = options.start === void 0 ? new BetterBlockPos(pathStart) : new BetterBlockPos(options.start.x, options.start.y, options.start.z);
+  const feet = ctx.playerFeet();
+  let realStart = new BetterBlockPos(start);
+  const sub = feet.subtract(realStart);
+  if (feet.getY() === realStart.getY() && Math.abs(sub.getX()) <= 1 && Math.abs(sub.getZ()) <= 1) {
+    realStart = feet;
+  }
+  const previousPath = options.previousPath === void 0 || options.previousPath === null ? null : options.previousPath.map((p) => ({ x: p.x, y: p.y, z: p.z }));
+  const avoidance = buildAvoidanceSnapshot(baritone2, settings);
+  const request = {
+    start: { x: start.x, y: start.y, z: start.z },
+    realStart: { x: realStart.x, y: realStart.y, z: realStart.z },
+    goal: transformed,
+    context: snapshot,
+    previousPath,
+    primaryTimeoutMS: options.primaryTimeoutMS ?? settings.primaryTimeoutMS.value,
+    failureTimeoutMS: options.failureTimeoutMS ?? settings.failureTimeoutMS.value,
+    avoidance
+  };
+  try {
+    return await worker.preflight(request, options.signal === void 0 ? {} : { signal: options.signal });
+  } catch (error) {
+    return errorOutcome(error instanceof Error ? error.message : String(error));
+  }
+}
 
 // src/core/Baritone.ts
 var GoalSettingsCommandManager = class extends CommandManager {
   goalSettings;
-  constructor(host, settings) {
-    super(host);
+  constructor(host2, settings) {
+    super(host2);
     this.goalSettings = settings;
   }
   execute(input) {
@@ -50647,6 +51596,17 @@ var Baritone = class extends EventEmitter {
   }
   settings() {
     return this.settingsInstance;
+  }
+  /** Pre-break guard configured for this instance, falling back to the registered guard. */
+  getBreakGuard() {
+    return this.options.canBreak ?? getRegisteredBreakGuard();
+  }
+  /**
+   * Read-only route preflight using the path worker/A* without touching the live goal, path,
+   * process or inputs. Defaults to the current settings snapshot; see PreflightPathOptions.
+   */
+  async preflightPath(goal, options = {}) {
+    return await preflightPath(this, goal, options);
   }
   registerProcess(process2) {
     this.pathingControlManager.registerProcess(process2);
@@ -50955,7 +51915,7 @@ var SprintStateEvent = class {
 };
 
 // src/mineflayer/physicsExtension.ts
-import { Vec3 as Vec324 } from "vec3";
+import { Vec3 as Vec325 } from "vec3";
 import registryFactory4 from "prismarine-registry";
 var DEG_TO_RAD2 = Math.PI / 180;
 var RAD_TO_DEG = 180 / Math.PI;
@@ -51052,7 +52012,7 @@ function fluidBlockLevel(block) {
   return 0;
 }
 function fluidSurfaceHeight(world, block, x, y, z, matcher) {
-  const above = world.getBlock(new Vec324(x, y + 1, z));
+  const above = world.getBlock(new Vec325(x, y + 1, z));
   if (matcher(above)) {
     return 1;
   }
@@ -51073,7 +52033,7 @@ function scanFluid(world, pos, height, matcher) {
   const boxMaxZ = pos.z + halfWidth - 1e-3;
   let touching = false;
   let fluidHeight = 0;
-  const cursor = new Vec324(0, 0, 0);
+  const cursor = new Vec325(0, 0, 0);
   for (let x = Math.floor(boxMinX); x < Math.ceil(boxMaxX); x++) {
     for (let y = Math.floor(boxMinY); y < Math.ceil(boxMaxY); y++) {
       for (let z = Math.floor(boxMinZ); z < Math.ceil(boxMaxZ); z++) {
@@ -51096,7 +52056,7 @@ function isEyeSubmergedInWater(world, pos, eyeHeight) {
   const blockX = Math.floor(pos.x);
   const blockY = Math.floor(eyeY);
   const blockZ = Math.floor(pos.z);
-  const block = world.getBlock(new Vec324(blockX, blockY, blockZ));
+  const block = world.getBlock(new Vec325(blockX, blockY, blockZ));
   if (!isWaterBlock(block)) return false;
   const surface = blockY + fluidSurfaceHeight(world, block, blockX, blockY, blockZ, isWaterBlock);
   return surface > eyeY;
@@ -51117,7 +52077,7 @@ function findSupportingBlock(world, pos, halfWidth) {
   const sliceMaxY = pos.y;
   let best = null;
   let bestDistance = Number.POSITIVE_INFINITY;
-  const cursor = new Vec324(0, 0, 0);
+  const cursor = new Vec325(0, 0, 0);
   for (let y = Math.floor(sliceMinY); y <= Math.floor(sliceMaxY); y++) {
     for (let x = Math.floor(minX); x <= Math.floor(maxX); x++) {
       for (let z = Math.floor(minZ); z <= Math.floor(maxZ); z++) {
@@ -51157,14 +52117,14 @@ function isWallOrFenceGate(block) {
   return name === "wall" || name.endsWith("_wall") || name.endsWith("_fence_gate");
 }
 function jumpFactorAt(world, pos, halfWidth) {
-  const feet = world.getBlock(new Vec324(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
+  const feet = world.getBlock(new Vec325(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
   if (isHoneyBlock(feet)) return FLOAT_0_5;
   const support = findSupportingBlock(world, pos, halfWidth);
   let belowPos;
   if (support !== null) {
-    belowPos = isWallOrFenceGate(support.block) ? new Vec324(support.x, support.y, support.z) : new Vec324(support.x, Math.floor(pos.y - F32(0.500001)), support.z);
+    belowPos = isWallOrFenceGate(support.block) ? new Vec325(support.x, support.y, support.z) : new Vec325(support.x, Math.floor(pos.y - F32(0.500001)), support.z);
   } else {
-    belowPos = new Vec324(
+    belowPos = new Vec325(
       Math.floor(pos.x),
       Math.floor(pos.y - F32(0.500001)),
       Math.floor(pos.z)
@@ -51194,7 +52154,7 @@ function applyGroundJump(state, world, hasWorld, bot, halfWidth) {
   }
 }
 function blockAtFeetIsWater(world, pos) {
-  const block = world.getBlock(new Vec324(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
+  const block = world.getBlock(new Vec325(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
   return isWaterBlock(block);
 }
 function computeSprinting(state, control) {
@@ -51223,7 +52183,7 @@ function collidesWithPose(world, pos, pose) {
   const maxY = pos.y + dims.height - 1e-7;
   const minZ = pos.z - halfWidth + 1e-7;
   const maxZ = pos.z + halfWidth - 1e-7;
-  const cursor = new Vec324(0, 0, 0);
+  const cursor = new Vec325(0, 0, 0);
   for (let x = Math.floor(minX); x <= Math.floor(maxX); x++) {
     for (let y = Math.floor(minY); y <= Math.floor(maxY); y++) {
       for (let z = Math.floor(minZ); z <= Math.floor(maxZ); z++) {
@@ -51536,7 +52496,7 @@ function prismarineIsInWater(world, pos, playerHeight) {
   const minZ = pos.z - halfWidth + 1e-3;
   const maxZ = pos.z + halfWidth - 1e-3;
   const ceilMaxY = Math.ceil(maxY);
-  const cursor = new Vec324(0, 0, 0);
+  const cursor = new Vec325(0, 0, 0);
   for (let y = Math.floor(minY); y <= Math.floor(maxY); y++) {
     for (let z = Math.floor(minZ); z <= Math.floor(maxZ); z++) {
       for (let x = Math.floor(minX); x <= Math.floor(maxX); x++) {
@@ -51640,12 +52600,12 @@ function isClimbableAt(world, pos) {
   const x = Math.floor(pos.x);
   const y = Math.floor(pos.y);
   const z = Math.floor(pos.z);
-  const block = world.getBlock(new Vec324(x, y, z));
+  const block = world.getBlock(new Vec325(x, y, z));
   if (block === null || block === void 0) return false;
   const name = typeof block.name === "string" ? block.name : "";
   if (CLIMBABLE_BLOCK_NAMES.has(name)) return true;
   if (!name.endsWith("_trapdoor") || !blockBooleanProperty(block, "open")) return false;
-  const below = world.getBlock(new Vec324(x, y - 1, z));
+  const below = world.getBlock(new Vec325(x, y - 1, z));
   if (below === null || below === void 0 || below.name !== "ladder") return false;
   return blockBooleanProperty(below, "waterlogged") === blockBooleanProperty(block, "waterlogged");
 }
@@ -52022,7 +52982,7 @@ var PhysicsExtensionImpl = class {
       jumpTicksAfter = 0;
     }
     if (!preFlying && !touchingWater && !lavaScan.touching && !fallFlyingBox && hasWorld && isClimbableAt(world, pos)) {
-      const feetBlock = world.getBlock(new Vec324(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
+      const feetBlock = world.getBlock(new Vec325(Math.floor(pos.x), Math.floor(pos.y), Math.floor(pos.z)));
       const onScaffolding = feetBlock !== null && feetBlock !== void 0 && feetBlock.name === "scaffolding";
       const minY = sneaking && !onScaffolding ? 0 : -0.15;
       state.vel.y = Math.max(state.vel.y, minY);
@@ -52030,7 +52990,7 @@ var PhysicsExtensionImpl = class {
     if (swimming && touchingWater && !preFlying) {
       const lookY = Math.sin(state.pitch);
       const pull = lookY < -0.2 ? 0.085 : 0.06;
-      const blockAbove = hasWorld ? world.getBlock(new Vec324(Math.floor(pos.x), Math.floor(pos.y + 1 - 0.1), Math.floor(pos.z))) : null;
+      const blockAbove = hasWorld ? world.getBlock(new Vec325(Math.floor(pos.x), Math.floor(pos.y + 1 - 0.1), Math.floor(pos.z))) : null;
       const fluidAbove = hasWorld && isFluidBlock(blockAbove);
       if (lookY <= 0 || wantsJump || fluidAbove) {
         state.vel.y += (lookY - state.vel.y) * pull;
@@ -52413,12 +53373,12 @@ function endpointKey(options) {
   if (options === null || options === void 0 || typeof options !== "object") {
     return null;
   }
-  const host = typeof options.host === "string" && options.host.length > 0 ? options.host : null;
+  const host2 = typeof options.host === "string" && options.host.length > 0 ? options.host : null;
   const port = typeof options.port === "number" && Number.isFinite(options.port) ? options.port : typeof options.port === "string" && options.port.length > 0 ? options.port : null;
-  if (host === null && port === null) {
+  if (host2 === null && port === null) {
     return null;
   }
-  return `${host ?? "localhost"}:${port ?? 25565}`;
+  return `${host2 ?? "localhost"}:${port ?? 25565}`;
 }
 function resolveServerKey(bot, serverKeyOverride) {
   if (typeof serverKeyOverride === "string" && serverKeyOverride.length > 0) {
@@ -52656,12 +53616,12 @@ function pluginServerKey(botOptions) {
     return void 0;
   }
   const options = botOptions;
-  const host = typeof options.host === "string" && options.host.length > 0 ? options.host : null;
+  const host2 = typeof options.host === "string" && options.host.length > 0 ? options.host : null;
   const port = typeof options.port === "number" && Number.isFinite(options.port) ? options.port : typeof options.port === "string" && options.port.length > 0 ? options.port : null;
-  if (host === null && port === null) {
+  if (host2 === null && port === null) {
     return void 0;
   }
-  return `${host ?? "localhost"}:${port ?? 25565}`;
+  return `${host2 ?? "localhost"}:${port ?? 25565}`;
 }
 function createBaritonePlugin(options = {}) {
   const resolved = resolveOptions(options);
@@ -52709,7 +53669,7 @@ function getBaritone(bot) {
 }
 
 // src/index.ts
-import { Vec3 as Vec325 } from "vec3";
+import { Vec3 as Vec326 } from "vec3";
 var VERSION = "0.1.0";
 export {
   BackfillProcess,
@@ -52746,6 +53706,7 @@ export {
   GoalInverted,
   GoalNear,
   GoalPlace,
+  GoalPlaceBlock,
   GoalRunAway,
   GoalRunAwayNoGoal,
   GoalStrictDirection,
@@ -52776,7 +53737,7 @@ export {
   TickEvent,
   TickType,
   VERSION,
-  Vec325 as Vec3,
+  Vec326 as Vec3,
   Vec3i,
   WaypointBehavior,
   WorldProvider,
@@ -52784,7 +53745,11 @@ export {
   createBaritonePlugin,
   getBaritone,
   getGoalSettings,
+  getRegisteredBreakGuard,
   goalFromJSON,
+  goalIsInGoal,
+  preflightPath,
+  registerBreakGuard,
   registerGoalCodec,
   resolveWorkerEntry,
   setGoalSettings,

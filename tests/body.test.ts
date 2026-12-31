@@ -54,7 +54,7 @@ function makeRawBot(): Raw {
     food: 19,
     consumed: 0,
     registry: mcData,
-    entity: { id: 1, position: makePos(0, 64, 0) },
+    entity: { id: 1, position: makePos(0, 64, 0), eyeHeight: 1.62 },
     heldItem: { name: 'iron_sword' },
     game: { dimension: 'minecraft:overworld' },
     equipped,
@@ -193,6 +193,8 @@ function wired(extra: Partial<BodyOptions> = {}): { raw: Raw; body: GameBody; ev
     onEvent: (event) => events.push(event),
     ...extra,
   });
+  // 假 _client 暴露了 on，协议同步跟踪会从“未同步”开始；模拟真实登录后的完整背包包。
+  raw.fireClient('window_items', { windowId: 0, slots: [] });
   return { raw, body, events };
 }
 
@@ -2599,7 +2601,14 @@ test('断线：在飞的动作被拒绝，身体锁不会卡住', async () => {
     createBot: () => {
       const raw = makeRawBot();
       raw.bot.dig = () => new Promise(() => {});
-      raw.bot.blockAt = () => ({ name: 'stone', position: { x: 1, y: 63, z: 0 } });
+      raw.bot.blockAt = () => ({
+        name: 'stone',
+        position: { x: 1, y: 63, z: 0 },
+        boundingBox: 'block',
+        diggable: true,
+        hardness: 1.5,
+        canHarvest: () => true,
+      });
       raw.bot.lookAt = async () => {};
       raw.bot.stopDigging = () => {};
       raws.push(raw);
@@ -2795,10 +2804,11 @@ test('落地水：下坠 + 水桶 → mlg enter（L5、静默）；着地发 exi
   raw.fire('physicsTick');
   assert.equal(enters(), 1, '同一次下坠不重复武装');
 
-  raw.bot.entity.velocity = { x: 0, y: -0.1, z: 0 };
+  raw.bot.entity.onGround = true;
   raw.fire('physicsTick');
-  assert.equal(exits(), 1, '着地（不再快速下落）= 方案失效，发 exit');
+  assert.equal(exits(), 1, '着地 = 方案失效，发 exit');
 
+  raw.bot.entity.onGround = false;
   raw.bot.entity.velocity = { x: 0, y: -2.4, z: 0 };
   raw.fire('physicsTick');
   assert.equal(enters(), 2, '落地后再掉会重新武装');
@@ -2830,9 +2840,9 @@ test('落地水：速度缺失不当未下落，不清掉已武装状态；位�
   raw.bot.entity.position = makePos(0.5, 79, 0.5); // 上一 tick 位置差：在下降
   raw.fire('physicsTick');
   assert.equal(exits(), 0, '速度未知且位置在下降：保持武装');
-  raw.bot.entity.velocity = { x: 0, y: -0.1, z: 0 };
+  raw.bot.entity.velocity = { x: 0, y: 0.2, z: 0 };
   raw.fire('physicsTick');
-  assert.equal(exits(), 1, '速度可读且不再快速下落：方案失效，发 exit');
+  assert.equal(exits(), 1, '速度可读且向上（planMlg 排除）：方案失效，发 exit');
   body.close();
 });
 
@@ -2856,6 +2866,59 @@ test('落地水：速度始终缺失时靠位置差下落证据武装落地水',
   raw.bot.entity.position = makePos(0.5, 79, 0.5);
   raw.fire('physicsTick');
   assert.equal(enters(), 1, '位置差在下降：按下落证据武装');
+  body.close();
+});
+
+test('落地水：真实 4 格坠落速度 -0.717 也武装（不再有快速下落速度阈值）', () => {
+  const { raw, body, events } = wired();
+  events.length = 0;
+  raw.bot.health = 20;
+  raw.bot.game.minY = -64;
+  raw.bot.entity.position = makePos(0.5, 65, 0.5);
+  raw.bot.entity.velocity = { x: 0, y: -0.717, z: 0 };
+  raw.bot.entity.isInWater = false;
+  raw.bot.entity.width = 0.6;
+  raw.bot.entity.eyeHeight = 1.62;
+  raw.bot.inventory.slots[20] = { name: 'water_bucket', count: 1, slot: 20 };
+  raw.bot.blockAt = (position: { y: number }) => ({
+    name: position.y === 60 ? 'stone' : 'air',
+    position,
+    boundingBox: position.y === 60 ? 'block' : 'empty',
+  });
+  raw.fire('physicsTick');
+  const mlg = events.filter((event) => event.type === 'mlg' && event.phase === 'enter');
+  assert.equal(mlg.length, 1, '4 格落差（1 点伤害）在真实末速度 -0.717 下必须触发');
+  body.close();
+});
+
+test('落地水：非坠落状态（创造模式/梯子）在 index 检测联动下不武装', () => {
+  const { raw, body, events } = wired();
+  events.length = 0;
+  raw.bot.health = 20;
+  raw.bot.game.minY = -64;
+  raw.bot.entity.position = makePos(0.5, 65, 0.5);
+  raw.bot.entity.velocity = { x: 0, y: -0.717, z: 0 };
+  raw.bot.entity.isInWater = false;
+  raw.bot.entity.width = 0.6;
+  raw.bot.entity.eyeHeight = 1.62;
+  raw.bot.inventory.slots[20] = { name: 'water_bucket', count: 1, slot: 20 };
+  let feetBlock = 'air';
+  raw.bot.blockAt = (position: { y: number }) => ({
+    name: position.y === 60 ? 'stone' : position.y === 65 ? feetBlock : 'air',
+    position,
+    boundingBox: position.y === 60 ? 'block' : 'empty',
+  });
+  const enters = (): number => events.filter((event) => event.type === 'mlg' && event.phase === 'enter').length;
+  raw.bot.game.gameMode = 'creative';
+  raw.fire('physicsTick');
+  assert.equal(enters(), 0, '创造模式不武装');
+  raw.bot.game.gameMode = 'survival';
+  feetBlock = 'ladder';
+  raw.fire('physicsTick');
+  assert.equal(enters(), 0, '可攀爬梯子不武装');
+  feetBlock = 'air';
+  raw.fire('physicsTick');
+  assert.equal(enters(), 1, '离开非坠落状态后正常武装');
   body.close();
 });
 

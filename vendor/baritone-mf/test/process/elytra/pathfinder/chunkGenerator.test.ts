@@ -25,7 +25,7 @@ describe('ChunkGeneratorHell', () => {
   })
 
   // Golden FNV-1a hashes of Chunk#toBytes from the reference Java generator (compiled from
-  // reference/baritone/src/main/java/baritone/process/elytra/pathfinder/ChunkGeneratorHell.java
+  // cabaletta/baritone src/main/java/baritone/process/elytra/pathfinder/ChunkGeneratorHell.java
   // with javac 21), covering the E2E seed 12345.
   it('seed12345ChunksMatchReferenceJavaGoldenHashes', () => {
     const generator = ChunkGeneratorHell.fromSeed(12345)

@@ -6,14 +6,15 @@
  *      崩了最后几行也还在；写不进去绝不拖垮 agent。
  *   2. `request-<页>.log`：模型这次**实际收到的消息列**。每次请求覆盖当前页，
  *      上下文压缩时翻页（新一代上下文 = 新文件）。
- *   3. hooks：provider 终态（stopReason / errorMessage / usage）、上下文压缩。
+ *   3. hooks：provider 终态（stopReason / errorMessage / usage）；压缩翻页/compact.info
+ *      由 compaction 摘要钩子在成功产出摘要时单点回调（见 compaction.ts / bot.ts）。
  *
  * 另外每 60 秒记一行 `memory`：RSS/heap。OOM 被杀时 stderr 通常什么都没有，
  * 这一行是唯一能看出"崩之前内存在涨"的证据。
  */
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { CompactionTask, GenerationTask, hook } from '@earendil-works/pi-durable';
+import { GenerationTask, hook } from '@earendil-works/pi-durable';
 import type { HookRegistration } from '@earendil-works/pi-durable';
 import type { Message } from '@earendil-works/pi-ai';
 import type { LogEvent } from '../core/events.ts';
@@ -92,23 +93,25 @@ export function createLogger(options: LoggerOptions): Logger {
       else if (level === 'warn') console.warn(line);
     });
 
-  const file = join(options.dir, `agent-${dayStamp(now())}.log`);
-  let ready = false;
+  const fileAt = (date: Date): string => join(options.dir, `agent-${dayStamp(date)}.log`);
+  let dirReady = false;
+  let failureReported = false;
 
   const write = (level: LogLevel, mod: string, data?: Record<string, unknown>): void => {
-    const record: Record<string, unknown> = { ts: now().toISOString(), level, mod };
+    const timestamp = now();
+    const record: Record<string, unknown> = { ts: timestamp.toISOString(), level, mod };
     for (const [key, value] of Object.entries(data ?? {})) record[key] = serializable(value);
     const line = JSON.stringify(record);
     try {
-      if (!ready) {
+      if (!dirReady) {
         mkdirSync(options.dir, { recursive: true });
-        ready = true;
+        dirReady = true;
       }
-      appendFileSync(file, `${line}\n`);
+      appendFileSync(fileAt(timestamp), `${line}\n`);
     } catch (error: unknown) {
-      // 日志是旁路：写不进去只说一声，不拖垮 agent。
-      if (!ready) {
-        ready = true;
+      // 日志是旁路：写不进去不能拖垮 agent；只在首次失败时提示控制台，之后不再刷屏。
+      if (!failureReported) {
+        failureReported = true;
         console.error('agent log unavailable:', describeError(error));
       }
     }
@@ -122,7 +125,14 @@ export function createLogger(options: LoggerOptions): Logger {
     error: (data) => write('error', mod, data),
   });
 
-  return { ...at('root'), with: at, dir: options.dir, file };
+  return {
+    ...at('root'),
+    with: at,
+    dir: options.dir,
+    get file(): string {
+      return fileAt(now());
+    },
+  };
 }
 
 // ── 请求快照：一页 = 一代上下文 ──
@@ -220,21 +230,34 @@ export interface LoggingHooksOptions {
   state?: () => Record<string, unknown>;
 }
 
-/** provider 终态与上下文压缩的日志 hooks；不改变请求内容。 */
+/** provider 终态的日志 hooks；不改变请求内容。压缩日志/翻页不在钩子这里处理。 */
 export function loggingHooks(options: LoggingHooksOptions): HookRegistration[] {
   const provider = options.logger.with('provider');
-  const compact = options.logger.with('compact');
+  let pendingSnapshot: { state: Record<string, unknown>; error: string | null } | null = null;
   return [
     hook(GenerationTask, {
       beforeRequest: (request) => {
         options.requestLog.writeRequest(request.messages);
+        try {
+          pendingSnapshot = { state: options.state?.() ?? {}, error: null };
+        } catch (error: unknown) {
+          // 快照是诊断旁路：采样失败如实记录错误，既不静默成空对象，也不拖垮请求。
+          pendingSnapshot = { state: {}, error: describeError(error) };
+        }
         return undefined;
       },
       afterResponse: (message) => {
         const failed = message.stopReason === 'error' || message.errorMessage != null;
-        const state = options.state?.() ?? {};
+        const snapshot = pendingSnapshot;
+        pendingSnapshot = null;
+        const snapshotFields =
+          snapshot == null
+            ? { snapshot: null, snapshotError: '快照未在请求前采样' }
+            : snapshot.error != null
+              ? { snapshot: null, snapshotError: snapshot.error }
+              : snapshot.state;
         const data: Record<string, unknown> = {
-          ...state,
+          ...snapshotFields,
           provider: message.provider,
           model: message.model,
           stopReason: message.stopReason,
@@ -248,18 +271,6 @@ export function loggingHooks(options: LoggingHooksOptions): HookRegistration[] {
         };
         if (failed) provider.error(data);
         else provider.info(data);
-        return undefined;
-      },
-    }),
-    hook(CompactionTask, {
-      beforeCompact: (compaction) => {
-        options.requestLog.nextPage();
-        compact.info({
-          reason: compaction.reason,
-          entriesReplaced: compaction.entries.length,
-          messagesSummarized: compaction.messages.length,
-          firstKept: compaction.firstKept,
-        });
         return undefined;
       },
     }),

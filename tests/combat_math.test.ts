@@ -98,6 +98,7 @@ function sighting(name: string, overrides: Partial<MobSighting> = {}): MobSighti
     aggro: true,
     threat: true,
     followRange: null,
+    known: true,
     ...overrides,
   };
   return {
@@ -125,6 +126,7 @@ const enchantedArmor = (enchantments: Record<string, number>): ArmorCombatProfil
 function statsSighting(name: string, overrides: Partial<MobSighting> = {}): MobSighting {
   const stats = mobCombatStats(name);
   return sighting(name, {
+    known: stats.known,
     hp: stats.hp,
     damage: stats.damage,
     intervalSec: stats.intervalSec,
@@ -597,6 +599,163 @@ test('mobCombatStats 对真实属性优先、原版分类与特殊攻击分工',
   assert.equal(mobCombatStats('creeper').explosive, true);
 });
 
+test('未知物种不按零威胁或安全：数值标未知、战力非零、战斗不判可打', () => {
+  const stats = mobCombatStats('mystery_hostile');
+  assert.equal(stats.known, false, '未知物种不冒充已知战斗数值');
+  assert.ok(
+    stats.attacks.every((mode) => mode.known === false),
+    '攻击模式携带未知标记',
+  );
+  const unknown = statsSighting('mystery_hostile');
+  assert.equal(unknown.known, false, 'known 传播到 MobSighting');
+  assert.equal(typeof mobPower(unknown), 'number');
+  assert.ok(mobPower(unknown) > 0, '未知物种不按零威胁（占位战力仅供排序/展示，不是可信战力）');
+
+  const strong: CombatSelf = {
+    health: 20,
+    weapon: { attackDamage: 7, attackSpeed: 1.6, enchantments: {} },
+    armor: { armor: 20, armorToughness: 8, enchantments: {} },
+  };
+  const plan = assessCombat(strong, [unknown]);
+  assert.equal(plan.action, 'flee', '战斗数值未知时不能判定打得过');
+  assert.match(plan.reason, /未知/);
+
+  // 实体实时属性只补部分数值；未知物种仍可能带未建模机制，不因此视为已确认。
+  const liveUnknown = mobCombatStats('mystery_hostile', {
+    attributes: {
+      'minecraft:max_health': { value: 10 },
+      'minecraft:attack_damage': { value: 1 },
+    },
+  });
+  assert.equal(liveUnknown.known, false);
+});
+
+test('史莱姆/岩浆怪体型读不到时数值未知，不按典型值当安全', () => {
+  const strong: CombatSelf = {
+    health: 20,
+    weapon: { attackDamage: 7, attackSpeed: 1.6, enchantments: {} },
+    armor: { armor: 20, armorToughness: 8, enchantments: {} },
+  };
+  for (const name of ['slime', 'magma_cube']) {
+    const stats = mobCombatStats(name);
+    assert.equal(stats.known, false, `${name} 体型未知 → 战斗数值未知`);
+    assert.ok(
+      stats.attacks.every((mode) => mode.known === false),
+      `${name} 攻击模式携带未知标记`,
+    );
+    const target = statsSighting(name);
+    assert.equal(target.known, false, `${name} 已知标记传播到 MobSighting`);
+    assert.ok(mobPower(target) > 0, `${name} 未知不按零威胁`);
+    const plan = assessCombat(strong, [target]);
+    assert.equal(plan.action, 'flee', `${name} 未知不判打`);
+    assert.match(plan.reason, /未知/);
+  }
+  const readable = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4];
+  assert.equal(mobCombatStats('slime', { metadata: readable }).known, true);
+  assert.equal(mobCombatStats('magma_cube', { metadata: readable }).known, true);
+});
+
+test('近似周期来源标 known=false；实时属性与原版档案仍 known=true', () => {
+  const strong: CombatSelf = {
+    health: 20,
+    weapon: { attackDamage: 7, attackSpeed: 1.6, enchantments: {} },
+    armor: { armor: 20, armorToughness: 8, enchantments: {} },
+  };
+  // 无攻击档案的已知生物：伤害来自原版属性，1s 周期是近似估计 → 未知，不用于判可打。
+  const wolf = mobCombatStats('wolf');
+  assert.equal(wolf.known, false, '无档案兜底的 1s 近似周期不算已知');
+  assert.equal(wolf.attacks[0]?.known, false, '攻击方式携带 known=false');
+  assert.match(wolf.attacks[0]?.note ?? '', /近似/);
+  const wolfPlan = assessCombat(strong, [statsSighting('wolf')]);
+  assert.equal(wolfPlan.action, 'flee', '近似周期不能支撑可打结论');
+  assert.match(wolfPlan.reason, /未知/);
+
+  // 实时 attack_speed 可读：周期改用实时值，不再依赖近似周期 → 恢复已知。
+  const wolfLiveSpeed = mobCombatStats('wolf', { attributes: { 'minecraft:attack_speed': { value: 2 } } });
+  assert.equal(wolfLiveSpeed.known, true);
+  assert.equal(wolfLiveSpeed.intervalSec, 0.5);
+  assert.equal(wolfLiveSpeed.attacks[0]?.known, true);
+
+  // 实时 attack_damage 但读不到 attack_speed：同样 1s 近似周期 → 未知。
+  const horseLive = mobCombatStats('horse', { attributes: { 'minecraft:attack_damage': { value: 4 } } });
+  assert.equal(horseLive.known, false, '实时 attack_damage 无 attack_speed 时 1s 周期近似');
+  assert.equal(horseLive.damage, 4);
+  assert.equal(horseLive.intervalSec, 1);
+  assert.equal(horseLive.attacks[0]?.known, false);
+  assert.match(horseLive.attacks[0]?.note ?? '', /近似/);
+  const horseLiveSighting = sighting('horse', {
+    known: horseLive.known,
+    hp: horseLive.hp,
+    damage: horseLive.damage,
+    intervalSec: horseLive.intervalSec,
+    attacks: horseLive.attacks,
+  });
+  assert.equal(assessCombat(strong, [horseLiveSighting]).action, 'flee');
+  const horseLiveSpeed = mobCombatStats('horse', {
+    attributes: {
+      'minecraft:attack_damage': { value: 4 },
+      'minecraft:attack_speed': { value: 2 },
+    },
+  });
+  assert.equal(horseLiveSpeed.known, true, '实时 attack_damage + attack_speed 都是真实读数');
+  assert.equal(horseLiveSpeed.intervalSec, 0.5);
+  assert.equal(horseLiveSpeed.attacks[0]?.known, true);
+
+  // Vex 原版无固定冷却：档案里的 1s 是近似估计（非原版数值）→ 未知。
+  const vex = mobCombatStats('vex');
+  assert.equal(vex.known, false);
+  assert.equal(vex.attacks[0]?.known, false);
+  assert.match(vex.attacks[0]?.note ?? '', /近似/);
+
+  // 正常原版档案（僵尸/苦力怕/骷髅）与可读体型的史莱姆/岩浆怪仍是已知。
+  const readable = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4];
+  const knownEntities: Array<[string, unknown]> = [
+    ['zombie', undefined],
+    ['creeper', undefined],
+    ['skeleton', undefined],
+    ['slime', { metadata: readable }],
+    ['magma_cube', { metadata: readable }],
+  ];
+  for (const [name, entity] of knownEntities) {
+    const stats = mobCombatStats(name, entity);
+    assert.equal(stats.known, true, `${name} 原版档案/可读体型应已知`);
+    for (const mode of stats.attacks) {
+      assert.equal(mode.known, true, `${name}:${mode.attack} 应标已知`);
+    }
+  }
+  // 原版档案叠加实体实时 attack_speed：周期用实时读数，仍为已知。
+  const zombieLiveSpeed = mobCombatStats('zombie', { attributes: { 'minecraft:attack_speed': { value: 2 } } });
+  assert.equal(zombieLiveSpeed.known, true);
+  assert.equal(zombieLiveSpeed.intervalSec, 0.5);
+  assert.equal(zombieLiveSpeed.attacks[0]?.known, true);
+});
+
+test('MobSighting 整体 known=false 且攻击方式未标 known=false：同样撤离', () => {
+  const strong: CombatSelf = {
+    health: 20,
+    weapon: { attackDamage: 7, attackSpeed: 1.6, enchantments: {} },
+    armor: { armor: 20, armorToughness: 8, enchantments: {} },
+  };
+  assert.equal(assessCombat(strong, [sighting('zombie', { known: false })]).action, 'flee');
+});
+
+test('未知主手与未知移动状态不降低威胁', () => {
+  // 主手未知：保留全部档案模式（不缩成空手），按最坏情况参与战力。
+  const piglinUnknown = mobCombatStats('piglin', { equipment: [{ name: 'mystery_item' }] }, registry);
+  assert.deepEqual(
+    piglinUnknown.attacks.map((mode) => mode.attack),
+    ['crossbow', 'melee'],
+  );
+  assert.ok(
+    mobPower(statsSighting('piglin', { attacks: piglinUnknown.attacks })) >= mobPower(statsSighting('piglin')),
+    '未知主手不降低威胁',
+  );
+
+  // 守卫者移动状态读不到：保留反伤（最坏情况），不把未知当安全。
+  const guardianUnknown = mobCombatStats('guardian', { metadata: [] });
+  assert.ok(guardianUnknown.attacks.some((mode) => mode.attack === 'thorns'));
+});
+
 test('伤害来源双标签与绕过标签按原版标签生效', () => {
   // 火焰弹 ∈ #is_fire 且 ∈ #is_projectile：火焰保护与射弹保护同时生效，EPF 8+8=16。
   const fireball: DamageSourceTraits = {
@@ -731,6 +890,7 @@ test('攻击方附魔与怪物装备效果纳入有效伤害/有效防御', () =
   const self = { health: 20, weapon: sword, armor: bareArmor };
   const barePlan = assessCombat(self, [statsSighting('zombie')]);
   const gearedSighting = sighting('zombie', {
+    known: geared.known,
     hp: geared.hp,
     damage: geared.damage,
     intervalSec: geared.intervalSec,
@@ -1075,11 +1235,13 @@ test('守卫者受击反伤与史莱姆/岩浆怪体型进入战斗模型', () =
   const magma1 = mobCombatStats('magma_cube', { metadata: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] });
   assert.equal(magma1.damage, 3, 'size 1 岩浆怪仍造成 1 + 2 伤害');
   const slimeFallback = mobCombatStats('slime');
-  assert.equal(slimeFallback.hp, 20, '体型读不到保留档案典型值（已知局限）');
+  assert.equal(slimeFallback.known, false, '体型读不到标为未知，不按典型值假装已知');
+  assert.equal(slimeFallback.hp, 20, '未知时保留非零占位值（不按零威胁）');
   assert.equal(slimeFallback.damage, 2);
   const magmaInvalid = mobCombatStats('magma_cube', {
     metadata: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   });
+  assert.equal(magmaInvalid.known, false);
   assert.equal(magmaInvalid.hp, 20);
   assert.equal(magmaInvalid.damage, 2);
   assert.equal(magmaInvalid.armor, 0);

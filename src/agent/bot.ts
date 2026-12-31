@@ -154,6 +154,11 @@ export interface Baseline {
 export async function startBaseline(options: BaselineOptions): Promise<Baseline> {
   // 反射表是配置：优先级重复会让"谁先跑"说不清，启动时就炸掉。
   if (options.reflexes != null) assertUniquePriorities(options.reflexes);
+  if (options.tools != null) {
+    const known = new Set(CATALOG.map((tool) => tool.name));
+    const unknown = options.tools.filter((name) => !known.has(name));
+    if (unknown.length > 0) throw new Error(`未知工具名：${unknown.join(', ')}`);
+  }
   let runner: Runner | null = null;
 
   // 请求生命周期：beforeRequest/afterResponse 推进已读唤醒并记录运行活跃；
@@ -200,7 +205,7 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
         try {
           options.say(chunk);
         } catch {
-          // 公聊失败不影响动作/回合。
+          // 显式忽略：公聊是旁路展示，发不出去不影响动作/回合。
         }
       }
       return undefined;
@@ -213,6 +218,9 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
       : CATALOG.filter(
           (tool) => options.tools!.includes(tool.name) && (options.building != null || !BUILDING_TOOLS.has(tool.name)),
         );
+  if (options.tools != null && declared.length === 0) {
+    throw new Error('工具子集里没有可用工具（未配置建筑时建筑工具会被过滤）');
+  }
   const tools = [
     ...runnerTools(
       {
@@ -223,6 +231,13 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.self == null ? [] : createSelfTools(options.self.repoRoot)),
   ];
 
+  const requestLog =
+    options.logger == null
+      ? null
+      : createRequestLog({
+          dir: options.logger.dir,
+          tools: () => [...declared.map((tool) => tool.name), ...(options.self == null ? [] : selfToolNames())],
+        });
   const runtime = await openRuntime({
     models: options.models,
     model: options.model,
@@ -239,7 +254,13 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
     ...(options.compaction == null ? {} : { compaction: options.compaction }),
     ...(options.logger == null
       ? {}
-      : { onCompactionError: (error: Error) => options.logger!.with('compact').error({ error: error.message }) }),
+      : {
+          onCompactionError: (error: Error) => options.logger!.with('compact').error({ error: error.message }),
+          onCompact: (observation) => {
+            requestLog!.nextPage();
+            options.logger!.with('compact').info({ ...observation });
+          },
+        }),
     hooks: [
       requestHooks,
       toolChoiceHook,
@@ -249,17 +270,8 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
         ? []
         : loggingHooks({
             logger: options.logger,
-            state: () => {
-              try {
-                return { snapshot: options.body.snapshot() };
-              } catch {
-                return {};
-              }
-            },
-            requestLog: createRequestLog({
-              dir: options.logger.dir,
-              tools: () => [...declared.map((tool) => tool.name), ...(options.self == null ? [] : selfToolNames())],
-            }),
+            state: () => ({ snapshot: options.body.snapshot() }),
+            requestLog: requestLog!,
           })),
     ],
   });

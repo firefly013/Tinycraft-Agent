@@ -791,7 +791,7 @@ export class PathExecutor implements IPathExecutor {
     this.behavior.baritone.getInputOverrideHandler().clearAllKeys()
   }
 
-  private cancel (): void {
+  cancel (): void {
     this.clearKeys()
     this.behavior.baritone.getInputOverrideHandler().getBlockBreakHelper?.().stopBreakingBlock()
     this.pathPosition = this.path.length() + 3

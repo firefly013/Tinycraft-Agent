@@ -21,6 +21,7 @@ import './GoalPlace'
 import './GoalBreakFromAbove'
 import './JankyGoalComposite'
 import './GoalXZMaintainY'
+import './GoalPlaceBlock'
 
 /**
  * An abstract Goal for pathing, can be anything from a specific block to just a Y coordinate.
@@ -58,7 +59,9 @@ export interface GoalJSON {
 export {
   registerGoalCodec,
   goalFromJSON,
+  goalIsInGoal,
   setGoalSettings,
   getGoalSettings,
   withGoalSettings
 } from './goalSupport'
+export type { WorldAwareGoal } from './goalSupport'
