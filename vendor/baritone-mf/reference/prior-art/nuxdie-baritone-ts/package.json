@@ -1,0 +1,58 @@
+{
+  "name": "baritone-ts",
+  "version": "2.0.0",
+  "description": "Baritone-quality pathfinding for Mineflayer in TypeScript",
+  "main": "dist/index.js",
+  "exports": {
+    "bun": "./src/index.ts",
+    "import": "./dist/index.js",
+    "default": "./dist/index.js"
+  },
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/WiegerWolf/baritone-ts.git"
+  },
+  "bugs": {
+    "url": "https://github.com/WiegerWolf/baritone-ts/issues"
+  },
+  "homepage": "https://github.com/WiegerWolf/baritone-ts#readme",
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc -w",
+    "test": "bun test",
+    "test:watch": "bun test --watch",
+    "test:coverage": "bun test --coverage",
+    "lint": "eslint src/**/*.ts",
+    "postinstall": "patch-package"
+  },
+  "keywords": [
+    "minecraft",
+    "mineflayer",
+    "pathfinding",
+    "baritone",
+    "astar"
+  ],
+  "license": "AGPL-3.0",
+  "dependencies": {
+    "mineflayer": ">=4.0.0",
+    "prismarine-block": "^1.0.0",
+    "prismarine-world": "^3.0.0",
+    "vec3": "^0.1.0"
+  },
+  "devDependencies": {
+    "@semantic-release/changelog": "^6.0.3",
+    "@semantic-release/git": "^10.0.1",
+    "@types/bun": "latest",
+    "@types/node": "^20.0.0",
+    "patch-package": "^8.0.1",
+    "semantic-release": "^25.0.2",
+    "typescript": "^5.0.0"
+  },
+  "peerDependencies": {
+    "mineflayer": ">=4.0.0"
+  }
+}

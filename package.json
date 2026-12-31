@@ -15,9 +15,11 @@
     "node": ">=22.18.0"
   },
   "scripts": {
-    "test": "node --test",
+    "test": "node --test tests/",
     "typecheck": "tsc --noEmit",
-    "check": "tsc --noEmit && node --test",
+    "check": "tsc --noEmit && node --test tests/",
+    "build:baritone": "npm --prefix vendor/baritone-mf run build",
+    "test:baritone": "npm --prefix vendor/baritone-mf test",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "smoke": "node scripts/smoke.ts",
@@ -33,6 +35,7 @@
     "@earendil-works/chord": "^1.10.0",
     "@earendil-works/pi-ai": "^1.10.0",
     "@earendil-works/pi-durable": "^1.10.0",
+    "baritone-mf": "file:vendor/baritone-mf",
     "canvas": "3.2.5",
     "gl": "8.1.6",
     "mineflayer": "^4.39.1",

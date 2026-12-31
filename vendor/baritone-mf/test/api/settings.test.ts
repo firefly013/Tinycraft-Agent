@@ -1,0 +1,175 @@
+import { describe, expect, it, vi } from 'vitest'
+import { Color, Setting, Settings, Vec3i } from '../../src/api/Settings'
+
+describe('Settings', () => {
+  it('exposes all 253 settings in declaration order', () => {
+    const settings = new Settings()
+    expect(settings.allSettings.length).toBe(253)
+    expect(Object.isFrozen(settings.allSettings)).toBe(true)
+  })
+
+  it('registers unique names and a lowercase lookup map', () => {
+    const settings = new Settings()
+    const names = settings.allSettings.map(s => s.getName())
+    expect(new Set(names).size).toBe(253)
+    expect(new Set(names.map(n => n.toLowerCase())).size).toBe(253)
+    for (const setting of settings.allSettings) {
+      expect(setting.getName()).toBeTruthy()
+      expect(settings.byLowerName.get(setting.getName().toLowerCase())).toBe(setting)
+      expect(setting.description.length).toBeGreaterThan(0)
+    }
+    expect(settings.byLowerName.has('allow\u0131nventory')).toBe(false)
+  })
+
+  it('matches the default values from Settings.java', () => {
+    const settings = new Settings()
+
+    expect(settings.allowBreak.value).toBe(true)
+    expect(settings.allowSprint.value).toBe(true)
+    expect(settings.allowPlace.value).toBe(true)
+    // Verified in reference/baritone Settings.java: these three differ from the
+    // examples that were once quoted in the task brief.
+    expect(settings.allowSwimming.value).toBe(false)
+    expect(settings.allowParkour.value).toBe(false)
+    expect(settings.allowParkourPlace.value).toBe(false)
+    expect(settings.allowInventory.value).toBe(false)
+    expect(settings.maxFallHeightNoWater.value).toBe(3)
+    expect(settings.blockPlacementPenalty.value).toBe(20)
+    expect(settings.primaryTimeoutMS.value).toBe(500)
+    expect(settings.failureTimeoutMS.value).toBe(2000)
+    expect(settings.planAheadPrimaryTimeoutMS.value).toBe(4000)
+    expect(settings.planAheadFailureTimeoutMS.value).toBe(5000)
+
+    // Additional spot checks across every value category.
+    expect(settings.allowWaterBucketFall.value).toBe(true)
+    expect(settings.allowParkourAscend.value).toBe(true)
+    expect(settings.allowDiagonalDescend.value).toBe(false)
+    expect(settings.allowDiagonalAscend.value).toBe(false)
+    expect(settings.allowDownward.value).toBe(true)
+    expect(settings.allowJumpAtBuildLimit.value).toBe(false)
+    expect(settings.allowJumpAt256.value).toBe(false)
+    expect(settings.allowVines.value).toBe(false)
+    expect(settings.allowWalkOnBottomSlab.value).toBe(true)
+    expect(settings.blockReachDistance.value).toBe(4.5)
+    expect(settings.blockBreakSpeed.value).toBe(6)
+    expect(settings.costHeuristic.value).toBe(3.563)
+    expect(settings.maxFallHeightBucket.value).toBe(20)
+    expect(settings.pathingMapLoadFactor.value).toBe(0.75)
+    expect(settings.movementTimeoutTicks.value).toBe(100)
+    expect(settings.cachedChunksExpirySeconds.value).toBe(-1)
+    expect(settings.elytraNetherSeed.value).toBe(146008555100680)
+    expect(settings.elytraTimeBetweenCacheCullSecs.value).toBe(180)
+    expect(settings.elytraAllowEmergencyLand.value).toBe(true)
+    expect(settings.elytraAllowAboveBuildLimit.value).toBe(true)
+    expect(settings.elytraLongDistanceThreshold.value).toBe(500)
+    expect(settings.allowWalkOnMagmaBlocks.value).toBe(false)
+    expect(settings.prefix.value).toBe('#')
+    expect(settings.schematicFallbackExtension.value).toBe('schematic')
+    expect(settings.axisHeight.value).toBe(120)
+    expect(settings.legitMineYLevel.value).toBe(-59)
+    expect(settings.mineDropLoiterDurationMSThanksLouca.value).toBe(250)
+    expect(settings.farmMaxScanSize.value).toBe(256)
+    expect(settings.exploreMaintainY.value).toBe(64)
+
+    expect(settings.acceptableThrowawayItems.value).toEqual(['dirt', 'cobblestone', 'netherrack', 'stone'])
+    expect(settings.blocksToAvoid.value).toEqual(['tripwire'])
+    expect(settings.blocksToAvoidBreaking.value).toEqual(['crafting_table', 'furnace', 'chest', 'trapped_chest'])
+    expect(settings.allowBreakAnyway.value).toEqual([])
+    expect(settings.blocksToDisallowBreaking.value).toEqual([])
+    expect(settings.buildIgnoreBlocks.value).toEqual([])
+    expect(settings.buildSkipBlocks.value).toEqual([])
+    expect(settings.okIfAir.value).toEqual([])
+    expect(settings.buildIgnoreProperties.value).toEqual([])
+    expect(settings.buildSubstitutes.value).toEqual(new Map())
+    expect(settings.buildValidSubstitutes.value).toEqual(new Map())
+    expect(settings.buildSchematicRotation.value).toBe('NONE')
+    expect(settings.buildSchematicMirror.value).toBe('NONE')
+    expect(settings.buildRepeat.value).toBeInstanceOf(Vec3i)
+    expect(settings.buildRepeat.value.x).toBe(0)
+    expect(settings.buildRepeat.value.y).toBe(0)
+    expect(settings.buildRepeat.value.z).toBe(0)
+    expect(settings.colorCurrentPath.value).toBeInstanceOf(Color)
+    expect(settings.colorCurrentPath.value.r).toBe(255)
+    expect(settings.colorCurrentPath.value.g).toBe(0)
+    expect(settings.colorCurrentPath.value.b).toBe(0)
+    expect(settings.colorNextPath.value.toString()).toBe('255,0,255')
+    expect(settings.colorBlocksToPlace.value.toString()).toBe('0,255,0')
+    expect(settings.colorSelectionPos2.value.toString()).toBe('255,200,0')
+  })
+
+  it('marks exactly the upstream @JavaOnly settings', () => {
+    const settings = new Settings()
+    const javaOnly = settings.allSettings.filter(s => s.isJavaOnly()).map(s => s.getName()).sort()
+    expect(javaOnly).toEqual(['allowJumpAt256', 'logger', 'notifier', 'toaster'])
+    expect(settings.allowBreak.isJavaOnly()).toBe(false)
+    expect(settings.allowJumpAt256.isJavaOnly()).toBe(true)
+  })
+
+  it('keeps settings independent per instance', () => {
+    const a = new Settings()
+    const b = new Settings()
+    a.allowBreak.value = false
+    a.blocksToAvoid.value.push('lava')
+    expect(b.allowBreak.value).toBe(true)
+    expect(b.blocksToAvoid.value).toEqual(['tripwire'])
+  })
+
+  it('supports reset, get, consumer and validator on Setting', () => {
+    const consumer = vi.fn()
+    const setting = new Setting<number>(5, 'desc', { validator: (v: number) => v >= 0, consumer })
+    expect(setting.value).toBe(5)
+    expect(setting.get()).toBe(5)
+    expect(setting.description).toBe('desc')
+
+    setting.value = 7
+    expect(setting.value).toBe(7)
+    expect(consumer).toHaveBeenCalledTimes(1)
+    expect(consumer).toHaveBeenCalledWith(7)
+
+    expect(() => { setting.value = -1 }).toThrow()
+    expect(setting.value).toBe(7)
+    expect(consumer).toHaveBeenCalledTimes(1)
+
+    setting.reset()
+    expect(setting.value).toBe(5)
+    expect(setting.defaultValue).toBe(5)
+  })
+
+  it('rejects null or undefined initial values', () => {
+    expect(() => new Setting<unknown>(null)).toThrow()
+    expect(() => new Setting<unknown>(undefined)).toThrow()
+  })
+
+  it('exposes a java-style type name on Setting', () => {
+    const settings = new Settings()
+    expect(settings.allowBreak.getType()).toBe('Boolean')
+    expect(settings.maxFallHeightNoWater.getType()).toBe('Integer')
+    expect(settings.blockPlacementPenalty.getType()).toBe('Double')
+    expect(settings.blockReachDistance.getType()).toBe('Float')
+    expect(settings.primaryTimeoutMS.getType()).toBe('Long')
+    expect(settings.prefix.getType()).toBe('String')
+    expect(settings.blocksToAvoid.getType()).toBe('List<Block>')
+    expect(settings.acceptableThrowawayItems.getType()).toBe('List<Item>')
+    expect(settings.buildIgnoreProperties.getType()).toBe('List<String>')
+    expect(settings.buildSubstitutes.getType()).toBe('Map<Block, List<Block>>')
+    expect(settings.buildRepeat.getType()).toBe('Vec3i')
+    expect(settings.colorCurrentPath.getType()).toBe('Color')
+    expect(settings.buildSchematicRotation.getType()).toBe('Rotation')
+    expect(settings.buildSchematicMirror.getType()).toBe('Mirror')
+  })
+
+  it('exposes Color and Vec3i constants matching java.awt.Color and Vec3i', () => {
+    expect(Color.RED.toString()).toBe('255,0,0')
+    expect(Color.MAGENTA.toString()).toBe('255,0,255')
+    expect(Color.GREEN.toString()).toBe('0,255,0')
+    expect(Color.BLUE.toString()).toBe('0,0,255')
+    expect(Color.CYAN.toString()).toBe('0,255,255')
+    expect(Color.BLACK.toString()).toBe('0,0,0')
+    expect(Color.ORANGE.toString()).toBe('255,200,0')
+    const vec = new Vec3i(1, -2, 3)
+    expect(vec.getX()).toBe(1)
+    expect(vec.getY()).toBe(-2)
+    expect(vec.getZ()).toBe(3)
+    expect(vec.toString()).toBe('1,-2,3')
+  })
+})

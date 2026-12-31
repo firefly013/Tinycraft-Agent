@@ -1,0 +1,14 @@
+baritone-mf
+===========
+
+This project is a TypeScript port of Baritone to the Mineflayer bot framework.
+
+Portions of this software are derived from Baritone:
+  https://github.com/cabaletta/baritone
+  Copyright (C) 2018-2026 Leijurv and contributors
+  Licensed under the GNU Lesser General Public License v3.0 (LGPL-3.0).
+
+Reference source: cabaletta/baritone branch 1.21.4, commit 1119b73.
+
+baritone-mf is distributed under the GNU Lesser General Public License v3.0.
+See LICENSE for the full license text.

@@ -5,7 +5,7 @@ set -e
 ROOT=$(git rev-parse --show-toplevel)
 cd "$ROOT"
 
-files=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.(ts|tsx|js|mjs|cjs|json|md|ya?ml)$' || true)
+files=$(git diff --cached --name-only --diff-filter=ACMR | grep -E '\.(ts|tsx|js|mjs|cjs|json|md|ya?ml)$' | grep -v '^vendor/' || true)
 [ -z "$files" ] && exit 0
 
 oldIFS=$IFS
