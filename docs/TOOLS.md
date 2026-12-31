@@ -2,7 +2,7 @@
 
 本文档讲模型和身体之间的工具契约：一次调用如何被接受和回报、槽位地址与观察守卫怎么工作、22 个核心工具与 8 个可选建筑工具各自做什么、常见任务怎么串起来，以及容易踩的坑。
 
-动作工具的**脚本形式**（在 `RunScript` 里 `await 动作名({...})`）与直接调用同名工具共享参数校验和身体原语；脚本包装层的完整接口、错误类型、挂起与教程见 [`RUNSCRIPT.md`](RUNSCRIPT.md)，本文档不重复那一层。建筑 8 个工具的完整流程与施工语义见 [`BUILDING.md`](BUILDING.md)；下界三个脚本的详细流程与备料见 [`NETHER.md`](NETHER.md)。
+动作工具的**脚本形式**（在 `RunScript` 里 `await 动作名({...})`）与直接调用同名工具共享参数校验和身体原语；`RunScript` 在机器人进程内运行，直接持有真实 Mineflayer `bot` 并保留受控便利层，脚本层完整接口、错误类型、挂起与教程见 [`RUNSCRIPT.md`](RUNSCRIPT.md)，本文档不重复那一层。建筑 8 个工具的完整流程与施工语义见 [`BUILDING.md`](BUILDING.md)；下界三个脚本的详细流程与备料见 [`NETHER.md`](NETHER.md)。
 
 ## 1. 工具面总览
 
@@ -34,8 +34,8 @@
   - 同一个动作还在跑时再次下发：返回 `已在跑（N 秒）`，不重复执行；
   - 别的动作占着身体：返回 `身体正忙：<反射或动作名> 还在跑，已经 N 秒；等它完成或先 Stop。`。
 - 本地工具（`Finish`、`Stop`、`UpdateGoal`、`findBlock` 以及 6 个建筑本地工具）不占身体，结果立刻返回；`Finish`、`DesignBuild`、`SendToSubagent` 等返回时可以带「本轮结束」标记。
-- Runner 不设通用动作硬超时；具体动作原语按各自操作流程处理等待与失败边界（见下文各工具与 `RUNSCRIPT.md` / `NETHER.md` / `BUILDING.md`）；`RunScript` 的总墙钟由调用方在 `timeoutSeconds` 里显式指定。
-- 动作抛出异常时不会杀掉进程：完成事件带 `执行出错：<消息>`。
+- Runner 不设通用动作硬超时；具体动作原语按各自操作流程处理等待与失败边界（见下文各工具与 `RUNSCRIPT.md` / `NETHER.md` / `BUILDING.md`）；`RunScript` 的总墙钟由调用方在 `timeoutSeconds` 里显式指定，它不能打断同步阻塞代码。
+- 工具主流程与受控动作抛出的异常会被捕获，不会杀掉进程：完成事件带 `执行出错：<消息>`；`RunScript` 的原始 `bot`/`signal` 监听器与浮动 Promise 拒绝例外见 4.4。
 
 ### 2.3 抢占、续做与有序停止
 
@@ -59,7 +59,7 @@
 | `moveItem`                                               | 否             | 不自动重放                                                                       |
 | `inspectItem`                                            | 否             | 只读，但按动作处理，不续做                                                       |
 | `inventory`                                              | 否             | 不自动重放                                                                       |
-| `RunScript`                                              | 是（挂起续做） | 脚本进程保留，从正在等待的调用继续；见 `RUNSCRIPT.md`                            |
+| `RunScript`                                              | 是（挂起续做） | 脚本会话保留，从正在等待的受控调用继续；见 `RUNSCRIPT.md`                        |
 | `BuildNetherPortal` / `FindFortress` / `TradeWithPiglin` | 是（检查点）   | 见 `NETHER.md`                                                                   |
 | `BuildAt`                                                | 是（检查点）   | 按批次/步骤继续；见 `BUILDING.md`                                                |
 | `UndoBuild`                                              | 否             | 还原跑一半比不跑更糟                                                             |
@@ -146,7 +146,7 @@
 
 ### 4.4 脚本与下界脚本
 
-- **`RunScript({ code, timeoutSeconds })`**：完整参考与教程见 [`RUNSCRIPT.md`](RUNSCRIPT.md)。
+- **`RunScript({ code, timeoutSeconds })`**：在机器人进程内的 vm 上下文运行 JavaScript；全局 `bot` 是当前连接的真实 Mineflayer 对象（全部同步/异步方法、属性、事件、插件与 `_client`），同时保留同名动作函数、`observe()`/`locateBlock()`、`print`/`sleep`、`reflexes.claim/release` 受控便利层。脚本按可信代码运行，不是安全沙箱；同步阻塞代码无法被超时或 Stop 打断。直接操作 `bot`（原始 bot 路径）绕过全部受控层校验与守卫（观察守卫、挖前/液体/不可破坏等原语守卫、回执校验、串行队列、挂起、检查点与 `Stop` 清理），与受控动作函数混用时脚本需自行避免冲突；需独占身体时用 `reflexes.claim()`；受控动作函数仍共享本文档的参数校验与语义。受控动作异常与注入 `setTimeout`/`setInterval`/`queueMicrotask` 回调抛出的同步异常归入脚本失败回执（`sleep` 不是回调异常来源；`queueMicrotask` 不可取消，会话结束后排入/执行的异常被忽略；会话结束时未决 `sleep` 以 `failed` 拒绝，`setTimeout`/`setInterval` 只清理、不拒绝脚本自建的 Promise，`finally` 不保证执行，可取消等待/清理用 `sleep` 或 `signal`）；任何未 await/未 catch 的浮动 Promise 拒绝（含注入 API、动作函数、`sleep` 返回的 Promise 或原始 `bot` 调用）不归属脚本会话，按宿主 `unhandledRejection` 传播；直接挂在原始 `bot` / `bot._client` 上的监听器异常与 `signal` 的 `abort` 监听器抛错不被捕获，按宿主 `uncaughtException` 传播，可能带崩整个进程，脚本应在监听器内 `try/catch` 并用 `signal` 清理。完整参考与教程见 [`RUNSCRIPT.md`](RUNSCRIPT.md)。
 - **`BuildNetherPortal`、`FindFortress`、`TradeWithPiglin`**：完整参考与备料/流程见 [`NETHER.md`](NETHER.md)。
 
 ## 5. 本地/查询工具参考
@@ -220,7 +220,7 @@
 
 ### 7.5 需要连续步骤时
 
-多步逻辑（循环收集、先观察再决定、出错重试、临时接管反射、等待轮询）用 `RunScript` 把这些工具函数串起来；完整语法与示例见 [`RUNSCRIPT.md`](RUNSCRIPT.md)。脚本内部动作和直接调用同名工具共享本文档的参数与语义。
+多步逻辑（循环收集、先观察再决定、出错重试、临时接管反射、等待轮询）用 `RunScript` 把这些工具函数串起来，也可以直接操作全局 `bot` 使用完整 Mineflayer 能力；完整语法与示例见 [`RUNSCRIPT.md`](RUNSCRIPT.md)。脚本内部动作和直接调用同名工具共享本文档的参数与语义；直接操作 `bot`（原始 bot 路径）绕过全部受控层校验与守卫（观察守卫、挖前/液体/不可破坏等原语守卫、回执校验、串行队列、挂起、检查点与 `Stop` 清理），与受控动作函数混用时脚本需自行避免冲突。
 
 ## 8. 常见陷阱
 
