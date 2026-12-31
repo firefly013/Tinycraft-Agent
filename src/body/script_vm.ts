@@ -368,6 +368,7 @@ export function createScriptVm(callbacks: ScriptVmCallbacks): ScriptVm {
     const id = ++nextTimerId;
     const fn = callback as (...values: unknown[]) => unknown;
     const fire = (): void => {
+      if (closed) return;
       if (kind === 'timeout') timers.delete(id);
       try {
         fn(...args);
@@ -393,6 +394,7 @@ export function createScriptVm(callbacks: ScriptVmCallbacks): ScriptVm {
     if (closed) return;
     const fn = callback as () => unknown;
     globalThis.queueMicrotask(() => {
+      if (closed) return;
       try {
         fn();
       } catch (error: unknown) {
@@ -458,10 +460,30 @@ export function createScriptVm(callbacks: ScriptVmCallbacks): ScriptVm {
         return { ok: false, error: info };
       }
       try {
-        const value: unknown = await script.runInContext(context);
-        return { ok: true, returned: formatReturned(value) };
+        // 跨 realm Promise 的 await 会多出一个微任务；直接在脚本 Promise 的结算回调里 close，
+        // 保证主函数返回后立刻置 closed，后续排入的微任务不会把成功会话改写成失败。
+        const scriptPromise = script.runInContext(context) as Promise<unknown>;
+        return await new Promise<ScriptVmOutcome>((resolve, reject) => {
+          scriptPromise.then(
+            (value: unknown) => {
+              try {
+                const outcome: ScriptVmOutcome = { ok: true, returned: formatReturned(value) };
+                close();
+                resolve(outcome);
+              } catch (error: unknown) {
+                close();
+                reject(error);
+              }
+            },
+            (error: unknown) => {
+              // 运行期抛出的 SyntaxError（例如 JSON.parse 失败）保持 runtime，不冒充编译期语法错误。
+              const outcome: ScriptVmOutcome = { ok: false, error: errorInfo(error, code) };
+              close();
+              resolve(outcome);
+            },
+          );
+        });
       } catch (error: unknown) {
-        // 运行期抛出的 SyntaxError（例如 JSON.parse 失败）保持 runtime，不冒充编译期语法错误。
         return { ok: false, error: errorInfo(error, code) };
       }
     } finally {

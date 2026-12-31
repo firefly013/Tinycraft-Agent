@@ -343,6 +343,51 @@ test('vm queueMicrotask 回调异常归入 onCallbackError', async () => {
   assert.equal(info?.source, '  microMissing();');
 });
 
+test('vm 会话结束后的晚到微任务异常被忽略', async () => {
+  {
+    const bot = makeBot();
+    const { callbacks, errors } = baseCallbacks(bot);
+    const vm = createScriptVm(callbacks);
+    const outcome = await withTimeout(
+      vm.run(
+        [
+          'queueMicrotask(() => {',
+          '  queueMicrotask(() => {',
+          "    throw new Error('late');",
+          '  });',
+          '});',
+          "return 'ok';",
+        ].join('\n'),
+      ),
+      1000,
+      '正常返回后的晚到微任务',
+    );
+    assert.equal(returnedOf(outcome), 'ok');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(errors, []);
+  }
+
+  {
+    const bot = makeBot();
+    const { callbacks, errors } = baseCallbacks(bot);
+    const vm = createScriptVm(callbacks);
+    const p = vm.run(
+      [
+        'queueMicrotask(() => {',
+        "  throw new Error('late-after-terminate');",
+        '});',
+        'await sleep(10000);',
+        "return 'slept';",
+      ].join('\n'),
+    );
+    vm.terminate();
+    const outcome = await withTimeout(p, 1000, 'terminate 后晚到微任务');
+    assert.equal(failureOf(outcome).kind, 'failed');
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.deepEqual(errors, []);
+  }
+});
+
 test('vm importModule 归一化 CJS/ESM 并拒绝非法说明符', async () => {
   const bot = makeBot();
   const { callbacks } = baseCallbacks(bot);
