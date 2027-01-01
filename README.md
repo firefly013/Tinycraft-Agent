@@ -18,7 +18,7 @@ _一个动作一轮 · 身体与大脑分离 · 工具即边界_
 
 > 让语言模型通过「一个动作一轮」的协议控制 Minecraft 角色：模型只选工具和参数，工具只校验输入，反射层负责需要即时接管的身体反应，控制面保证同一时刻只有一个执行者。
 
-Tinycraft-Agent 把自由度收得很小：**工具面最小、控制流显式、所有状态可观察**。它跑在真实的 Minecraft Java 服务器上，代码尽量保持小、直、可读。
+Tinycraft-Agent 的原则是：**工具面最小、控制流显式、所有状态可观察**。它跑在真实的 Minecraft Java 服务器上，代码尽量保持小、直、可读。
 
 ---
 
@@ -47,7 +47,7 @@ Tinycraft-Agent 把自由度收得很小：**工具面最小、控制流显式�
 - **工具面最小**：18 个动作工具 + 4 个本地/查询工具；配置了 `mc-build` 后再多 8 个建筑工具。模型能做的事，就是它看到的。
 - **控制面显式**：谁在动身体、结果是否过期、被打断的动作怎么续做，全部落在一台纯函数状态机里，而不是散落在 prompt 和 `try/catch` 中。
 - **反射与模型解耦**：落地水、自动战斗、打不过时的逃跑、自动进食、狩猎补给、空闲拾取由身体自己处理，不唤醒模型（但会在上下文里留一条记录），也不靠模型"记得"。
-- **脚本执行**：`RunScript` 让模型写一段 JavaScript，在受控沙箱里连续调用现有动作原语；脚本是一个可挂起的身体动作，反射抢占时暂停、结束后继续，也可在作用域内声明负责某类自动反射。
+- **脚本执行**：`RunScript` 让模型写一段 JavaScript，在机器人进程内的 vm 上下文运行；全局 `bot` 是当前连接的真实 Mineflayer 对象（全部同步/异步方法、属性、事件、插件与 `_client`），同时保留同名动作函数、`observe()`/`locateBlock()`、`print`/`sleep`、`reflexes.claim/release` 等受控便利层。脚本是一个可挂起的身体动作，反射抢占时暂停受控调用、结束后继续，也可在作用域内声明负责某类自动反射；脚本按可信代码运行，不是安全沙箱，同步阻塞代码无法被超时或 Stop 打断。受控动作与注入定时器/微任务回调的同步异常归入脚本失败回执（`sleep` 不是回调异常来源；`queueMicrotask` 不可取消，会话结束后排入/执行的微任务异常被忽略）；任何未 await/未 catch 的浮动 Promise 拒绝（含注入 API、动作函数、`sleep` 返回的 Promise 或原始 `bot` 调用）不归属脚本会话，按宿主 unhandledRejection 传播；原始 `bot`/`bot._client` 监听器与 `signal` 的 `abort` 监听器抛错也不被捕获，按宿主 uncaughtException 传播，可能带崩整个进程，脚本应在监听器内 `try/catch` 并用 `signal` 清理。
 - **会盖房子**：主模型派单、完整审稿、打回或接受；子模型按持久 Session ID 持续修改，身体负责施工。
 - **一切可观察**：每次控制面转移、每次请求、每条工具回执都有结构化日志与轨迹。
 
@@ -55,17 +55,17 @@ Tinycraft-Agent 把自由度收得很小：**工具面最小、控制流显式�
 
 ### 文档索引
 
-| 文档                                           | 内容                                                                             |
-| ---------------------------------------------- | -------------------------------------------------------------------------------- |
-| [`docs/RUNSCRIPT.md`](docs/RUNSCRIPT.md)       | `RunScript` 标准库参考与教程：执行模型、动作函数、观测对象、错误、反射覆盖与示例 |
-| [`docs/TOOLS.md`](docs/TOOLS.md)               | 工具系统参考与教程：调用契约、槽位地址与观察守卫、各工具语义、常见任务流程与陷阱 |
-| [`docs/BUILDING.md`](docs/BUILDING.md)         | 建筑系统参考与教程：主模型/子模型工具、蓝图与会话、审稿、施工、撤销与冒烟        |
-| [`docs/NETHER.md`](docs/NETHER.md)             | 下界里程碑参考与教程：备料、建门、找要塞、猪灵交易与验收                         |
-| [`docs/OPERATIONS.md`](docs/OPERATIONS.md)     | 配置、环境变量、日志、管理口、运维脚本与冒烟测试参考                             |
-| [`docs/PROTOCOL.md`](docs/PROTOCOL.md)         | 传输协议 Phase 0 骨架：JSON-RPC 2.0 over WebSocket、错误码与 schema              |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 设计思想、控制面、事件与反射机制                                                 |
-| [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md)   | 开发规范与改动定位                                                               |
-| [`CONTEXT.md`](CONTEXT.md)                     | 业务术语表                                                                       |
+| 文档                                           | 内容                                                                                                        |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [`docs/RUNSCRIPT.md`](docs/RUNSCRIPT.md)       | `RunScript` 参考与教程：进程内执行模型、真实 Mineflayer `bot`、受控动作函数、观测对象、错误、反射覆盖与示例 |
+| [`docs/TOOLS.md`](docs/TOOLS.md)               | 工具系统参考与教程：调用契约、槽位地址与观察守卫、各工具语义、常见任务流程与陷阱                            |
+| [`docs/BUILDING.md`](docs/BUILDING.md)         | 建筑系统参考与教程：主模型/子模型工具、蓝图与会话、审稿、施工、撤销与冒烟                                   |
+| [`docs/NETHER.md`](docs/NETHER.md)             | 下界里程碑参考与教程：备料、建门、找要塞、猪灵交易与验收                                                    |
+| [`docs/OPERATIONS.md`](docs/OPERATIONS.md)     | 配置、环境变量、日志、管理口、运维脚本与冒烟测试参考                                                        |
+| [`docs/PROTOCOL.md`](docs/PROTOCOL.md)         | 传输协议 Phase 0 骨架：JSON-RPC 2.0 over WebSocket、错误码与 schema                                         |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 设计思想、控制面、事件与反射机制                                                                            |
+| [`docs/CONVENTIONS.md`](docs/CONVENTIONS.md)   | 开发规范与改动定位                                                                                          |
+| [`CONTEXT.md`](CONTEXT.md)                     | 业务术语表                                                                                                  |
 
 ## 一次动作的生命周期
 
@@ -98,7 +98,7 @@ interface ControlState {
 
 - **抢占**：更高优先级的反射可以拿走身体；只有登记了 `resume` 钩子的模型动作才会被存进 `pendingResume`。
 - **让位**：标了 `yieldToModel` 的反射（拾取）在模型要动手时立刻退出。
-- **续做**：工具在执行中上报检查点；反射结束后，身体按 `resume` 钩子接着做，而不是重放整个动作。控制面只负责存 `pendingResume`。脚本动作还能原地挂起：反射结束后从正在等待的原调用继续，不重放整个脚本。
+- **续做**：工具在执行中上报检查点；反射结束后，身体按 `resume` 钩子接着做，而不是重放整个动作。控制面只负责存 `pendingResume`。脚本动作还能原地挂起：反射抢占时暂停正在等待的受控调用，反射结束后从原处继续，不重放整个脚本；脚本直接操作 `bot` 不受挂起控制。
 
 ### 反射：不唤醒模型的自动层
 
@@ -113,7 +113,7 @@ interface ControlState {
 
 反射触发是 **L5 静默事件**：不唤醒模型，但会作为一条记录写进上下文，下一次请求能看到。危险进入/解除本身也是记录级事件（L2），逃跑由反射处理，不唤醒模型。所有事件文本只写一次；唤醒是独立信号，只在模型当下可行动时启动运行。
 
-脚本可以用 `reflexes.claim("combat", "flee", "eat", "hunt", "pickup", "mlg")` 在作用域内声明自己负责这些自动反射（含关闭自动落地垫），结束时自动释放。
+脚本可以用 `reflexes.claim("combat", "flee", "eat", "hunt", "pickup", "mlg")` 在作用域内声明自己负责这些自动反射（含关闭自动落地垫），结束时自动释放。脚本直接操作 `bot`（原始 bot 路径）绕过全部受控层校验与守卫——观察守卫、挖前/液体/不可破坏等原语守卫、回执校验、串行队列、挂起、检查点与 `Stop` 清理——与受控动作函数混用时脚本需自行避免冲突；需要独占身体时同样应先用 `reflexes.claim(...)` 声明。
 
 ## 工具面
 
@@ -135,7 +135,7 @@ interface ControlState {
 | `moveItem`          | 按槽位地址移动/合并/交换物品                                                                                                                                                                                                                                                                                        |    —     |
 | `inspectItem`       | 按槽位地址查看物品附加详情（只读）                                                                                                                                                                                                                                                                                  |    —     |
 | `inventory`         | 按槽位地址装备/吃/丢弃                                                                                                                                                                                                                                                                                              |    —     |
-| `RunScript`         | 在身体侧沙箱运行 JavaScript，连续调用同名动作函数；`timeoutSeconds` 指定墙钟超时（无调用次数上限）；可用 `observe()`/`locateBlock()` 只读观测与 `reflexes.claim()` 覆盖反射                                                                                                                                         | 挂起续做 |
+| `RunScript`         | 在机器人进程内运行 JavaScript，直接使用真实 Mineflayer `bot`（全部方法/属性/事件/插件/`_client`），并保留同名动作函数、`observe()`/`locateBlock()`、`print`/`sleep`、`reflexes.claim()` 受控便利层；`timeoutSeconds` 指定墙钟超时（无调用次数上限）；不是安全沙箱，同步阻塞无法被超时或 Stop 打断                   | 挂起续做 |
 | `findBlock`         | 查询已加载区块最近的方块（坐标/距离/方向）                                                                                                                                                                                                                                                                          |    —     |
 | `BuildNetherPortal` | 自动选址、浇筑、点亮并进入下界（单用途脚本）                                                                                                                                                                                                                                                                        | 断点续做 |
 | `FindFortress`      | 下界直线搜索要塞/刷怪笼/烈焰人并报告                                                                                                                                                                                                                                                                                | 断点续做 |
@@ -146,7 +146,7 @@ interface ControlState {
 
 执行契约：占身体的工具立刻返回 `Accepted`；完成/失败通过事件回报。
 
-`RunScript` 的完整标准库参考、全部动作函数签名、观测对象结构与教程见 [`docs/RUNSCRIPT.md`](docs/RUNSCRIPT.md)。工具调用契约、槽位地址与观察守卫、各工具行为与任务流程见 [`docs/TOOLS.md`](docs/TOOLS.md)，下界三个脚本见 [`docs/NETHER.md`](docs/NETHER.md)。
+`RunScript` 的完整参考（进程内真实 `bot`、运行支持接口、全部动作函数签名、观测对象结构与教程）见 [`docs/RUNSCRIPT.md`](docs/RUNSCRIPT.md)。工具调用契约、槽位地址与观察守卫、各工具行为与任务流程见 [`docs/TOOLS.md`](docs/TOOLS.md)，下界三个脚本见 [`docs/NETHER.md`](docs/NETHER.md)。
 
 ### 建筑（可选，需要外部 `mc-build`）
 
@@ -201,7 +201,7 @@ Roadmap 的下界链路是一条可复现的端到端能力：备料 → `BuildN
 
 ## 安全边界
 
-Agent 会挖穿地形，所以"挖开之后会发生什么"必须先算清楚：
+Agent 会挖穿地形，所以"挖开之后会发生什么"必须先算清楚。以下挖掘、采集、放置、竖井下潜与寻路的提前拒绝和液体安全判定适用于工具与脚本里的受控动作函数（受控便利层）；脚本直接操作真实 `bot` 的原始 bot 路径不经过这些守卫。
 
 - **挖不动的方块提前拒绝**：液体、基岩、传送门框、命令方块等直接返回原因，不让 `dig` 白等超时；
 - **统一液体安全判定**：挖掘、采集、放置、寻路挖路共用 `blockOpensLiquidRisk`——动作前一刻按真实方块算出机器人动作后可能占据或坠落的格子，再从这些格子反向洪水填充追踪可能流来的液体（向下直落、水平扩散；默认不设访问格数上限，显式 `maxVisited` 仍可用；水平上限 7 格由水与岩浆共用——岩浆实际 3 格，4–7 格保守拒绝，是否按液体拆分待用户裁决；反向向上追 24 格是既有上限、待裁决；单次调用同一格方块只读一次），会流到身体就由工具内部跳过目标或中止换位；液体破坏守卫在主线程执行侧（每次挖掘前）与 path worker 搜索侧（A*）都用同一完整判定，守卫按世界版本 `revision` 缓存方块读取与判定结果（方块更新、区块装卸、缓存更新/驱逐、维度切换使版本递增并整体失效），未加载或不可读的区块保守拒绝破坏，拒挖时停止当前挖掘并取消/重算路径；实测冷启动约 1–1.8ms/3738 次读取、同版本热命中约 0.001ms/0 次读取、相邻目标约 0.72ms/440 次读取（单次实测事实，不是绝对性能承诺）；
@@ -305,7 +305,7 @@ src/shared/       工具声明、参数校验、LiveState 结构与渲染
 src/agent/        pi-durable 装配、Runner、会话与日志
 src/body/         工具对应的身体实现、mineflayer 原语、反射、每轮快照
 src/body/portal.ts / fortress.ts / trade.ts  下界三个单用途脚本
-src/body/script.ts / script_child.ts          脚本沙箱与子进程入口（RunScript）
+src/body/script.ts / script_vm.ts             进程内脚本会话与 vm 上下文（RunScript）
 src/body/hazards.ts / landing.ts             有害方块表、落地垫表
 src/body/vision/  截图管线（prismarine-viewer + GL）
 src/protocol/     JSON-RPC 2.0 over WebSocket 传输骨架、错误码与 schema（见 docs/PROTOCOL.md）
@@ -335,7 +335,7 @@ SMOKE_FRESH=1 npm run smoke:nether  # 固定种子、空背包、无作弊，真
 
 `smoke:portal` / `smoke:mlg` / `smoke:goto` / `smoke:nether` 需要服务器开 RCON：`RCON_PORT`（默认 25575）、`RCON_PASSWORD`（默认 `tinycraft`）。`smoke:goto` 不接模型，会在测试区（X≈4000–5600 / Z≈4000–5600）布置并覆盖结构、临时改 difficulty/自然回血/昼夜规则后恢复，可用 `--only=场景名,...` 筛选。`smoke:nether` 还要求一个全新世界（固定 `level-seed`、`allow-cheats=false`、玩家不是 op、`keepInventory=false`、`difficulty=easy/normal`、`allow-nether=true`）；`SMOKE_FRESH=1` 会先删掉该 bot 的会话库，避免继承上一轮的目标与历史。
 
-测试覆盖控制面纯函数、工具参数校验、反射仲裁、快照渲染、脚本沙箱和每个原语的错误分支。没有 mock 整个世界的"集成测试"——那类测试在这里只会骗自己。
+测试覆盖控制面纯函数、工具参数校验、反射仲裁、快照渲染、进程内脚本运行时和每个原语的错误分支。没有 mock 整个世界的"集成测试"——那类测试在这里只会骗自己。
 
 ## 扩展
 

@@ -15,6 +15,18 @@ function assertCoreTokens(text: string, label: string): void {
     'reflexes.claim',
     'reflexes.release',
     'timeoutSeconds',
+    'importModule(',
+    'importModule(specifier)',
+    'setTimeout',
+    'queueMicrotask',
+    'signal',
+    '不是安全沙箱',
+    '同步阻塞',
+    '`bot`',
+    'unhandledRejection',
+    'uncaughtException',
+    '同步异常',
+    'finally',
     'bad_argument',
     'interrupted',
     'failed',
@@ -51,6 +63,9 @@ test('模型看到的 RunScript 说明是完整标准库参考', () => {
   }
   assert.ok(description.includes('Promise<string>'));
   assert.ok(description.includes('## 动作函数'));
+  for (const obsolete of ['沙箱没有 Mineflayer', 'eval/Function/WebAssembly 被禁用']) {
+    assert.ok(!description.includes(obsolete), `RunScript 说明仍包含旧承诺：${obsolete}`);
+  }
   assertCoreTokens(description, 'RunScript 说明');
 });
 
@@ -67,5 +82,33 @@ test('docs/RUNSCRIPT.md 是完整标准库参考与教程', () => {
   ]) {
     assert.ok(doc.includes(heading), `缺少章节：${heading}`);
   }
+  for (const obsolete of ['不能接触 Mineflayer', '独立子进程']) {
+    assert.ok(!doc.includes(obsolete), `docs/RUNSCRIPT.md 仍包含旧承诺：${obsolete}`);
+  }
   assertCoreTokens(doc, 'docs/RUNSCRIPT.md');
+});
+
+test('README、ARCHITECTURE、TOOLS、CONTEXT 不再出现旧 RunScript 契约表述', () => {
+  const obsolete = [
+    '受控沙箱',
+    '隔离沙箱',
+    '脚本进程保留',
+    '不能接触 Mineflayer',
+    '独立子进程',
+    '子进程隔离',
+    '杀子进程',
+    '杀死脚本进程',
+    '空环境变量',
+  ];
+  const texts: Array<[string, string]> = [
+    ['README.md', readFileSync(new URL('../README.md', import.meta.url), 'utf8')],
+    ['docs/ARCHITECTURE.md', readFileSync(new URL('../docs/ARCHITECTURE.md', import.meta.url), 'utf8')],
+    ['docs/TOOLS.md', readFileSync(new URL('../docs/TOOLS.md', import.meta.url), 'utf8')],
+    ['CONTEXT.md', readFileSync(new URL('../CONTEXT.md', import.meta.url), 'utf8')],
+  ];
+  for (const [label, text] of texts) {
+    for (const phrase of obsolete) {
+      assert.ok(!text.includes(phrase), `${label} 仍包含旧 RunScript 契约：${phrase}`);
+    }
+  }
 });

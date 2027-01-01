@@ -3690,6 +3690,37 @@ test('RunScript：身体原语可执行脚本、观测世界，登记续做/挂�
   }
 });
 
+test('RunScript：脚本直接持有当前 bot 的同步能力与底层客户端', async () => {
+  const { body } = wired();
+  try {
+    const ctx = { signal: new AbortController().signal, origin: 'model' as const, checkpoint: () => {} };
+    const result = await body.execute(
+      'RunScript',
+      {
+        code: [
+          'const ore = bot.blockAt({ x: 5, y: 62, z: 0 });',
+          'return {',
+          '  user: bot.username,',
+          '  ore: ore.name,',
+          "  hasClient: typeof bot._client === 'object',",
+          "  raw: bot === null ? 'bad' : 'ok',",
+          '};',
+        ].join('\n'),
+        timeoutSeconds: 30,
+        descriptions: '测试脚本直接持有 bot',
+      },
+      ctx,
+    );
+    assert.match(result.text, /返回值：/);
+    assert.match(result.text, /"user": "Bot"/);
+    assert.match(result.text, /"ore": "iron_ore"/);
+    assert.match(result.text, /"hasClient": true/);
+    assert.match(result.text, /"raw": "ok"/);
+  } finally {
+    body.close();
+  }
+});
+
 test('脚本覆盖名单从 REFLEXES 派生：hunt 与 mlg 均可 claim', async () => {
   const { body } = wired();
   try {

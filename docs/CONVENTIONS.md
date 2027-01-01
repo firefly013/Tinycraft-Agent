@@ -6,32 +6,32 @@
 
 改动落在哪一层是可以唯一确定的：
 
-| 你要改的                       | 去哪                                                                                                      |
-| ------------------------------ | --------------------------------------------------------------------------------------------------------- |
-| “现在谁可以动身体”             | `src/core/control.ts`                                                                                     |
-| “什么时候把模型叫醒、叫多大声” | `src/core/intake.ts` + `src/core/events.ts`                                                               |
-| “动作具体怎么做”               | `src/body/primitives.ts`                                                                                  |
-| “反射什么时候触发、谁先跑”     | `src/body/reflexes.ts` + `src/core/reflex.ts`                                                             |
-| “模型看到什么”                 | `src/body/live_state.ts` + `src/shared/live_state.ts`                                                     |
-| “模型听到什么”                 | `src/prompts.ts`                                                                                          |
-| “工具叫什么、要什么参数”       | `src/body/catalog.ts`                                                                                     |
-| 有害方块/液体                  | `src/body/hazards.ts`                                                                                     |
-| 寻路/移动与目标语义            | `src/body/navigator.ts`（vendored `baritone-mf` 唯一适配层，结构化目标/显式超时/停止/预检）               |
-| 路径上的液体破坏守卫           | `src/body/baritone_guard.ts` + `baritone_guard_worker.ts`（搜索 worker 与执行侧共用完整判定）             |
-| 落地垫倍率与选择               | `src/body/landing.ts` + `src/body/mlg.ts`                                                                 |
-| 下界建门/找要塞/交易脚本       | `src/body/portal.ts` / `fortress.ts` / `trade.ts`                                                         |
-| 通用脚本执行 / 沙箱子进程      | `src/body/script.ts` / `script_child.ts`；工具声明与文案在 `catalog.ts` / `prompts.ts`                    |
-| 脚本标准库参考与教程           | `docs/RUNSCRIPT.md`；动作清单由 `catalog.ts` 的声明与 `prompts.ts` 文案生成                               |
-| 工具契约、槽位地址与观察守卫   | `src/body/slots.ts` / `primitives.ts`；面向人文档在 `docs/TOOLS.md`                                       |
-| 不占身体的查询工具             | `src/body/ores.ts` + `src/agent/bot.ts` 的 `localTools`                                                   |
-| 每轮动态注入项目规范           | `src/agent/project_rules.ts` + `src/agent/loop.ts` 的 `rulesSection`（system 段，非 tail）                |
-| 装配                           | `src/agent/runner.ts` / `src/agent/bot.ts`                                                                |
-| 建筑子模型会话与 revision      | `src/agent/build_sessions.ts` / `src/agent/architect.ts` / `src/agent/design_session.ts`                  |
-| 主模型建筑审稿                 | `src/agent/build_review.ts` / `src/main.ts`                                                               |
-| 建筑蓝图、施工与撤销           | `src/agent/blueprints.ts` / `src/body/build.ts` / `build_planner.ts` / `undo.ts`；文档 `docs/BUILDING.md` |
-| 下界三个单用途脚本             | `src/body/portal.ts` / `fortress.ts` / `trade.ts`；文档 `docs/NETHER.md`                                  |
-| 配置、日志、管理口与运维脚本   | `src/agent/config.ts` / `log.ts` / `admin.ts` / `src/main.ts`；文档 `docs/OPERATIONS.md`                  |
-| 传输协议骨架                   | `src/protocol/`；文档 `docs/PROTOCOL.md`                                                                  |
+| 你要改的                       | 去哪                                                                                                                                 |
+| ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
+| “现在谁可以动身体”             | `src/core/control.ts`                                                                                                                |
+| “什么时候把模型叫醒、叫多大声” | `src/core/intake.ts` + `src/core/events.ts`                                                                                          |
+| “动作具体怎么做”               | `src/body/primitives.ts`                                                                                                             |
+| “反射什么时候触发、谁先跑”     | `src/body/reflexes.ts` + `src/core/reflex.ts`                                                                                        |
+| “模型看到什么”                 | `src/body/live_state.ts` + `src/shared/live_state.ts`                                                                                |
+| “模型听到什么”                 | `src/prompts.ts`                                                                                                                     |
+| “工具叫什么、要什么参数”       | `src/body/catalog.ts`                                                                                                                |
+| 有害方块/液体                  | `src/body/hazards.ts`                                                                                                                |
+| 寻路/移动与目标语义            | `src/body/navigator.ts`（vendored `baritone-mf` 唯一适配层，结构化目标/显式超时/停止/预检）                                          |
+| 路径上的液体破坏守卫           | `src/body/baritone_guard.ts` + `baritone_guard_worker.ts`（搜索 worker 与执行侧共用完整判定）                                        |
+| 落地垫倍率与选择               | `src/body/landing.ts` + `src/body/mlg.ts`                                                                                            |
+| 下界建门/找要塞/交易脚本       | `src/body/portal.ts` / `fortress.ts` / `trade.ts`                                                                                    |
+| 通用脚本执行（进程内 vm）      | `src/body/script.ts` / `script_vm.ts`（宿主进程内 vm 上下文、真实 `bot` 与受控便利层）；工具声明与文案在 `catalog.ts` / `prompts.ts` |
+| 脚本 API 参考与教程            | `docs/RUNSCRIPT.md`；动作清单由 `catalog.ts` 的声明与 `prompts.ts` 文案生成                                                          |
+| 工具契约、槽位地址与观察守卫   | `src/body/slots.ts` / `primitives.ts`；面向人文档在 `docs/TOOLS.md`                                                                  |
+| 不占身体的查询工具             | `src/body/ores.ts` + `src/agent/bot.ts` 的 `localTools`                                                                              |
+| 每轮动态注入项目规范           | `src/agent/project_rules.ts` + `src/agent/loop.ts` 的 `rulesSection`（system 段，非 tail）                                           |
+| 装配                           | `src/agent/runner.ts` / `src/agent/bot.ts`                                                                                           |
+| 建筑子模型会话与 revision      | `src/agent/build_sessions.ts` / `src/agent/architect.ts` / `src/agent/design_session.ts`                                             |
+| 主模型建筑审稿                 | `src/agent/build_review.ts` / `src/main.ts`                                                                                          |
+| 建筑蓝图、施工与撤销           | `src/agent/blueprints.ts` / `src/body/build.ts` / `build_planner.ts` / `undo.ts`；文档 `docs/BUILDING.md`                            |
+| 下界三个单用途脚本             | `src/body/portal.ts` / `fortress.ts` / `trade.ts`；文档 `docs/NETHER.md`                                                             |
+| 配置、日志、管理口与运维脚本   | `src/agent/config.ts` / `log.ts` / `admin.ts` / `src/main.ts`；文档 `docs/OPERATIONS.md`                                             |
+| 传输协议骨架                   | `src/protocol/`；文档 `docs/PROTOCOL.md`                                                                                             |
 
 跨层顺手改是最常见的错误来源。先读那一层的头注释——注释里写的是实测过的理由。
 

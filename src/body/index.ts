@@ -487,9 +487,11 @@ export function wireBody(bot: AnyBot, options: BodyOptions): GameBody {
     return primitive == null ? `身体没有这个动作：${name}` : primitive(args, context);
   };
 
-  // 脚本执行：动作名取已装配的原语（含建筑原语，不含 RunScript 自己）；调用复用同一
-  // 参数校验与原语入口，不另写一套动作实现。只读观测走快照采样与既有方块查找。
+  // 脚本执行：脚本直接持有当前连接的真实 bot；动作名取已装配的原语（含建筑原语，
+  // 不含 RunScript 自己），调用复用同一参数校验与原语入口，不另写一套动作实现。
+  // 只读观测走快照采样与既有方块查找。
   const scriptHost: ScriptHost = {
+    bot,
     actions: Object.keys(primitives),
     validateAction: (name, args) => {
       const declaration = TOOL_BY_NAME.get(name);
