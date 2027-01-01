@@ -1,8 +1,8 @@
 /**
  * 工具目录：模型能看到的全部能力面。
  *
- * 一共 30 条声明 = 22 个核心工具（18 个动作原语 + Finish / Stop / UpdateGoal / findBlock）
- * + 8 个建筑工具。建筑工具在运行时是否交给模型，由装配层按 `building` 是否存在过滤。
+ * 一共 31 条声明 = 22 个核心工具（18 个动作原语 + Finish / Stop / UpdateGoal / findBlock）
+ * + 9 个建筑工具。建筑工具在运行时是否交给模型，由装配层按 `building` 是否存在过滤。
  * 其中 BuildNetherPortal / FindFortress / TradeWithPiglin 是明确授权的单用途脚本例外。
  *
  * 名字沿用旧仓库（模型已经学会）；**说明文字全部在 `src/prompts.ts`**，
@@ -220,7 +220,19 @@ const DECLARATIONS: readonly Declaration[] = [
   {
     name: 'ListBlueprints',
     action: false,
-    params: { query: { type: 'string', optional: true } },
+    params: {
+      query: { type: 'string', optional: true },
+      tag: { type: 'string', optional: true },
+      reusable: { type: 'boolean', optional: true },
+    },
+  },
+  {
+    name: 'MarkReusable',
+    action: false,
+    params: {
+      blueprint: { type: 'string' },
+      reusable: { type: 'boolean', optional: true, default: true },
+    },
   },
   {
     name: 'BuildAt',
@@ -231,7 +243,7 @@ const DECLARATIONS: readonly Declaration[] = [
       y: { type: 'int' },
       z: { type: 'int' },
       mode: { type: 'string', optional: true },
-      clearAir: { type: 'boolean', optional: true },
+      clearAir: { type: 'boolean', optional: true, default: true },
     },
   },
   {
@@ -327,7 +339,7 @@ function withText(declaration: Declaration): ToolDeclaration {
 }
 
 /** 所有模型可见工具都必须带这个参数：解释这一次调用是为了干什么。 */
-export const TOOL_INTENT_PARAM_DESCRIPTION = '必填；用一句话说明这一次调用是为了干什么（人会看，也会进工具调用日志）';
+export const TOOL_INTENT_PARAM_DESCRIPTION = '必填；一句话说明这次调用要干什么（人会看，也会进日志）';
 
 /** 给每个工具补上 descriptions 参数，保证“每次调用都解释目的”是契约而不是自觉。 */
 function withIntent(declaration: ToolDeclaration): ToolDeclaration {

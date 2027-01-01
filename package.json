@@ -39,6 +39,7 @@
     "baritone-mf": "file:vendor/baritone-mf",
     "canvas": "3.2.5",
     "gl": "8.1.6",
+    "minecraft-data": "3.120.0",
     "mineflayer": "^4.39.1",
     "node-canvas-webgl": "0.3.0",
     "prismarine-viewer": "1.33.0",
@@ -49,7 +50,6 @@
   "devDependencies": {
     "@types/node": "^26.6.12",
     "ajv": "^8.20.0",
-    "minecraft-data": "^3.120.0",
     "prettier": "^3.10.3",
     "typescript": "^7.1.2"
   },

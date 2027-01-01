@@ -7,6 +7,7 @@
  * 排序：从下往上。同一层按 z、x 排——先有地基，再有墙，最后才是屋顶。
  */
 import type { EmitBlock } from './mcbuild.ts';
+import { resolvePlaceItem, stateName } from './place_items.ts';
 
 export interface WorldCell {
   /** 方块状态串，形如 `minecraft:oak_stairs[facing=east]`。 */
@@ -23,6 +24,7 @@ export interface PlacementStep {
   x: number;
   y: number;
   z: number;
+  /** 蓝图声明的原始状态（可只含部分属性）。 */
   state: string;
   item: string;
   /** 目标位置现有方块不同，要先挖掉。 */
@@ -67,6 +69,8 @@ export interface BuildPlanOptions {
   world: WorldView;
   /** 背包：物品 id → 数量。 */
   inventory: Record<string, number>;
+  /** 目标 MC 版本（用于查 minecraft-data 求放置物品）。 */
+  mcVersion: string;
   /** 目标位置这个方块能不能挖；默认非空气、非液体都能挖。 */
   diggable?: (cell: WorldCell) => boolean;
 }
@@ -90,46 +94,32 @@ export function isAirState(state: string): boolean {
 
 /** 把 `minecraft:oak_stairs[facing=east]` 拆成名字和属性表。 */
 function parseState(state: string): { name: string; props: Record<string, string> } {
-  const text = state.replace(/^minecraft:/, '');
-  const open = text.indexOf('[');
-  if (open < 0) return { name: text, props: {} };
+  const name = stateName(state);
+  const open = state.indexOf('[');
+  if (open < 0) return { name, props: {} };
   const props: Record<string, string> = {};
-  const body = text.slice(open + 1, text.endsWith(']') ? -1 : undefined);
+  const body = state.slice(open + 1, state.endsWith(']') ? -1 : undefined);
   for (const pair of body.split(',')) {
     const [key, value] = pair.split('=');
     if (key != null && value != null) props[key] = value;
   }
-  return { name: text.slice(0, open), props };
+  return { name, props };
 }
 
 /**
- * 现有状态是否已经满足目标状态。
+ * 现有状态是否已经满足目标状态（按目标声明的属性子集比较）。
  *
- * 目标里写了的属性必须一致；目标没写的属性不比较（游戏会补默认值，比如楼梯的
- * `half` / `shape`，emit 出来的状态串通常只带 `facing`）。
+ * 目标通常是蓝图声明的原始状态（可只含部分属性）：目标里写了的属性必须一致，
+ * 没写的属性不比较——世界一侧 stateOf 带完整属性，游戏还会自动计算 shape 等
+ * （如蓝图只写 facing=east，楼梯实际可能是 shape=outer_left）。若蓝图显式写了
+ * shape=straight，则严格按显式 shape 比较。完整默认状态（fullState）只用于施工前
+ * 快照判断现场是否会被修改，不用于“是否已满足”判断。
  */
 export function satisfiesState(actual: string, target: string): boolean {
   const a = parseState(actual);
   const t = parseState(target);
   if (a.name !== t.name) return false;
   return Object.entries(t.props).every(([key, value]) => a.props[key] === value);
-}
-
-/** 墙面/挂墙变体：物品和方块不同名，这里只列真实会遇到的。 */
-const ITEM_ALIASES: Readonly<Record<string, string>> = {
-  redstone_wall_torch: 'redstone_torch',
-  soul_wall_torch: 'soul_torch',
-  wall_torch: 'torch',
-};
-
-/** 方块状态串 → 物品 id（去掉命名空间与属性）。 */
-export function itemForState(state: string): string {
-  const name = state.replace(/^minecraft:/, '').split('[')[0];
-  if (ITEM_ALIASES[name] != null) return ITEM_ALIASES[name];
-  // oak_wall_sign → oak_sign；oak_wall_banner → oak_banner
-  if (name.endsWith('_wall_sign')) return `${name.slice(0, -'_wall_sign'.length)}_sign`;
-  if (name.endsWith('_wall_banner')) return `${name.slice(0, -'_wall_banner'.length)}_banner`;
-  return name;
 }
 
 const NEIGHBORS: readonly { x: number; y: number; z: number }[] = [
@@ -143,7 +133,7 @@ const NEIGHBORS: readonly { x: number; y: number; z: number }[] = [
 
 /** 默认可挖规则：空气、非液体、非基岩。 */
 function defaultDiggable(cell: WorldCell): boolean {
-  if (AIR.has(cell.state)) return true;
+  if (isAirState(cell.state)) return true;
   if (LIQUID.has(cell.state)) return false;
   return !cell.state.includes('bedrock');
 }
@@ -160,16 +150,28 @@ export function planBuild(blocks: readonly EmitBlock[], options: BuildPlanOption
   const ordered = [...blocks].sort((a, b) => a.y - b.y || a.z - b.z || a.x - b.x);
 
   for (const block of ordered) {
+    // 方块实体数据（如告示牌文字）无法靠逐块放置保留：先于世界现状判断，既不误报已满足，也不放空壳。
+    if (block.entity != null) {
+      skipped.push({
+        x: block.x,
+        y: block.y,
+        z: block.z,
+        state: block.state,
+        reason: '该方块含方块实体数据，逐块模式无法保留',
+      });
+      continue;
+    }
     const current = options.world.at(block.x, block.y, block.z);
     if (current == null) {
       skipped.push({ x: block.x, y: block.y, z: block.z, state: block.state, reason: '区块未加载' });
       continue;
     }
+    // 只按蓝图声明的原始状态判断是否已满足；不用 fullState，避免自动属性（shape 等）误判为需重放。
     if (satisfiesState(current.state, block.state)) {
       satisfied += 1;
       continue;
     }
-    if (!AIR.has(current.state) && !diggable(current)) {
+    if (!isAirState(current.state) && !diggable(current)) {
       skipped.push({
         x: block.x,
         y: block.y,
@@ -177,6 +179,12 @@ export function planBuild(blocks: readonly EmitBlock[], options: BuildPlanOption
         state: block.state,
         reason: `现有方块不可挖：${current.state}`,
       });
+      continue;
+    }
+
+    const resolved = resolvePlaceItem(block.state, options.mcVersion);
+    if ('reason' in resolved) {
+      skipped.push({ x: block.x, y: block.y, z: block.z, state: block.state, reason: resolved.reason });
       continue;
     }
 
@@ -188,10 +196,10 @@ export function planBuild(blocks: readonly EmitBlock[], options: BuildPlanOption
       continue;
     }
 
-    const item = itemForState(block.state);
+    const item = resolved.item;
     required.set(item, (required.get(item) ?? 0) + 1);
 
-    const clear = !AIR.has(current.state);
+    const clear = !isAirState(current.state);
     if (clear) toDig += 1;
     const delta = NEIGHBORS[faceIndex];
     steps.push({

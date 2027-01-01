@@ -13,10 +13,13 @@ import { defineTool } from '@earendil-works/pi-durable';
 import { openNodeSqliteStorage } from '@earendil-works/pi-durable/storage/sqlite/node';
 import type { HookRegistration, ModelRef, ToolRegistration } from '@earendil-works/pi-durable';
 import type { ModelThinkingLevel, Models } from '@earendil-works/pi-ai';
-import type { BuildSummary, McBuild } from '../body/mcbuild.ts';
-import { listBlueprints } from './blueprints.ts';
+import type { BuildSummary, McBuild, RunResult } from '../body/mcbuild.ts';
+import { isBlueprintReusable, listBlueprints, materialsToRecord } from './blueprints.ts';
 import type { CompactionSettings } from '@earendil-works/pi-durable';
 import { UNLIMITED_OUTPUT } from '../shared/output.ts';
+import { imageOutputParts } from '../shared/tools.ts';
+import type { ToolImage } from '../shared/tools.ts';
+import { runMcBuildWithImages } from './build_images.ts';
 import type { BuildDelivery, DesignInput, DesignSession } from './architect.ts';
 import { resolveCompactionSettings } from './compaction.ts';
 import { openRuntime } from './runtime.ts';
@@ -49,18 +52,23 @@ export interface DesignSessionDeps {
  * 子命令、finish 会重新校验 SELFCHECK 等）；mc-build 参数与 Builder API 也不写
  * 静态副本——tutorial 命令是活来源，抄一份只会漂移（2026-12-12 token 审计）。
  */
-function architectPrompt(): string {
+function architectPrompt(mc: string | null): string {
+  const versionNote =
+    mc == null
+      ? '目标 Minecraft 版本：未知（服务器握手确定版本前，编译/预览/交卷会被拒绝）。'
+      : `目标 Minecraft 版本：${mc}（build/preview/finish 会自动使用该版本，不需要自己传 --mc/--data-version）。`;
   return [
     '你是 Minecraft 建筑架构师。你的产物是一份能通过自检的蓝图，不是聊天。',
     '',
     '工作目录：当前蓝图目录。script.js 与 plan.schem 归你；其它产物（png / ascii）也写在这里。',
+    versionNote,
     '',
     '工作方式（重要）：',
     '0. 不确定命令参数、Builder API 或错误含义时，先查教程：tutorial --list / tutorial <章节>；不要靠猜。',
     '1. 先写脚本并 build。用 --views 只挑你要看的立面，别每次都渲全部。',
-    '2. 读 SELFCHECK 的坐标簇：悬空、不连通、楼梯无支撑。用 preview --crop 放大问题区域，',
+    '2. build / preview 产出的图片会直接附在工具结果里，直接看图判断。读 SELFCHECK 的坐标簇：悬空、不连通、楼梯无支撑。用 preview --crop 放大问题区域，',
     '   用 --persp 看空间感，用 --ruler 看大场地，用 --ascii 拿文本侧影。',
-    '3. 复杂构件先 assets 扫已有蓝图/构件库，能 pasteSchem/use 就不重写。',
+    '3. 可复用组件库在 ../../library/（相对当前蓝图目录），扁平存放可复用构件的 <id>.schem 与 <id>.json。复杂构件先用 runMcBuild(["assets", "../../library"]) 扫描，再用 builder.pasteSchem(\'../../library/<id>.schem\', x, y, z) 贴进当前脚本复用；listBlueprints 里标“可复用”的蓝图 id 就是库内文件名。已有可复用构件直接用，不要重写。',
     '4. 小建筑 3~6 次 build 内收尾；大建筑可以多，但每次 build 要解决一个具体问题，不要无限打磨。',
   ].join('\n');
 }
@@ -83,28 +91,100 @@ function within(root: string, target: string): boolean {
   return full === root || full.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
 }
 
+/** mc-build 会写文件的选项，值只能落在当前蓝图目录内。 */
+const WRITE_OPTIONS = new Set(['-o', '--out', '--shots']);
+
+/** 当前蓝图目录根下的系统管理文件：写选项不能覆盖它们（子目录里的同名文件不属于系统文件）。 */
+const BLUEPRINT_SYSTEM_FILES = ['meta.json', 'meta.json.tmp', 'undo.jsonl', 'undo.mode'] as const;
+
 /**
- * 检查透传给 mc-build 的参数里所有“像路径”的值都落在工作区。
+ * 检查透传给 mc-build 的参数路径边界。
  *
- * 只做机械拦截：`-o/--out` 的值和带路径分隔符/已知扩展名的位置参数；
- * 子命令本身由 `ALLOWED_VERBS` 白名单挡住，不在这里判断语义。
+ * 写选项（`-o/--out`、`--shots`）的值必须落在当前蓝图目录（cwd）之内，且不能覆盖
+ * 目录根下的系统管理文件（meta.json / meta.json.tmp / undo.jsonl / undo.mode）：
+ * 子模型只能写自己的产物，不能覆写组件库、其他蓝图、会话目录或蓝图系统文件；其余像
+ * 路径的位置参数（`assets` 扫描目录、`preview` 输入等）仍允许落在工作区内，以便读取
+ * `../../library/` 组件库。只做机械拦截；子命令本身由 `ALLOWED_VERBS` 白名单挡住，
+ * 不在这里判断语义。
  */
 function guardArgs(args: readonly string[], cwd: string, workspace: string): string | null {
+  const blueprintRoot = resolve(cwd);
+  const workspaceRoot = resolve(workspace);
   const pathLike = (value: string): boolean =>
     /[\\/]/.test(value) || /\.(js|ts|schem|schematic|png|json|txt)$/i.test(value);
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
-    if (arg === '-o' || arg === '--out') {
+    if (arg === '--manifest' || arg.startsWith('--manifest=')) {
+      return '--manifest 由系统内部使用，不能传入';
+    }
+    if (arg === '--import-root' || arg.startsWith('--import-root=')) {
+      return '--import-root 由系统内部使用，不能传入';
+    }
+    const eq = arg.indexOf('=');
+    if (arg.startsWith('-') && eq > 1 && WRITE_OPTIONS.has(arg.slice(0, eq))) {
+      return `写路径选项不支持等号写法：${arg}（请用空格分隔参数）`;
+    }
+    if (WRITE_OPTIONS.has(arg)) {
       const value = args[++i];
-      if (value == null) return '-o 缺路径';
-      if (!within(workspace, resolve(cwd, value))) return `输出路径越界：${value}`;
+      if (value == null || value === '' || value.startsWith('-')) return `${arg} 缺路径`;
+      const target = resolve(blueprintRoot, value);
+      if (!within(blueprintRoot, target)) return `输出路径越界：${value}`;
+      if (BLUEPRINT_SYSTEM_FILES.some((name) => target === resolve(blueprintRoot, name))) {
+        return `不能写入蓝图系统文件：${value}`;
+      }
       continue;
     }
     if (arg.startsWith('-')) continue;
     if (!pathLike(arg)) continue;
-    if (!within(workspace, resolve(cwd, arg))) return `路径越界：${arg}`;
+    if (!within(workspaceRoot, resolve(blueprintRoot, arg))) return `路径越界：${arg}`;
   }
   return null;
+}
+
+/**
+ * 为 build / preview 落实目标 MC 版本。
+ *
+ * 未传 `--mc` 时注入 `--mc <版本>`；显式传了只接受与目标一致的版本并保留该选项
+ * （`--mc=VALUE` 规范化成 mc-build 认识的 `--mc VALUE`）；`--data-version` 一律拒绝。
+ */
+function enforceTargetVersion(args: readonly string[], target: string): { args: string[] } | { error: string } {
+  const [verb, ...rest] = args;
+  let hasMc = false;
+  const normalized: string[] = [];
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--data-version' || arg.startsWith('--data-version=')) {
+      return {
+        error: `目标 MC 版本由系统指定为 ${target}，不要传 --data-version（系统会自动使用该版本）。`,
+      };
+    }
+    if (arg === '--mc' || arg.startsWith('--mc=')) {
+      let value: string;
+      if (arg === '--mc') {
+        const next = rest[i + 1];
+        if (next == null || next.startsWith('-')) {
+          return { error: `--mc 由系统指定为 ${target}，不能缺值；不传 --mc 即可自动使用目标版本。` };
+        }
+        value = next;
+        i++;
+      } else {
+        value = arg.slice('--mc='.length);
+        if (value === '') {
+          return { error: `--mc 由系统指定为 ${target}，不能缺值；不传 --mc 即可自动使用目标版本。` };
+        }
+      }
+      if (value !== target) {
+        return {
+          error: `--mc 由系统指定为 ${target}，传入的 ${value} 与目标版本不一致；请去掉 --mc 或改为 ${target}。`,
+        };
+      }
+      hasMc = true;
+      normalized.push('--mc', value);
+      continue;
+    }
+    normalized.push(arg);
+  }
+  return hasMc ? { args: [verb, ...normalized] } : { args: [verb, '--mc', target, ...rest] };
 }
 
 /** 架构师能驱动的 mc-build 子命令：只读/构建/预览/校验，不含任意执行入口。 */
@@ -114,9 +194,9 @@ const ALLOWED_VERBS = new Set(['tutorial', 'build', 'preview', 'check', 'assets'
  * 建一个设计会话的执行体。
  *
  * 每次 `run` 都是一次独立的模型对话：打开同一 SQLite 会话 → 注册窄工具
- * （writeScript / readScript / runMcBuild / listBlueprints / viewImage / finish）
- * → 提交本轮 message → 等回合结束。只有 `finish` 成功且重新编译通过才产出交付；
- * 最后再用 emit 统计材料，形成 `BuildDelivery`。
+ * （writeScript / readScript / runMcBuild / listBlueprints / finish）
+ * → 提交本轮 message → 等回合结束。只有 `finish` 成功且重新编译拿到 SELFCHECK 并通过才产出交付；
+ * 材料直接取自本次自检统计，形成 `BuildDelivery`。
  */
 export function createDesignSession(deps: DesignSessionDeps): DesignSession {
   const workspace = resolve(deps.workspaceRoot);
@@ -129,7 +209,6 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
     async run(input: DesignInput): Promise<BuildDelivery | null> {
       const dir = resolve(input.blueprintDir);
       const scriptPath = join(dir, 'script.js');
-      const schemPath = join(dir, 'plan.schem');
       const state: { lastBuild: BuildSummary | null; finished: FinishPayload | null } = {
         lastBuild: null,
         finished: null,
@@ -166,7 +245,8 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
         }),
         defineTool({
           name: 'runMcBuild',
-          description: '直接调用 mc-build：tutorial / build / preview / check / assets，参数原样透传。',
+          description:
+            '调用 mc-build：tutorial / build / preview / check / assets；调用方参数原样保留，build / preview 会自动使用目标 MC 版本（不能传 --data-version，--mc 只能与目标版本一致或不传）；写路径选项 -o/--out、--shots 必须落在当前蓝图目录内，且不能覆盖蓝图目录根下的系统文件（meta.json / meta.json.tmp / undo.jsonl / undo.mode）；读取组件库的路径仍可在工作区内；系统内部会注入 --manifest 以读取 build/preview 产出图片、并为 build 注入 --import-root 以解析 ../../library/ 组件；--manifest 保留给系统，调用方传入会被拒绝；--import-root 同样保留给系统，调用方传入会被拒绝。',
           parameters: {
             type: 'object',
             properties: { args: { type: 'array', items: { type: 'string' } } },
@@ -181,19 +261,41 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
               return textResult(`不允许的子命令：${verb}（只能是 tutorial / build / preview / check / assets）`);
             const guard = guardArgs(args, dir, workspace);
             if (guard != null) return textResult(guard);
-            note(`runMcBuild ${args.join(' ')}`);
-            const result = await deps.mcBuild.run(args, dir);
+            let effectiveArgs = args;
+            if (verb === 'build' || verb === 'preview') {
+              const target = deps.mc();
+              if (target == null) return textResult('还不知道目标 MC 版本，不能编译或预览');
+              const prepared = enforceTargetVersion(args, target);
+              if ('error' in prepared) return textResult(prepared.error);
+              effectiveArgs = prepared.args;
+            }
+            // build 的 importRoot 由系统注入；用户传入 --import-root 已在 guardArgs 拒绝。
+            if (verb === 'build') {
+              effectiveArgs = [verb, '--import-root', workspace, ...effectiveArgs.slice(1)];
+            }
+            note(`runMcBuild ${effectiveArgs.join(' ')}`);
+            let result: RunResult;
+            let images: ToolImage[];
+            let missing: string[] = [];
+            if (verb === 'build' || verb === 'preview') {
+              ({ result, images, missing } = await runMcBuildWithImages(deps.mcBuild, effectiveArgs, dir));
+            } else {
+              result = await deps.mcBuild.run(effectiveArgs, dir);
+              images = [];
+            }
             note(`runMcBuild → 退出码 ${result.code}`);
             const out = result.stdout.trim();
             const err = result.stderr.trim();
-            return textResult(
-              `退出码 ${result.code}\n${out === '' ? '(stdout 为空)' : out}` + (err === '' ? '' : `\n[stderr]\n${err}`),
-            );
+            const text =
+              `退出码 ${result.code}\n${out === '' ? '(stdout 为空)' : out}` +
+              (err === '' ? '' : `\n[stderr]\n${err}`) +
+              (missing.length === 0 ? '' : `\n[提示] 以下图片读不到：${missing.join('、')}`);
+            return { output: [{ type: 'text' as const, text }, ...imageOutputParts(images)] };
           },
         }),
         defineTool({
           name: 'listBlueprints',
-          description: '列出已有蓝图；可复用的可以直接 pasteSchem。',
+          description: '列出已有蓝图；标“可复用”的蓝图 id 即 ../../library/<id>.schem，可直接 pasteSchem。',
           parameters: {
             type: 'object',
             properties: { query: { type: 'string' } },
@@ -205,36 +307,9 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             if (all.length === 0) return textResult('（还没有蓝图）');
             const lines = all.map(
               (blueprint) =>
-                `${blueprint.id} ${blueprint.size.x}x${blueprint.size.y}x${blueprint.size.z} · ${blueprint.blocks} 格${blueprint.reusable ? ' 可复用' : ''}${blueprint.tags.length === 0 ? '' : ` [${blueprint.tags.join(',')}]`}`,
+                `${blueprint.id} ${blueprint.size.x}x${blueprint.size.y}x${blueprint.size.z} · ${blueprint.blocks} 格${isBlueprintReusable(blueprint) ? ' 可复用' : ''}${blueprint.tags.length === 0 ? '' : ` [${blueprint.tags.join(',')}]`}`,
             );
             return textResult(lines.join('\n'));
-          },
-        }),
-        defineTool({
-          name: 'viewImage',
-          description: '把生成的 PNG 读进上下文（只看工作区内的文件）。',
-          parameters: {
-            type: 'object',
-            properties: { path: { type: 'string' } },
-            required: ['path'],
-            additionalProperties: false,
-          },
-          execute: async (args: unknown) => {
-            const { path } = args as { path: string };
-            note(`viewImage ${path}`);
-            const full = resolve(dir, path);
-            if (!within(workspace, full)) return textResult(`路径越界：${path}`);
-            try {
-              const data = readFileSync(full);
-              return {
-                output: [
-                  { type: 'image' as const, data: data.toString('base64'), mimeType: 'image/png' },
-                  { type: 'text' as const, text: `${path}（${data.length} 字节）` },
-                ],
-              };
-            } catch (error: unknown) {
-              return textResult(`读不到图片：${error instanceof Error ? error.message : String(error)}`);
-            }
           },
         }),
         defineTool({
@@ -254,15 +329,24 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             note('finish（内部重新编译校验）');
             const mc = deps.mc();
             if (mc == null) return textResult('还不知道目标 MC 版本，不能交卷');
-            const outcome = await deps.mcBuild.build('script.js', 'plan.schem', { mc, cwd: dir });
+            const outcome = await deps.mcBuild.build('script.js', 'plan.schem', {
+              mc,
+              cwd: dir,
+              importRoot: workspace,
+            });
             if (!outcome.ok) {
               const detail = (outcome.stderr || outcome.stdout || '').trim();
               note(`finish 失败：编译 ${outcome.code}`);
               return textResult(`交卷失败：编译没过（退出码 ${outcome.code}）\n${detail}`);
             }
-            if (outcome.summary.selfcheck != null && !outcome.summary.selfcheck.ok) {
-              note(`finish 失败：SELFCHECK ${outcome.summary.selfcheck.errors}`);
-              return textResult(`交卷失败：SELFCHECK 还有 ${outcome.summary.selfcheck.errors} 个 error，先改脚本。`);
+            const selfcheck = outcome.summary.selfcheck;
+            if (selfcheck == null) {
+              note('finish 失败：没有 SELFCHECK 结果');
+              return textResult('交卷失败：没有拿到 SELFCHECK 结果，先修脚本或重试编译。');
+            }
+            if (selfcheck.ok !== true) {
+              note(`finish 失败：SELFCHECK ${selfcheck.errors}`);
+              return textResult(`交卷失败：SELFCHECK 还有 ${selfcheck.errors} 个 error，先改脚本。`);
             }
             state.lastBuild = outcome.summary;
             const payload = args as FinishPayload;
@@ -297,7 +381,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
           model: deps.model,
           ...(deps.thinkingLevel == null ? {} : { thinkingLevel: deps.thinkingLevel }),
           storage,
-          systemPrompt: () => architectPrompt(),
+          systemPrompt: () => architectPrompt(deps.mc()),
           tools: fullTools,
           hooks: deps.hooks ?? [],
           compaction: deps.compaction ?? resolveCompactionSettings(modelInfo?.contextWindow),
@@ -325,17 +409,8 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
 
       const finished = state.finished;
       const lastBuild = state.lastBuild;
-      if (finished == null || lastBuild == null || input.signal.aborted) return null;
-      const plan = await deps.mcBuild.emit(schemPath, { x: 0, y: 0, z: 0 }, { cwd: dir });
-      if (!plan.ok) {
-        const detail = (plan.stderr || plan.stdout || '').trim();
-        throw new Error(`材料统计失败：${detail === '' ? `mc-build 退出码 ${plan.code}` : detail}`);
-      }
-      const materials: Record<string, number> = {};
-      for (const block of plan.plan.blocks) {
-        const name = block.state.replace(/^minecraft:/, '').split('[')[0];
-        materials[name] = (materials[name] ?? 0) + 1;
-      }
+      if (finished == null || lastBuild == null || lastBuild.selfcheck == null || input.signal.aborted) return null;
+      const materials = materialsToRecord(lastBuild.selfcheck.materials);
       return {
         summary: finished.summary,
         tags: finished.tags

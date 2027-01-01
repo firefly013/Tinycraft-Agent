@@ -17,6 +17,7 @@ import type { LogEvent } from '../core/events.ts';
 import type { Body } from '../shared/body.ts';
 import type { ToolOutcome } from '../shared/tools.ts';
 import { createIntakeDeps } from './bridge.ts';
+import type { BlueprintListFilter } from './blueprint_list.ts';
 import { GoalDoc } from './goal.ts';
 import { createRequestLog, loggingHooks } from './log.ts';
 import type { Logger } from './log.ts';
@@ -56,17 +57,18 @@ export interface BodyWithReflex extends Body {
   reflex?: (name: string, signal: AbortSignal) => Promise<void>;
 }
 
-/** 建筑：持久子模型会话、审稿与蓝图查询；不配就是没有这 8 个工具。 */
+/** 建筑：持久子模型会话、审稿、蓝图检索与组件复用；不配就是没有这 9 个工具。 */
 export interface BuildingBridge {
   design(brief: string, tags?: string): string;
   send(sessionId: string, instructions: string): string;
   review(sessionId: string, previewArgs?: readonly string[]): Promise<ToolOutcome>;
   accept(sessionId: string): string;
   cancel(sessionId: string): boolean;
-  list(query?: string): string;
+  list(filter?: BlueprintListFilter): string;
+  markReusable(blueprintId: string, reusable: boolean): string;
 }
 
-/** 建筑相关的 8 个工具：没配置建筑时整组不交给模型。 */
+/** 建筑相关的 9 个工具：没配置建筑时整组不交给模型。 */
 export const BUILDING_TOOLS: ReadonlySet<string> = new Set([
   'DesignBuild',
   'ReviewBuild',
@@ -74,6 +76,7 @@ export const BUILDING_TOOLS: ReadonlySet<string> = new Set([
   'AcceptBuild',
   'CancelDesign',
   'ListBlueprints',
+  'MarkReusable',
   'BuildAt',
   'UndoBuild',
 ]);
@@ -98,7 +101,7 @@ export interface BaselineOptions {
   onEventLog?: (event: LogEvent) => void;
   /** 反射表。空数组表示没装反射。 */
   reflexes?: readonly ReflexSpec[];
-  /** 建筑：设计任务与蓝图查询；不给就隐藏这 8 个工具。 */
+  /** 建筑：设计任务与蓝图查询；不给就隐藏这 9 个工具。 */
   building?: BuildingBridge;
   /** 控制面转移的观测出口（TRACE=1 时接到日志）。 */
   onTrace?: (note: TraceNote) => void;
@@ -320,7 +323,13 @@ export async function startBaseline(options: BaselineOptions): Promise<Baseline>
                 ? `已取消会话 ${String(args.sessionId)}`
                 : `没有在跑的会话：${String(args.sessionId)}`,
             ListBlueprints: (args: Record<string, unknown>) =>
-              options.building!.list(args.query == null ? undefined : String(args.query)),
+              options.building!.list({
+                ...(args.query == null ? {} : { query: String(args.query) }),
+                ...(args.tag == null ? {} : { tag: String(args.tag) }),
+                ...(args.reusable == null ? {} : { reusable: args.reusable as boolean }),
+              }),
+            MarkReusable: (args: Record<string, unknown>) =>
+              options.building!.markReusable(String(args.blueprint), args.reusable !== false),
           }),
       // 约束由 checkArgs 把关（radius∈[8,128] 含两端、缺省填 64、越界已拒），所以这里直接透传；
       // 方块名归一化唯一真源在身体 locateBlock（minecraft: 前缀由它剥），大脑侧不再剥、不再钳位。

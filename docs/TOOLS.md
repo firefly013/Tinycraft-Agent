@@ -1,18 +1,18 @@
 # 工具系统参考与教程
 
-本文档讲模型和身体之间的工具契约：一次调用如何被接受和回报、槽位地址与观察守卫怎么工作、22 个核心工具与 8 个可选建筑工具各自做什么、常见任务怎么串起来，以及容易踩的坑。
+本文档讲模型和身体之间的工具契约：一次调用如何被接受和回报、槽位地址与观察守卫怎么工作、22 个核心工具与 9 个可选建筑工具各自做什么、常见任务怎么串起来，以及容易踩的坑。
 
-动作工具的**脚本形式**（在 `RunScript` 里 `await 动作名({...})`）与直接调用同名工具共享参数校验和身体原语；`RunScript` 在机器人进程内运行，直接持有真实 Mineflayer `bot` 并保留受控便利层，脚本层完整接口、错误类型、挂起与教程见 [`RUNSCRIPT.md`](RUNSCRIPT.md)，本文档不重复那一层。建筑 8 个工具的完整流程与施工语义见 [`BUILDING.md`](BUILDING.md)；下界三个脚本的详细流程与备料见 [`NETHER.md`](NETHER.md)。
+动作工具的**脚本形式**（在 `RunScript` 里 `await 动作名({...})`）与直接调用同名工具共享参数校验和身体原语；`RunScript` 在机器人进程内运行，直接持有真实 Mineflayer `bot` 并保留受控便利层，脚本层完整接口、错误类型、挂起与教程见 [`RUNSCRIPT.md`](RUNSCRIPT.md)，本文档不重复那一层。建筑 9 个工具的完整流程与施工语义见 [`BUILDING.md`](BUILDING.md)；下界三个脚本的详细流程与备料见 [`NETHER.md`](NETHER.md)。
 
 ## 1. 工具面总览
 
-全部工具在 `src/body/catalog.ts` 声明，默认交给模型的是 22 个核心工具；配置 `mc-build` 后额外加入 8 个建筑工具，共 30 个。
+全部工具在 `src/body/catalog.ts` 声明，默认交给模型的是 22 个核心工具；配置 `mc-build` 后额外加入 9 个建筑工具，共 31 个。
 
 | 类别                     | 数量 | 工具                                                                                                                                                                                                                                            |
 | ------------------------ | ---- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 占身体的动作工具（核心） | 18   | `goTo`、`mineBlock`、`collectBlock`、`placeBlock`、`placeHere`、`container`、`useBlock`、`craft`、`furnace`、`attack`、`useEntity`、`moveItem`、`inspectItem`、`inventory`、`RunScript`、`BuildNetherPortal`、`FindFortress`、`TradeWithPiglin` |
 | 本地/查询工具（核心）    | 4    | `findBlock`、`Finish`、`Stop`、`UpdateGoal`                                                                                                                                                                                                     |
-| 建筑工具（配置后加入）   | 8    | `DesignBuild`、`ReviewBuild`、`SendToSubagent`、`AcceptBuild`、`CancelDesign`、`ListBlueprints`、`BuildAt`、`UndoBuild`                                                                                                                         |
+| 建筑工具（配置后加入）   | 9    | `DesignBuild`、`ReviewBuild`、`SendToSubagent`、`AcceptBuild`、`CancelDesign`、`ListBlueprints`、`MarkReusable`、`BuildAt`、`UndoBuild`                                                                                                         |
 
 每个工具都多一个必填参数 `descriptions`：用一句话说明这次调用要干什么。缺失或空字符串会被参数校验拒绝；工具调用日志和 `TOOL_CHAT` 播报都会带上它。
 
@@ -33,7 +33,7 @@
 - 一次只允许一个动作占身体。**不排队**，避免同一动作被排两遍：
   - 同一个动作还在跑时再次下发：返回 `已在跑（N 秒）`，不重复执行；
   - 别的动作占着身体：返回 `身体正忙：<反射或动作名> 还在跑，已经 N 秒；等它完成或先 Stop。`。
-- 本地工具（`Finish`、`Stop`、`UpdateGoal`、`findBlock` 以及 6 个建筑本地工具）不占身体，结果立刻返回；`Finish`、`DesignBuild`、`SendToSubagent` 等返回时可以带「本轮结束」标记。
+- 本地工具（`Finish`、`Stop`、`UpdateGoal`、`findBlock` 以及 7 个建筑本地工具）不占身体，结果立刻返回；`Finish`、`DesignBuild`、`SendToSubagent` 等返回时可以带「本轮结束」标记。
 - Runner 不设通用动作硬超时；具体动作原语按各自操作流程处理等待与失败边界（见下文各工具与 `RUNSCRIPT.md` / `NETHER.md` / `BUILDING.md`）；`RunScript` 的总墙钟由调用方在 `timeoutSeconds` 里显式指定，它不能打断同步阻塞代码。
 - 工具主流程与受控动作抛出的异常会被捕获，不会杀掉进程：完成事件带 `执行出错：<消息>`；`RunScript` 的原始 `bot`/`signal` 监听器与浮动 Promise 拒绝例外见 4.4。
 
@@ -178,7 +178,10 @@
 
 ## 6. 建筑工具
 
-配置 `mc-build` 后才会出现的 8 个工具见 [`BUILDING.md`](BUILDING.md)：`DesignBuild`、`ReviewBuild`、`SendToSubagent`、`AcceptBuild`、`CancelDesign`、`ListBlueprints`、`BuildAt`、`UndoBuild`。
+配置 `mc-build` 后才会出现的 9 个工具见 [`BUILDING.md`](BUILDING.md)：`DesignBuild`、`ReviewBuild`、`SendToSubagent`、`AcceptBuild`、`CancelDesign`、`ListBlueprints`、`MarkReusable`、`BuildAt`、`UndoBuild`。
+
+- `ListBlueprints({ query?, tag?, reusable? })`：本地搜索蓝图元数据（含历史成品与有效可复用组件），按 `blueprintId` 关联会话；meta 不可读（缺失、非法 JSON 或字段缺失/类型不符）的会话仍以孤立会话行保留（排在蓝图条目之后，修复后恢复；按传入顺序去重；指定 `tag` 或 `reusable:true` 时不显示，`reusable:false` 时视为未入库而显示）。`query` 不区分大小写匹配 `sessionId` / `blueprintId` / `brief` / `tags`（孤立会话行匹配 `sessionId` / `blueprintId` / 会话 `brief`），`tag` 精确标签过滤，`reusable: true` 只看有效可复用（`reusable === true` 且已有 `plan.schem`，即组件库内容），`false` 只看不可复用；完整行格式见 [`BUILDING.md`](BUILDING.md) 4.6，拿到 `blueprintId` 可直接 `BuildAt` 施工。
+- `MarkReusable({ blueprint, reusable? })`：本地声明或取消蓝图可复用并同步 `bots/<name>/build/library/` 组件库（`<blueprintId>.schem` / `<blueprintId>.json`）；`blueprint` 必填，`reusable` 默认 `true`（`false` 取消并移出组件库）；声明可复用要求蓝图已有 `plan.schem`，对应设计会话运行中不能改；主模型声明 `true` 写入 `reusableByMain: true` 锁定优先级（后续子模型交付不会改回 `false`），取消时移除该字段并恢复按子模型 `finish` 声明决定；同步失败回滚 meta 并回报失败。错误与成功文案见 [`BUILDING.md`](BUILDING.md) 4.7。
 
 ## 7. 教程：把工具串成任务
 

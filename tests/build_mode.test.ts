@@ -6,9 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { createBuildPrimitives } from '../src/body/build.ts';
+import { TOOL_BY_NAME } from '../src/body/catalog.ts';
 import type { PlaceOps, Pos } from '../src/body/place_bot.ts';
 import type { EmitBlock, EmitPlan } from '../src/body/mcbuild.ts';
 import { readUndoMode } from '../src/body/undo.ts';
+import { checkArgs } from '../src/shared/tools.ts';
 
 /** 假世界：/setblock 真的改世界；rejectCommands 模拟"无权限/命令被拒"。 */
 function worldBot(options: { rejectCommands?: boolean } = {}) {
@@ -34,6 +36,7 @@ function worldBot(options: { rejectCommands?: boolean } = {}) {
 
 function planOfBlocks(blocks: EmitBlock[]): EmitPlan {
   return {
+    ok: true,
     size: { x: 1, y: 1, z: 1 },
     origin: { x: 0, y: 0, z: 0 },
     commands: blocks.map((block) => ({
@@ -51,6 +54,7 @@ function planOfBlocks(blocks: EmitBlock[]): EmitPlan {
       entities: 0,
       commands: blocks.length,
       maxCommandLength: 40,
+      maxCommandChars: 256,
       tooLong: 0,
     },
     forceload: { x1: 0, z1: 0, x2: 0, z2: 0 },
@@ -91,6 +95,7 @@ function setup(plan: EmitPlan, options: { rejectCommands?: boolean; ops?: PlaceO
   mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, 'plan.schem'), 'x');
   const bot = worldBot(options.rejectCommands == null ? {} : { rejectCommands: options.rejectCommands });
+  const emits: { cwd: string; clearAir?: boolean }[] = [];
   const primitives = createBuildPrimitives(bot, {
     blueprintsRoot: root,
     mcBuild: {
@@ -99,7 +104,14 @@ function setup(plan: EmitPlan, options: { rejectCommands?: boolean; ops?: PlaceO
       build: async () => {
         throw new Error('not used');
       },
-      emit: async () => ({ ok: true, plan }),
+      emit: async (
+        _schem: string,
+        _origin: { x: number; y: number; z: number },
+        opts: { cwd: string; clearAir?: boolean },
+      ) => {
+        emits.push(opts);
+        return { ok: true, plan };
+      },
     },
     mc: () => '1.21.4',
     throttleMs: 0,
@@ -114,6 +126,7 @@ function setup(plan: EmitPlan, options: { rejectCommands?: boolean; ops?: PlaceO
     root,
     bot,
     checkpoints,
+    emits,
     build: (args: Record<string, unknown> = {}) =>
       primitives.BuildAt({ blueprint: 'tower', x: 0, y: 0, z: 0, ...args }, context),
     resume: (checkpoint: unknown, args: Record<string, unknown> = {}) =>
@@ -187,4 +200,80 @@ test('降级后撤销标记变 place：无 op 也能还原', async () => {
     '降级施工后必须用 place 式还原——无 op 时 /setblock 式还原走不通',
   );
   env.cleanup();
+});
+
+test('不传 clearAir 的自动模式施工：command emit 收到 clearAir=true', async () => {
+  const env = setup(planOfBlocks(STONE));
+  const text = await env.build();
+  assert.match(text, /命令模式/);
+  assert.equal(env.emits.length, 1);
+  assert.equal(env.emits[0]?.clearAir, true, '默认模式命令施工应清空空气格');
+  env.cleanup();
+});
+
+test('不传 clearAir 的显式 command 施工：emit 收到 clearAir=true', async () => {
+  const env = setup(planOfBlocks(STONE));
+  const text = await env.build({ mode: 'command' });
+  assert.match(text, /命令模式/);
+  assert.equal(env.emits.length, 1);
+  assert.equal(env.emits[0]?.clearAir, true, '显式 command 未传 clearAir 时默认也是 true');
+  env.cleanup();
+});
+
+test('显式 clearAir=false：command emit 收到 clearAir=false', async () => {
+  const env = setup(planOfBlocks(STONE));
+  const text = await env.build({ clearAir: false });
+  assert.match(text, /命令模式/);
+  assert.equal(env.emits.length, 1);
+  assert.equal(env.emits[0]?.clearAir, false, '显式 false 只写蓝图非空气格');
+  env.cleanup();
+});
+
+test('显式 mode=place：emit 收到 clearAir=false', async () => {
+  const ops = placeOps({ '0,-1,0': 'minecraft:stone' }, { stone: 4 });
+  const env = setup(planOfBlocks(STONE), { ops: ops.ops });
+  const text = await env.build({ mode: 'place' });
+  assert.match(text, /逐块放置/);
+  assert.equal(env.emits.length, 1);
+  assert.equal(env.emits[0]?.clearAir, false, 'place 模式从不写空气');
+  env.cleanup();
+});
+
+test('显式 mode=place 且 clearAir=true：emit 仍收到 clearAir=false（仅 command 模式有效）', async () => {
+  const ops = placeOps({ '0,-1,0': 'minecraft:stone' }, { stone: 4 });
+  const env = setup(planOfBlocks(STONE), { ops: ops.ops });
+  const text = await env.build({ mode: 'place', clearAir: true });
+  assert.match(text, /逐块放置/);
+  assert.equal(env.emits.length, 1);
+  assert.equal(env.emits[0]?.clearAir, false, 'clearAir 只在 command 模式生效');
+  env.cleanup();
+});
+
+test('command 降级逐块：首次 emit 带 clearAir=true，重新 emit 不带 clearAir', async () => {
+  const ops = placeOps({ '0,-1,0': 'minecraft:stone' }, { stone: 4 });
+  const env = setup(planOfBlocks(STONE), { rejectCommands: true, ops: ops.ops });
+  const text = await env.build();
+  assert.match(text, /降级为逐块放置/);
+  assert.equal(env.emits.length, 2);
+  assert.equal(env.emits[0]?.clearAir, true, '首次 command 施工默认带 clearAir');
+  assert.equal(env.emits[1]?.clearAir, false, '降级逐块重新 emit 不带 clearAir');
+  env.cleanup();
+});
+
+test('目录真数据：BuildAt 缺省填充 clearAir=true，显式 false 不被覆盖', () => {
+  const buildAt = TOOL_BY_NAME.get('BuildAt')!;
+  const filled = checkArgs(buildAt, { blueprint: 'tower', x: 0, y: 0, z: 0, descriptions: '施工' });
+  if (!filled.ok) assert.fail(`应通过，实际报错：${JSON.stringify(filled.issues)}`);
+  assert.equal(filled.args.clearAir, true, '缺省参数应填入 clearAir=true');
+
+  const explicitFalse = checkArgs(buildAt, {
+    blueprint: 'tower',
+    x: 0,
+    y: 0,
+    z: 0,
+    clearAir: false,
+    descriptions: '只写非空气格',
+  });
+  if (!explicitFalse.ok) assert.fail(`应通过，实际报错：${JSON.stringify(explicitFalse.issues)}`);
+  assert.equal(explicitFalse.args.clearAir, false, '显式 false 不应被默认值覆盖');
 });

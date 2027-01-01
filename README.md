@@ -44,7 +44,7 @@ Tinycraft-Agent 的原则是：**工具面最小、控制流显式、所有状�
 
 一个跑在真实 Minecraft Java 服务器上的最小 agent：
 
-- **工具面最小**：18 个动作工具 + 4 个本地/查询工具；配置了 `mc-build` 后再多 8 个建筑工具。模型能做的事，就是它看到的。
+- **工具面最小**：18 个动作工具 + 4 个本地/查询工具；配置了 `mc-build` 后再多 9 个建筑工具（共 31 个）。模型能做的事，就是它看到的。
 - **控制面显式**：谁在动身体、结果是否过期、被打断的动作怎么续做，全部落在一台纯函数状态机里，而不是散落在 prompt 和 `try/catch` 中。
 - **反射与模型解耦**：落地水、自动战斗、打不过时的逃跑、自动进食、狩猎补给、空闲拾取由身体自己处理，不唤醒模型（但会在上下文里留一条记录），也不靠模型"记得"。
 - **脚本执行**：`RunScript` 让模型写一段 JavaScript，在机器人进程内的 vm 上下文运行；全局 `bot` 是当前连接的真实 Mineflayer 对象（全部同步/异步方法、属性、事件、插件与 `_client`），同时保留同名动作函数、`observe()`/`locateBlock()`、`print`/`sleep`、`reflexes.claim/release` 等受控便利层。脚本是一个可挂起的身体动作，反射抢占时暂停受控调用、结束后继续，也可在作用域内声明负责某类自动反射；脚本按可信代码运行，不是安全沙箱，同步阻塞代码无法被超时或 Stop 打断。受控动作与注入定时器/微任务回调的同步异常归入脚本失败回执（`sleep` 不是回调异常来源；`queueMicrotask` 不可取消，会话结束后排入/执行的微任务异常被忽略）；任何未 await/未 catch 的浮动 Promise 拒绝（含注入 API、动作函数、`sleep` 返回的 Promise 或原始 `bot` 调用）不归属脚本会话，按宿主 unhandledRejection 传播；原始 `bot`/`bot._client` 监听器与 `signal` 的 `abort` 监听器抛错也不被捕获，按宿主 uncaughtException 传播，可能带崩整个进程，脚本应在监听器内 `try/catch` 并用 `signal` 清理。
@@ -150,16 +150,17 @@ interface ControlState {
 
 ### 建筑（可选，需要外部 `mc-build`）
 
-| 工具             | 作用                                                                                  |
-| ---------------- | ------------------------------------------------------------------------------------- |
-| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                            |
-| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG；可追加 `preview` 参数看细节  |
-| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                           |
-| `AcceptBuild`    | 接受当前 revision                                                                     |
-| `BuildAt`        | 把蓝图建到指定原点；默认先尝试 `/fill`，世界校验拒绝时自动降级逐块放置，`mode` 可强制 |
-| `UndoBuild`      | 按施工前的现场快照还原                                                                |
-| `ListBlueprints` | 列出会话、蓝图、revision、状态与可复用标记                                            |
-| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                |
+| 工具             | 作用                                                                                                                                                                                                                                                                                                                                                                                      |
+| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DesignBuild`    | 派一个子模型设计建筑，返回稳定 `sessionId`                                                                                                                                                                                                                                                                                                                                                |
+| `ReviewBuild`    | 重新编译并返回完整 SELFCHECK、check、ASCII 与六视角 PNG（总是附带图片）；可追加 `preview` 参数看细节（不接受 `--json`/`--manifest`）                                                                                                                                                                                                                                                      |
+| `SendToSubagent` | 把具体修改意见打回同一会话，等下一 revision                                                                                                                                                                                                                                                                                                                                               |
+| `AcceptBuild`    | 接受当前 revision                                                                                                                                                                                                                                                                                                                                                                         |
+| `BuildAt`        | 把蓝图建到指定原点；`clearAir` 默认 `true`（仅命令模式清场，显式 `false` 只写非空气格）；默认先尝试 `/fill`，世界校验拒绝时自动降级逐块放置；显式 `mode: "command"` 失败不降级，`mode: "place"` 直接逐块                                                                                                                                                                                  |
+| `UndoBuild`      | 按施工前的现场快照还原                                                                                                                                                                                                                                                                                                                                                                    |
+| `ListBlueprints` | 搜索蓝图元数据（含历史成品与可复用组件），可按 `query`（匹配 sessionId/blueprintId/brief/tags）、`tag`（精确标签）与 `reusable`（按有效可复用：`reusable === true` 且已有 `plan.schem`）过滤；meta 不可读（缺失、非法 JSON 或字段缺失/类型不符）的会话保留为孤立行（排在蓝图条目之后，修复后恢复）；行内带关联会话与 revision/状态，brief 完整不截断；拿到 `blueprintId` 可直接 `BuildAt` |
+| `MarkReusable`   | 声明或取消蓝图可复用并同步 `build/library/` 组件库；默认 `reusable: true`，声明需已有 `plan.schem`，设计会话运行中不能改；主模型声明 `true` 带优先级（后续子模型交付不会改回 `false`），取消后恢复按子模型 `finish` 声明决定                                                                                                                                                              |
+| `CancelDesign`   | 取消一个正在跑的子模型会话，不影响身体                                                                                                                                                                                                                                                                                                                                                    |
 
 设计任务不占身体、可以并发，`Stop` 不会停它们。每个子模型会话写入 SQLite，交付后关闭运行时；主模型可按 Session ID 重新唤醒。完整流程见 [建筑](#建筑)，完整工具参数、蓝图/会话产物与施工撤销细节见 [`docs/BUILDING.md`](docs/BUILDING.md)。
 
@@ -172,22 +173,27 @@ _上面这座 7×8×7、154 格的小屋，是子模型自己写脚本、编译�
 主模型负责派单、审稿和施工，子模型负责设计：
 
 1. **设计**：`DesignBuild("一座带门廊的两层石屋")` 立刻返回 `sessionId`；子模型写 `script.js`
-   → `mc-build build` → 看渲染图/ASCII → 按 SELFCHECK 的坐标簇改 → `finish`。
+   → `mc-build build`（产出的 PNG 自动附在工具结果里）→ 对照 ASCII 与 SELFCHECK 的坐标簇改 → `finish`。
    每次运行打开 `bots/<name>/build/sessions/<sessionId>/conversation.db`，交付后关闭；上下文持久化。
-2. **审稿**：`ReviewBuild(sessionId)` 重新编译，返回完整 SELFCHECK、check、ASCII 和六视角 PNG；
-   还可通过 `preview` 参数追加裁剪、透视、标尺、分组高亮等细节审查。
+2. **审稿**：`ReviewBuild(sessionId)` 重新编译，返回完整 SELFCHECK、check、ASCII 和六视角 PNG（总是直接附带图片）；
+   还可通过 `preview` 参数追加裁剪、透视、标尺、分组高亮等细节审查（不接受 `--json`/`--manifest`），产出的 PNG 同样附带。
    不满意就 `SendToSubagent(sessionId, instructions)`，同一会话继续修改并交付下一 revision；
    满意就 `AcceptBuild(sessionId)`。主模型不直接改脚本。
 3. **落盘**：蓝图是 `bots/<name>/build/blueprints/<id>/` 一个目录：`script.js`、`plan.schem`、
-   `meta.json`、六视图 PNG 与 ASCII。组件复用就是把小蓝图 `pasteSchem` 进新脚本。
-4. **施工**：`BuildAt(blueprint, x, y, z)`。默认先尝试 `/fill` + `/setblock`，命令被世界校验拒绝时自动降级为逐块放置；显式 `mode` 可强制。施工前记现场快照，`UndoBuild` 按同一条路还原。
+   `meta.json`、六视图 PNG 与 ASCII。有效可复用蓝图（meta `reusable === true` 且已有 `plan.schem`；
+   默认由子模型 `finish` 声明，主模型可用 `MarkReusable` 设置/取消，主模型声明带优先级、后续子模型交付不会改回 `false`）会镜像到
+   `bots/<name>/build/library/<id>.schem|.json`；子模型通过相对当前蓝图目录的 `../../library/` 用 `assets` 扫描、`pasteSchem` 复用。交付时组件库同步失败会回滚蓝图 meta 并把会话标为 `failed`；启动时全量同步失败不阻断启动，错误逐条写入 `library` 日志；蓝图 meta 不可读（缺失、非法 JSON 或字段缺失/类型不符）时同步保留库内已有条目并记错误，修复后下次同步恢复。`ListBlueprints` 可直接搜索历史成品与可复用组件（meta 不可读的会话保留为孤立行，修复后恢复），拿到 `blueprintId` 直接 `BuildAt` 施工。
+4. **施工**：`BuildAt(blueprint, x, y, z)`。默认先尝试 `/fill` + `/setblock`，命令被世界校验拒绝时自动降级为逐块放置；显式 `mode: "command"` 失败不降级，`mode: "place"` 直接逐块。`clearAir` 默认 `true`（仅 command 模式清场），显式 `false` 只写蓝图非空气格；place 与自动降级都不带 `clearAir`。状态判断按蓝图声明的属性子集比较，施工前快照按补全默认值的完整状态比较（命令自动重置的属性也能正确撤销）。逐块模式无法保留方块实体数据（如带文字的告示牌），这类格子与其它规划跳过（不支持的物品、区块未加载、无依附面、不可挖等）一并跳过，规划跳过原因全量附在施工回执末尾；多数量/成对状态（如多层蜡烛、门上半、床头）在逐块模式也会明确跳过；命令模式不受影响。施工计划不可执行（例如命令超长或未标记 `ok=true`）会在发命令前直接拒绝。施工前记现场快照，`UndoBuild` 按同一条路还原：逐块撤销共用同一物品解析入口，目标 MC 版本未知时直接返回还原失败并保留快照；原状态解析失败或放完状态不符计入跳过并保留快照，可重试（已还原格幂等处理）。
+
+设计、编译和施工共用同一个目标 MC 版本（来自 `mc.version` / `MC_VERSION` 或服务器握手）：子模型的 `build` / `preview` 与 `finish` 自动使用该版本，版本未知时编译、预览、交卷和 `BuildAt` 会拒绝，逐块撤销也会直接失败并保留快照。
 
 子模型直接驱动 mc-build 的 CLI：不确定参数或 API 时先用 `tutorial --list` / `tutorial <章节>` 查内置完整教程；
 `build --views` 挑视角、`preview --crop --persp --ruler` 放大审查、`check` 校验 palette、`assets` 扫构件库；
-模型一律支持图片输入：主模型审稿会附带 PNG 图片，子模型始终可用 `viewImage` 把工作区内的 PNG 读进上下文。
+模型一律支持图片输入：`build` / `preview` 产出的 PNG 自动附在工具结果里，`ReviewBuild` 的审稿包总是附带图片，直接看图判断（没有单独的读图工具）。
+`build` 会自动注入 `--import-root <构建工作区>` 以解析 `../../library/` 组件（`finish` 与 `ReviewBuild` 重编译同样）。
 
 启用：克隆 [mc-build](https://github.com/firefly013/mc-build)，设 `MC_BUILD_DIR=/path/to/mc-build`
-（或写进 `bot.json` 的 `build.mcBuildDir`）。没配置时这 8 个工具不会出现在工具表里。
+（或写进 `bot.json` 的 `build.mcBuildDir`）。没配置时这 9 个工具不会出现在工具表里。
 
 ## 下界
 
@@ -313,7 +319,7 @@ src/prompts.ts    系统提示词与全部工具说明
 vendor/baritone-mf/  vendored 寻路/移动引擎（LGPL-3.0，保留 LICENSE/NOTICE 与构建产物）
 providers/        供应商配置（一个供应商一个 JSON）
 examples/         Bot 配置模板
-bots/<name>/      运行数据：配置、session.db、日志、截图、build/blueprints/ 蓝图、build/sessions/ 子模型会话
+bots/<name>/      运行数据：配置、session.db、日志、截图、build/blueprints/ 蓝图、build/sessions/ 子模型会话、build/library/ 可复用组件库
 tests/            测试（node --test 直接跑 TypeScript）
 docs/             参考与教程文档（入口见上方「文档索引」）
 ```

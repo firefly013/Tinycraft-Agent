@@ -17,7 +17,7 @@ test('docs/TOOLS.md 覆盖全部工具名', () => {
   }
 });
 
-test('docs/BUILDING.md 覆盖 8 个建筑工具及参数', () => {
+test('docs/BUILDING.md 覆盖 9 个建筑工具及参数', () => {
   const text = doc('BUILDING.md');
   const building = CATALOG.filter((tool) =>
     [
@@ -27,11 +27,12 @@ test('docs/BUILDING.md 覆盖 8 个建筑工具及参数', () => {
       'AcceptBuild',
       'CancelDesign',
       'ListBlueprints',
+      'MarkReusable',
       'BuildAt',
       'UndoBuild',
     ].includes(tool.name),
   );
-  assert.equal(building.length, 8);
+  assert.equal(building.length, 9);
   for (const tool of building) {
     assert.ok(text.includes(tool.name), `docs/BUILDING.md 缺少工具 ${tool.name}`);
     for (const param of Object.keys(tool.params ?? {})) {
@@ -39,6 +40,40 @@ test('docs/BUILDING.md 覆盖 8 个建筑工具及参数', () => {
       assert.ok(text.includes(param), `docs/BUILDING.md 缺少参数 ${tool.name}.${param}`);
     }
   }
+});
+
+test('docs/BUILDING.md 与 docs/TOOLS.md 同步可复用组件库、MarkReusable、ListBlueprints 与导入根', () => {
+  const building = doc('BUILDING.md');
+  const tools = doc('TOOLS.md');
+  for (const [label, text] of [
+    ['docs/BUILDING.md', building],
+    ['docs/TOOLS.md', tools],
+  ] as const) {
+    assert.match(text, /MarkReusable/, `${label} 应覆盖 MarkReusable`);
+    assert.match(text, /library/, `${label} 应说明可复用组件库目录`);
+    assert.match(text, /31/, `${label} 应写工具总数 31`);
+    assert.match(text, /9 个建筑工具/, `${label} 应写 9 个建筑工具`);
+  }
+  for (const token of [
+    'bots/<name>/build/library/',
+    '<blueprintId>.schem',
+    '<blueprintId>.json',
+    'query',
+    'tag',
+    'reusable',
+    '（没有匹配的蓝图）',
+    '已声明可复用并加入组件库：',
+    '已取消可复用并移出组件库：',
+    '--import-root',
+    '../../library/',
+    'pasteSchem',
+    '子模型 `finish`',
+  ]) {
+    assert.ok(building.includes(token), `docs/BUILDING.md 缺少 ${token}`);
+  }
+  assert.match(tools, /query/);
+  assert.match(tools, /tag/);
+  assert.match(tools, /reusable/);
 });
 
 test('docs/NETHER.md 覆盖三个下界脚本及参数', () => {
@@ -709,21 +744,29 @@ test('模型一律支持图片输入：非历史文档不残留非视觉路径�
     assert.doesNotMatch(text, deadVision, `${label} 不应残留非视觉模型的过时描述`);
   }
   const readmeText = readme('README.md');
+  assert.doesNotMatch(readmeText, /viewImage/, 'README 不应再出现单独的读图工具 viewImage');
   assert.match(
     readmeText,
-    /始终[^\n]{0,40}viewImage|viewImage[^\n]{0,40}始终/,
-    'README 应写明子模型始终可用 viewImage',
+    /build[^\n]{0,40}preview[^\n]{0,120}(?:自动附|附在工具结果|直接附)[^\n]{0,40}/,
+    'README 应写明 build / preview 产出图片自动直接附在工具结果里',
   );
+  assert.match(readmeText, /ReviewBuild[^\n]{0,80}(?:总是附带图片|直接看图)/, 'README 应写明 ReviewBuild 总是附带图片');
   const building = doc('BUILDING.md');
+  assert.doesNotMatch(building, /viewImage/, 'BUILDING 不应再出现单独的读图工具 viewImage');
   assert.match(
     building,
-    /始终[^\n]{0,80}viewImage|viewImage[^\n]{0,120}始终/,
-    'BUILDING 应写明子模型始终拥有 viewImage 工具',
+    /(?:所有建筑主模型与子模型都直接接收图片|视觉[^\n]{0,40}强制依赖)/,
+    'BUILDING 应写明建筑视觉是强制前提、主模型与子模型直接接收图片',
   );
   assert.match(
     building,
-    /ReviewBuild[\s\S]{0,200}(?:(?:附带|附加|附上)[^\n]{0,40}PNG|PNG[^\n]{0,40}(?:附带|附加|附上))/,
-    'BUILDING 应写明 ReviewBuild 无条件下附带 PNG',
+    /(?:build|preview)[\s\S]{0,160}(?:自动附在工具结果里|直接附在工具结果里)/,
+    'BUILDING 应写明 build / preview 图片直接附在工具结果里',
+  );
+  assert.match(
+    building,
+    /ReviewBuild[\s\S]{0,200}(?:(?:附带|附加|附上|收到|直接附带)[^\n]{0,60}PNG|PNG[^\n]{0,60}(?:附带|附加|附上))/,
+    'BUILDING 应写明 ReviewBuild 总是直接附带 PNG',
   );
   assert.match(
     building,
