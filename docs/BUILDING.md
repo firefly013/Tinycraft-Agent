@@ -53,10 +53,7 @@
 
 - `build.mcBuildDir` 或环境变量 `MC_BUILD_DIR`：`mc-build` 仓库根目录。环境变量优先。
 - `build.architect.provider` / `build.architect.model`：可单独为子模型指定供应商和模型；不写则沿用主模型的 `provider` / `model`。思考等级沿用主模型的 `thinking`（默认 `low`）。
-- 能看图（模型 `input` 包含 `image`）时：
-  - 主模型在 `ReviewBuild` 里会收到六视图和详细预览的 PNG；
-  - 子模型会多出 `viewImage` 工具，可以把工作区内的 PNG 读进上下文。
-    不能看图的模型走纯文本路径：主模型只拿到图片路径与 ASCII，子模型提示词会要求用 `--ascii` 判断。
+- 主模型在 `ReviewBuild` 里会收到六视图与详细预览的 PNG；子模型始终拥有 `viewImage` 工具，可把工作区内的 PNG 读进上下文。
 - 启用建筑时，主模型的系统提示词末尾会追加一条约束：`不要自己改脚本或蓝图；只有子模型修改。`
 
 ### 2.3 运行目录
@@ -276,7 +273,7 @@ bots/<name>/build/blueprints/<blueprintId>/
 | `readScript`     | 无                                                               | 读回 `script.js`；没有时返回 `（还没有 script.js）`                                              |
 | `runMcBuild`     | `args: string[]`（必填，非空）                                   | 直接透传调用 `mc-build`；只允许 `tutorial` / `build` / `preview` / `check` / `assets` 五个子命令 |
 | `listBlueprints` | `query?: string`                                                 | 列出已有蓝图（id、尺寸、格数、可复用标记、tags）；`query` 匹配 id/brief/tags，不筛掉不可复用蓝图 |
-| `viewImage`      | `path: string`（必填）                                           | 仅当子模型支持图片输入时存在；读取工作区内的 PNG 进上下文（完整读取，不截断/不设大小上限）       |
+| `viewImage`      | `path: string`（必填）                                           | 始终可用；读取工作区内的 PNG 进上下文（完整读取，不截断/不设大小上限）                           |
 | `finish`         | `summary: string`、`tags: string`、`reusable: boolean`（均必填） | 交卷：重新编译 `script.js` → `plan.schem` 并校验 SELFCHECK；通过才结束运行                       |
 
 `runMcBuild` 的路径守卫：`-o` / `--out` 的值必须解析到 `bots/<name>/build` 之内；其他不以 `-` 开头、含路径分隔符或带 `.js/.ts/.schem/.schematic/.png/.json/.txt` 扩展名的位置参数也必须在同一工作区内。越界直接返回错误文本，不启动子进程。
@@ -297,7 +294,7 @@ bots/<name>/build/blueprints/<blueprintId>/
 2. 读 SELFCHECK 的坐标簇（悬空、不连通、楼梯无支撑）；用 `preview --crop` 放大问题区域，用 `--persp` 看空间感，用 `--ruler` 看大场地，用 `--ascii` 拿文本侧影。
 3. 复杂构件先用 `assets` 扫已有蓝图/构件库，能 `pasteSchem` / `use` 就不重写。
 4. 小建筑尽量在 3~6 次 `build` 内收尾；大建筑可以多，但每次 `build` 要解决一个具体问题，不要无限打磨。
-5. 支持图片的模型额外获得 `viewImage` 工具，可把 PNG 读进上下文；不支持图片时系统提示词会要求用 `--ascii` 与事实栏判断。
+5. 子模型始终拥有 `viewImage` 工具，可把 PNG 读进上下文。
 
 ### 6.3 `mc-build` 命令行入口
 
@@ -334,7 +331,7 @@ node src/cli.mjs tutorial errors
 
 ## 7. 审稿包
 
-`ReviewBuild(sessionId[, preview])` 重新编译当前 `script.js`，返回一份完整文本报告，并在主模型支持图片输入时附带 PNG。文本结构：
+`ReviewBuild(sessionId[, preview])` 重新编译当前 `script.js`，返回一份完整文本报告并附带 PNG 图片。文本结构：
 
 ```text
 建筑审稿：<sessionId> revision <N> / <blueprintId>
@@ -366,7 +363,7 @@ ASCII 平面图：
 <每张图路径>
 ```
 
-- 图片清单来自编译结果 `selfcheck.images`；支持图片时把存在的 PNG 以 base64 图片块附加，详细预览的输出图片也附上。主模型不支持图片时仍列路径，不附图片块。
+- 图片清单来自编译结果 `selfcheck.images`；把存在的 PNG 以 base64 图片块附加，详细预览的输出图片也附上。
 - `check` 失败不会让审稿失败；报告里保留退出码和输出，供主模型判断。
 - 审稿不修改 `script.js`，但会**重新编译并覆盖**蓝图目录里的 `plan.schem`、自检 PNG/ASCII，传入 `preview` 时也会写入预览 PNG；要改脚本或设计只能 `SendToSubagent`。
 

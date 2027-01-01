@@ -315,57 +315,7 @@ test('摘要钩子：输出上限直接取模型 maxTokens，摘要请求含思�
   );
 });
 
-test('摘要钩子：模型不支持图片输入时含图片历史显式拒绝，不丢像素也不调用摘要模型', async () => {
-  const faux = fauxProvider({
-    models: [{ id: 'faux-text', contextWindow: 100_000, maxTokens: 2_000, input: ['text'] }],
-  });
-  const models = createModels();
-  models.setProvider(faux.provider);
-  let calls = 0;
-  const errors: string[] = [];
-  const compactions: unknown[] = [];
-  const hook = createCompactionSummaryHook({
-    models,
-    model: { provider: 'faux', modelId: 'faux-text' },
-    onError: (error) => errors.push(error.message),
-    onCompact: (observation) => compactions.push(observation),
-  });
-  const handlers = hook.handlers as {
-    beforeCompact: (compaction: unknown, api: unknown, context: unknown) => Promise<unknown>;
-  };
-  const compact = {
-    reason: 'auto' as const,
-    entries: [],
-    messages: [
-      {
-        role: 'user',
-        content: [
-          { type: 'text', text: '看图' },
-          { type: 'image', data: 'QUJD', mimeType: 'image/png' },
-        ],
-        timestamp: 1,
-      },
-    ] as Message[],
-    firstKept: 1,
-  };
-  const api = {
-    conversationId: 1,
-    models: {
-      getModel: () => models.getModel('faux', 'faux-text'),
-      completeSimple: async () => {
-        calls += 1;
-        return fauxAssistantMessage('不该调用');
-      },
-    },
-  };
-  assert.deepEqual(await handlers.beforeCompact(compact, api, {}), { kind: 'decline' });
-  assert.equal(calls, 0);
-  assert.deepEqual(compactions, []);
-  assert.equal(errors.length, 1);
-  assert.match(errors[0] ?? '', /不支持图片输入|图片/);
-});
-
-test('摘要钩子：图片块格式非法或 maxTokens<=0 时显式拒绝并报告', async () => {
+test('摘要钩子：损坏图片块或 maxTokens<=0 时显式拒绝并报告', async () => {
   const faux = fauxProvider({
     models: [
       { id: 'faux-bad-img', contextWindow: 100_000, maxTokens: 2_000 },

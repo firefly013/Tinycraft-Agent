@@ -1,7 +1,7 @@
 /** 架构师会话：工具、路径边界、持久化与交付材料。 */
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createModels } from '@earendil-works/pi-ai/models';
@@ -221,6 +221,76 @@ test('设计会话：不确定时先查 CLI 教程，并能完整拿到教程输
   assert.ok(result != null);
   assert.equal(promptSeen, true, '系统提示必须要求不确定时先查教程');
   assert.ok(seen.includes(tutorial));
+  rmSync(base, { recursive: true, force: true });
+});
+
+test('设计会话：viewImage 工具始终注册，可读取工作区图片并返回 image 输出块，系统提示不含非视觉回退', async () => {
+  const base = mkdtempSync(join(tmpdir(), 'tc-design-view-image-'));
+  const root = join(base, 'blueprints');
+  const blueprint = createBlueprint(root, '看图小塔', { mc: '1.21.4' });
+  const png = Buffer.from('tiny-png');
+  writeFileSync(join(blueprint.dir, 'tiny.png'), png);
+  const faux = fauxProvider();
+  const models = createModels();
+  models.setProvider(faux.provider);
+  let requestMessages = '';
+  let imagePart: { type?: string; data?: string; mimeType?: string } | undefined;
+  let textPart = '';
+
+  faux.setResponses([
+    fauxAssistantMessage([fauxToolCall('viewImage', { path: 'tiny.png' })], { stopReason: 'toolUse' }),
+    fauxAssistantMessage([fauxToolCall('finish', { summary: '完成', tags: '', reusable: false })], {
+      stopReason: 'toolUse',
+    }),
+  ]);
+
+  const session = createDesignSession({
+    models,
+    model: { provider: 'faux', modelId: faux.getModel().id },
+    blueprintsRoot: root,
+    workspaceRoot: base,
+    storagePath: join(base, 'session.db'),
+    sessionId: 'session-view-image',
+    mcBuild: fakeMcBuild(),
+    mc: () => '1.21.4',
+    hooks: [
+      hook(GenerationTask, {
+        beforeRequest: (request) => {
+          requestMessages = JSON.stringify(request.messages);
+          return undefined;
+        },
+      }),
+      hook(ToolTask, {
+        afterTool: (call, result) => {
+          if (call.name === 'viewImage') {
+            imagePart = result.output?.find((part) => part.type === 'image');
+            textPart =
+              result.output
+                ?.filter((part) => part.type === 'text')
+                .map((part) => part.text)
+                .join('') ?? '';
+          }
+          return undefined;
+        },
+      }),
+    ],
+  });
+  const result = await session.run({
+    sessionId: 'session-view-image',
+    blueprintDir: blueprint.dir,
+    blueprintId: blueprint.id,
+    brief: '看图检测',
+    message: '看图检测',
+    revision: 1,
+    signal: new AbortController().signal,
+  });
+  assert.ok(result != null);
+  assert.ok(requestMessages.includes('Minecraft 建筑架构师'), '系统提示应正常注入');
+  assert.equal(requestMessages.includes('不支持图片输入'), false, '系统提示不应再出现非视觉模型回退说明');
+  assert.equal(imagePart?.type, 'image');
+  assert.equal(imagePart?.mimeType, 'image/png');
+  assert.equal(imagePart?.data, png.toString('base64'));
+  assert.ok(textPart.includes('tiny.png'));
   rmSync(base, { recursive: true, force: true });
 });
 

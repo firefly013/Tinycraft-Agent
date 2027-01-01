@@ -5,8 +5,8 @@
  *   （见 resolveCompactionSettings 的公式与推导约束），窗口缺失/过小时显式报错，绝不静默
  *   回退到与窗口无关的固定值导致压缩失效或阈值越界。COMPACT=off 关闭，on/空保持开启。
  * - 摘要由项目侧钩子生成：文本源保留完整工具结果与思考文本（不应用底层 2000 字符裁剪）；
- *   模型支持图片输入时把历史中的原始图片块完整附进摘要请求、让摘要模型看到像素
- *   （摘要输出本身仍是文本摘要）；模型不支持图片输入时拒绝压缩并报错，不用占位文本替代像素。
+ *   模型均支持图片输入，历史中的原始图片块完整附进摘要请求、让摘要模型看到像素
+ *   （摘要输出本身仍是文本摘要）；非法/损坏图片块拒绝并报错，不用占位文本替代像素。
  * - 摘要输出上限由模型属性 maxTokens 直接给出，不按隐藏比例推导；maxTokens 非法时显式拒绝。
  * - 底层压缩钩子接口只能返回摘要或拒绝；抛错会被吞并回落到带截断的内置摘要器。
  *   因此摘要失败（出错、工具调用、空文本、撞输出上限）返回拒绝并记录错误，保持上下文原样。
@@ -318,15 +318,6 @@ export function createCompactionSummaryHook(options: CompactionSummaryOptions): 
           return { kind: 'decline' as const };
         }
         const source = buildCompactionSource(compaction.messages);
-        const supportsImages = Array.isArray(model.input) && model.input.includes('image');
-        if (source.images.length > 0 && !supportsImages) {
-          report(
-            new Error(
-              `压缩摘要失败：历史含 ${source.images.length} 个图片块，但模型 ${model.provider}/${model.id} 不支持图片输入；拒绝丢弃图片像素的压缩`,
-            ),
-          );
-          return { kind: 'decline' as const };
-        }
         const promptText = summaryPrompt(source.text, compaction.instructions);
         const userContent: Array<{ type: 'text'; text: string } | ImageContent> =
           source.images.length === 0

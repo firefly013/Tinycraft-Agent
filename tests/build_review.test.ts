@@ -37,7 +37,14 @@ function fixture() {
     nonAir: 80,
     paletteSize: 3,
     warnings: [] as string[],
-    selfcheck: { ok: true, errors: [], warnings: [], images, asciiPath: join(blueprint.dir, 'house.ascii.txt'), planPath: join(blueprint.dir, 'house.ascii-plan.txt') },
+    selfcheck: {
+      ok: true,
+      errors: [],
+      warnings: [],
+      images,
+      asciiPath: join(blueprint.dir, 'house.ascii.txt'),
+      planPath: join(blueprint.dir, 'house.ascii-plan.txt'),
+    },
   };
   const checkJson = { ok: true, invalidCount: 0, invalid: [], nonAir: 80 };
   const mcBuild: McBuild = {
@@ -61,7 +68,9 @@ function fixture() {
       },
       json: buildJson,
     }),
-    emit: async () => { throw new Error('not used'); },
+    emit: async () => {
+      throw new Error('not used');
+    },
   };
   return { base, blueprintsRoot, blueprint, mcBuild };
 }
@@ -75,7 +84,6 @@ test('主模型审稿：完整报告、ASCII、六视角图片', async () => {
     revision: 3,
     mcBuild: env.mcBuild,
     mc: () => '1.21.4',
-    vision: true,
   });
   assert.match(result.text, /session-review revision 3/);
   assert.match(result.text, /一座有门廊的小屋/);
@@ -107,27 +115,12 @@ test('主模型审稿：可追加任意 preview 参数并拿到细节图', async
     revision: 3,
     mcBuild,
     mc: () => '1.21.4',
-    vision: true,
     previewArgs: ['preview', 'plan.schem', '-o', 'detail.png', '--crop', '0,0,0,2,2,2', '--persp'],
   });
   assert.match(result.text, /OK preview detail\.png/);
   assert.equal(result.images?.length, 7);
-  rmSync(env.base, { recursive: true, force: true });
-});
-
-test('主模型无图片能力：仍返回完整 ASCII，不附加图片', async () => {
-  const env = fixture();
-  const result = await reviewBuild({
-    blueprintsRoot: env.blueprintsRoot,
-    blueprintId: env.blueprint.id,
-    sessionId: 'session-review',
-    revision: 3,
-    mcBuild: env.mcBuild,
-    mc: () => '1.21.4',
-    vision: false,
-  });
-  assert.match(result.text, /# silhouette/);
-  assert.deepEqual(result.images ?? [], []);
+  assert.equal(result.images?.[6].data, Buffer.from('detail-png').toString('base64'));
+  assert.equal(result.images?.[6].mimeType, 'image/png');
   rmSync(env.base, { recursive: true, force: true });
 });
 
@@ -143,7 +136,6 @@ test('主模型审稿：编译失败返回完整错误，不伪装成通过', as
       build: async () => ({ ok: false, code: 1, stdout: '', stderr: '完整错误：未知方块 END' }),
     },
     mc: () => '1.21.4',
-    vision: true,
   });
   assert.match(result.text, /审稿失败/);
   assert.match(result.text, /未知方块 END/);

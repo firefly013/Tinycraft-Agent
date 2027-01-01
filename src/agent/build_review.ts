@@ -16,8 +16,6 @@ export interface BuildReviewDeps {
   revision: number;
   mcBuild: McBuild;
   mc: () => string | null;
-  /** 主模型是否支持图片输入；false 时只返回文本与图片路径。 */
-  vision: boolean;
   /** 可选：完整 preview 参数数组，用于裁剪、透视、标尺、分组高亮等细节审查。 */
   previewArgs?: readonly string[];
 }
@@ -71,7 +69,8 @@ export async function reviewBuild(deps: BuildReviewDeps): Promise<ToolOutcome> {
       const arg = args[i];
       if (arg === '-o' || arg === '--out') {
         const value = args[++i];
-        if (value == null || !within(dir, value)) return { text: `审稿失败：预览输出路径越界：${value ?? '（缺路径）'}` };
+        if (value == null || !within(dir, value))
+          return { text: `审稿失败：预览输出路径越界：${value ?? '（缺路径）'}` };
         detailPath = resolve(dir, value);
       } else if (!arg.startsWith('-') && /[\\/]|\.(schem|png)$/i.test(arg) && !within(dir, arg)) {
         return { text: `审稿失败：预览输入路径越界：${arg}` };
@@ -110,14 +109,12 @@ export async function reviewBuild(deps: BuildReviewDeps): Promise<ToolOutcome> {
   ];
 
   const outputImages: { data: string; mimeType: string }[] = [];
-  if (deps.vision) {
-    for (const image of images) {
-      if (image.path == null || !existsSync(image.path)) continue;
-      outputImages.push({ data: readFileSync(image.path).toString('base64'), mimeType: 'image/png' });
-    }
-    if (detailPath != null && existsSync(detailPath)) {
-      outputImages.push({ data: readFileSync(detailPath).toString('base64'), mimeType: 'image/png' });
-    }
+  for (const image of images) {
+    if (image.path == null || !existsSync(image.path)) continue;
+    outputImages.push({ data: readFileSync(image.path).toString('base64'), mimeType: 'image/png' });
+  }
+  if (detailPath != null && existsSync(detailPath)) {
+    outputImages.push({ data: readFileSync(detailPath).toString('base64'), mimeType: 'image/png' });
   }
   return { text: lines.join('\n'), ...(outputImages.length === 0 ? {} : { images: outputImages }) };
 }

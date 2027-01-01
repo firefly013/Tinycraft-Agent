@@ -417,7 +417,6 @@ if (import.meta.main) {
     });
   }
 
-  const mainVision = models.getModel(providerId, modelId)?.input.includes('image') === true;
   const building: BuildingBridge | null =
     architecture == null || blueprintsRoot == null || sessionsRoot == null
       ? null
@@ -445,7 +444,6 @@ if (import.meta.main) {
               revision: session.revision,
               mcBuild: mcBuild!,
               mc: () => buildVersion,
-              vision: mainVision,
               ...(previewArgs == null ? {} : { previewArgs }),
             });
           },

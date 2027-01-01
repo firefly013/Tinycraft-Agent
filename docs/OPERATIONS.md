@@ -164,7 +164,7 @@ Token 预算细节：
 
 压缩阈值默认由当前模型 `contextWindow` 推导：reserve=`floor(W/8)`、keepRecent=`floor(3W/4)`、background=`floor(W/8)`；显式 `COMPACT_*_TOKENS` 逐项覆盖。窗口缺失/非法/过小（推导结果不为正或 keepRecent 不低于阻塞线）时显式报错；非法 `COMPACT`/`COMPACT_*_TOKENS` 经统一启动配置解析输出单行错误并以 exit 1 退出，不静默回退默认。
 
-压缩摘要由项目侧钩子生成：把历史消息（完整保留工具结果与思考文本，不做字符裁剪）交给当前模型摘要；模型支持图片输入时把历史图片块以完整 base64 原样附进摘要请求，模型不支持图片或图片块损坏（非空 mimeType/base64 缺失）时拒绝压缩并报错；摘要输出上限直接使用模型 `maxTokens`，`maxTokens<=0` 或非法时拒绝压缩并报错。摘要失败（出错、返回工具调用、空文本、撞输出上限等）只记录 `compact.error`，保持上下文原样，不翻请求日志页；只有摘要成功产出并真正发生压缩时才翻页并记 `compact.info`。摘要产生的用量也计入用量账本。图片进模型前的缩放配置在 `ali-token-plan-provider` 里显式声明为全尺寸（`inputLimits.images.resize` 的 `maxWidth`/`maxHeight`/`maxBytes` 均为 `Number.MAX_SAFE_INTEGER`），即客户端不缩小或重编码本仓库的图片；这是客户端配置，不代表上游端点没有尺寸/字节限制。
+压缩摘要由项目侧钩子生成：把历史消息（完整保留工具结果与思考文本，不做字符裁剪）交给当前模型摘要；历史图片块始终以完整 base64 原样附进摘要请求，图片块损坏（非空 mimeType/base64 缺失）时拒绝压缩并报错；摘要输出上限直接使用模型 `maxTokens`，`maxTokens<=0` 或非法时拒绝压缩并报错。摘要失败（出错、返回工具调用、空文本、撞输出上限等）只记录 `compact.error`，保持上下文原样，不翻请求日志页；只有摘要成功产出并真正发生压缩时才翻页并记 `compact.info`。摘要产生的用量也计入用量账本。图片进模型前的缩放配置在供应商定义（`ali-token-plan-provider` / `siliconflow-provider`）里显式声明为全尺寸（`inputLimits.images.resize` 的 `maxWidth`/`maxHeight`/`maxBytes` 均为 `Number.MAX_SAFE_INTEGER`），即客户端不缩小或重编码本仓库的图片；这是客户端配置，不代表上游端点没有尺寸/字节限制。
 
 ### 2.6 建筑与辅助脚本
 
@@ -218,7 +218,7 @@ state/
 - 视觉没有关闭开关，依赖与资产是强制项：`prismarine-viewer`、`three`（固定在 `0.158.0`，因为 `node-canvas-webgl`/`gl` 只提供 WebGL1）、`node-canvas-webgl`、`canvas`、`gl`，以及仓库自带的 `assets/prismarine-viewer/textures/1.16.4` 实体贴图。启动时会检查前三个依赖和实体贴图哨兵文件，缺失则退出。
 - 相机在角色**出生后**异步初始化：状态从 `loading` 变为 `on`（日志 `[vision] 相机就绪：<目录>`）或 `failed`（发三级 `system.error` 事件说明原因）。`/status` 的 `vision` 字段显示同一状态。
 - 世界版本必须是 `prismarine-viewer` 原生支持的版本（当前渲染器最高支持到其版本表内的版本，通常是 1.21.4）；否则相机初始化失败、视觉降级为纯文本并发出事件说明，不会给模型画错的图。
-- 每轮请求前先拍一张 JPEG（800×512，第一人称视角）再采世界快照，快照里的文件名、朝向和颜色统计都来自**同一帧**；图片作为 `image` 块附在请求末尾的用户消息里。拍不到（相机未就绪超过 10 秒、渲染失败）就只发文本。`ali-token-plan-provider` 显式把客户端图片 resize 上限设为安全整数全尺寸（不缩小/重编码，详见 2.5 节）。
+- 每轮请求前先拍一张 JPEG（800×512，第一人称视角）再采世界快照，快照里的文件名、朝向和颜色统计都来自**同一帧**；图片作为 `image` 块附在请求末尾的用户消息里。拍不到（相机未就绪超过 10 秒、渲染失败）就只发文本。供应商定义（`ali-token-plan-provider` / `siliconflow-provider`）显式把客户端图片 resize 上限设为安全整数全尺寸（不缩小/重编码，详见 2.5 节）。
 - 每帧在结构化记录（`LiveState.screenshot` 与帧记录）里固定包含朝向 `view: { yaw, pitch }` 和颜色统计 `color: { mean, p95, colouredFraction, grayscale }` 两个字段；读不到时值为 `null`（或内部坐标为 `null`），快照文本渲染不显示对应文字。`grayscale=true` 表示这一帧丢失颜色（认方块仍可用，但不要靠颜色判断材质）。
 - 截图文件位于 `bots/<name>/screenshots/`。
 

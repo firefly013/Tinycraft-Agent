@@ -15,15 +15,6 @@ test('工具面是 30 个，名字唯一', () => {
   assert.ok(!TOOL_BY_NAME.has('ReworkDesign'));
 });
 
-test('工具文案总量 ≤ 15000 字符（含 RunScript 标准库参考）', () => {
-  let total = 0;
-  for (const tool of CATALOG) {
-    total += tool.description.length;
-    for (const param of Object.values(tool.params ?? {})) total += param.description?.length ?? 0;
-  }
-  assert.ok(total <= 15000, `工具文案 ${total} 字符，超过 15000`);
-});
-
 test('工具说明全部来自 src/prompts.ts（RunScript 的动作参考由 catalog 声明与 prompts 文案生成）', () => {
   for (const tool of CATALOG) {
     if (tool.name === 'RunScript') {

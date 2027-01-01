@@ -4,6 +4,9 @@
  * **只允许免费模型 `Qwen/Qwen3.5-4B`**：账户里没钱，配错一个付费模型就是真扣钱，
  * 所以这里把模型白名单写死——不是免费那个就拒绝启动。
  *
+ * `Qwen/Qwen3.5-4B` 是原生多模态模型（支持图片输入）；这里只声明客户端图片输入模态与
+ * 不缩小/不重编码的图片上限配置，上游实际能力以服务端为准。
+ *
  * 环境变量：
  *   SILICONFLOW_API_KEY   必填（放 .env，别提交）
  *   SILICONFLOW_MODEL     默认 Qwen/Qwen3.5-4B；填别的会被拒绝
@@ -26,9 +29,7 @@ function num(name: string, fallback: number): number {
 /** 模型白名单：任何不在名单里的 id 都拒绝（防扣费）。 */
 export function assertFreeModel(modelId: string): void {
   if (modelId !== SILICONFLOW_FREE_MODEL) {
-    throw new Error(
-      `只用免费模型 ${SILICONFLOW_FREE_MODEL}（避免扣费），配置里是 ${modelId}：拒绝启动`,
-    );
+    throw new Error(`只用免费模型 ${SILICONFLOW_FREE_MODEL}（避免扣费），配置里是 ${modelId}：拒绝启动`);
   }
 }
 
@@ -59,7 +60,7 @@ export function siliconflowProvider() {
         api: 'openai-completions',
         provider: SILICONFLOW_PROVIDER_ID,
         baseUrl,
-        input: ['text'],
+        input: ['text', 'image'],
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
         // reasoning=true 才走 thinkingFormat 分支：thinkingLevel=off 时发 enable_thinking=false。
         reasoning: true,
@@ -73,6 +74,17 @@ export function siliconflowProvider() {
           supportsReasoningEffort: false,
           supportsUsageInStreaming: true,
           supportsStrictMode: false,
+        },
+        // 不在 pi-durable 工具层缩小或重编码图片：显式声明安全整数上限，避免未配置缩放参数时
+        // 回退到工具的 2000×2000 / 4.5MiB 默认值。这是客户端工具配置，不代表上游端点无尺寸/字节限制。
+        inputLimits: {
+          images: {
+            resize: {
+              maxWidth: Number.MAX_SAFE_INTEGER,
+              maxHeight: Number.MAX_SAFE_INTEGER,
+              maxBytes: Number.MAX_SAFE_INTEGER,
+            },
+          },
         },
       },
     ],

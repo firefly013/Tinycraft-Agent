@@ -9,7 +9,7 @@
  *   <root>/<id>/plan.schem     施工输入
  *   <root>/<id>/meta.json      身份与元数据
  *   <root>/<id>/*.png          六视图预览（由 mc-build 产出）
- *   <root>/<id>/ascii.txt      ASCII 侧影（给看不了图的调用方）
+ *   <root>/<id>/ascii.txt      ASCII 侧影（结构概览文本侧影，供模型作文本参考）
  */
 import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';

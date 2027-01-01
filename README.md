@@ -184,7 +184,7 @@ _上面这座 7×8×7、154 格的小屋，是子模型自己写脚本、编译�
 
 子模型直接驱动 mc-build 的 CLI：不确定参数或 API 时先用 `tutorial --list` / `tutorial <章节>` 查内置完整教程；
 `build --views` 挑视角、`preview --crop --persp --ruler` 放大审查、`check` 校验 palette、`assets` 扫构件库；
-模型支持图片输入时还会把 PNG 读进上下文。
+模型一律支持图片输入：主模型审稿会附带 PNG 图片，子模型始终可用 `viewImage` 把工作区内的 PNG 读进上下文。
 
 启用：克隆 [mc-build](https://github.com/firefly013/mc-build)，设 `MC_BUILD_DIR=/path/to/mc-build`
 （或写进 `bot.json` 的 `build.mcBuildDir`）。没配置时这 8 个工具不会出现在工具表里。

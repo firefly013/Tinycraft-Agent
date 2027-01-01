@@ -49,13 +49,12 @@ export interface DesignSessionDeps {
  * 子命令、finish 会重新校验 SELFCHECK 等）；mc-build 参数与 Builder API 也不写
  * 静态副本——tutorial 命令是活来源，抄一份只会漂移（2026-12-12 token 审计）。
  */
-function architectPrompt(vision: boolean): string {
+function architectPrompt(): string {
   return [
     '你是 Minecraft 建筑架构师。你的产物是一份能通过自检的蓝图，不是聊天。',
     '',
     '工作目录：当前蓝图目录。script.js 与 plan.schem 归你；其它产物（png / ascii）也写在这里。',
     '',
-    ...(vision ? [] : ['（本次模型不支持图片输入，用 --ascii 与事实栏判断。）', '']),
     '工作方式（重要）：',
     '0. 不确定命令参数、Builder API 或错误含义时，先查教程：tutorial --list / tutorial <章节>；不要靠猜。',
     '1. 先写脚本并 build。用 --views 只挑你要看的立面，别每次都渲全部。',
@@ -115,13 +114,12 @@ const ALLOWED_VERBS = new Set(['tutorial', 'build', 'preview', 'check', 'assets'
  * 建一个设计会话的执行体。
  *
  * 每次 `run` 都是一次独立的模型对话：打开同一 SQLite 会话 → 注册窄工具
- * （writeScript / readScript / runMcBuild / listBlueprints / [viewImage] / finish）
+ * （writeScript / readScript / runMcBuild / listBlueprints / viewImage / finish）
  * → 提交本轮 message → 等回合结束。只有 `finish` 成功且重新编译通过才产出交付；
  * 最后再用 emit 统计材料，形成 `BuildDelivery`。
  */
 export function createDesignSession(deps: DesignSessionDeps): DesignSession {
   const workspace = resolve(deps.workspaceRoot);
-  const vision = deps.models.getModel(deps.model.provider, deps.model.modelId)?.input.includes('image') === true;
   const debug = process.env.DESIGN_DEBUG === '1';
   const note = (text: string): void => {
     if (debug) console.error(`[architect] ${text}`);
@@ -212,37 +210,33 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
             return textResult(lines.join('\n'));
           },
         }),
-        ...(vision
-          ? [
-              defineTool({
-                name: 'viewImage',
-                description: '把生成的 PNG 读进上下文（只看工作区内的文件）。',
-                parameters: {
-                  type: 'object',
-                  properties: { path: { type: 'string' } },
-                  required: ['path'],
-                  additionalProperties: false,
-                },
-                execute: async (args: unknown) => {
-                  const { path } = args as { path: string };
-                  note(`viewImage ${path}`);
-                  const full = resolve(dir, path);
-                  if (!within(workspace, full)) return textResult(`路径越界：${path}`);
-                  try {
-                    const data = readFileSync(full);
-                    return {
-                      output: [
-                        { type: 'image' as const, data: data.toString('base64'), mimeType: 'image/png' },
-                        { type: 'text' as const, text: `${path}（${data.length} 字节）` },
-                      ],
-                    };
-                  } catch (error: unknown) {
-                    return textResult(`读不到图片：${error instanceof Error ? error.message : String(error)}`);
-                  }
-                },
-              }),
-            ]
-          : []),
+        defineTool({
+          name: 'viewImage',
+          description: '把生成的 PNG 读进上下文（只看工作区内的文件）。',
+          parameters: {
+            type: 'object',
+            properties: { path: { type: 'string' } },
+            required: ['path'],
+            additionalProperties: false,
+          },
+          execute: async (args: unknown) => {
+            const { path } = args as { path: string };
+            note(`viewImage ${path}`);
+            const full = resolve(dir, path);
+            if (!within(workspace, full)) return textResult(`路径越界：${path}`);
+            try {
+              const data = readFileSync(full);
+              return {
+                output: [
+                  { type: 'image' as const, data: data.toString('base64'), mimeType: 'image/png' },
+                  { type: 'text' as const, text: `${path}（${data.length} 字节）` },
+                ],
+              };
+            } catch (error: unknown) {
+              return textResult(`读不到图片：${error instanceof Error ? error.message : String(error)}`);
+            }
+          },
+        }),
         defineTool({
           name: 'finish',
           description: '交卷：内部会重新编译并校验 SELFCHECK，不通过就不算完成。',
@@ -303,7 +297,7 @@ export function createDesignSession(deps: DesignSessionDeps): DesignSession {
           model: deps.model,
           ...(deps.thinkingLevel == null ? {} : { thinkingLevel: deps.thinkingLevel }),
           storage,
-          systemPrompt: () => architectPrompt(vision),
+          systemPrompt: () => architectPrompt(),
           tools: fullTools,
           hooks: deps.hooks ?? [],
           compaction: deps.compaction ?? resolveCompactionSettings(modelInfo?.contextWindow),

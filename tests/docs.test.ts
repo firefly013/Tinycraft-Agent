@@ -696,3 +696,61 @@ test('当前行为文档同步：狩猎 timeout 不缓存与路线终点复核',
   assert.match(architecture, /无预检能力|配置构造失败/, 'ARCHITECTURE 应写明无预检能力/配置失败按作废');
   assert.match(architecture, /不冒充[^\n]{0,20}noPath/, 'ARCHITECTURE 应写明作废不冒充 noPath');
 });
+
+test('模型一律支持图片输入：非历史文档不残留非视觉路径，建筑与压缩写明始终支持', () => {
+  const deadVision =
+    /不支持图片|不能看图|看不了图|无图片能力|纯文本路径|仅当子模型支持图片输入|支持图片输入时|模型 `input` 包含 `image`/;
+  for (const [label, text] of [
+    ['README.md', readme('README.md')],
+    ['docs/BUILDING.md', doc('BUILDING.md')],
+    ['docs/OPERATIONS.md', doc('OPERATIONS.md')],
+    ['docs/CONVENTIONS.md', doc('CONVENTIONS.md')],
+  ] as const) {
+    assert.doesNotMatch(text, deadVision, `${label} 不应残留非视觉模型的过时描述`);
+  }
+  const readmeText = readme('README.md');
+  assert.match(
+    readmeText,
+    /始终[^\n]{0,40}viewImage|viewImage[^\n]{0,40}始终/,
+    'README 应写明子模型始终可用 viewImage',
+  );
+  const building = doc('BUILDING.md');
+  assert.match(
+    building,
+    /始终[^\n]{0,80}viewImage|viewImage[^\n]{0,120}始终/,
+    'BUILDING 应写明子模型始终拥有 viewImage 工具',
+  );
+  assert.match(
+    building,
+    /ReviewBuild[\s\S]{0,200}(?:(?:附带|附加|附上)[^\n]{0,40}PNG|PNG[^\n]{0,40}(?:附带|附加|附上))/,
+    'BUILDING 应写明 ReviewBuild 无条件下附带 PNG',
+  );
+  assert.match(
+    building,
+    /PNG[^\n]{0,80}base64[^\n]{0,40}图片块|base64[^\n]{0,40}图片块/,
+    'BUILDING 应写明审稿 PNG 以 base64 图片块附加',
+  );
+  const operations = doc('OPERATIONS.md');
+  for (const provider of ['ali-token-plan-provider', 'siliconflow-provider']) {
+    assert.match(
+      operations,
+      new RegExp(`${provider}[^\\n]{0,160}全尺寸|全尺寸[^\\n]{0,160}${provider}`),
+      `OPERATIONS 应写明 ${provider} 声明全尺寸图片`,
+    );
+  }
+  assert.match(
+    operations,
+    /历史图片块[^\n]{0,80}base64|base64[^\n]{0,80}历史图片块/,
+    'OPERATIONS 应写明摘要始终附带完整 base64 历史图片块',
+  );
+});
+
+test('模型工具文案总量不设上限的原则与文档同步', () => {
+  for (const [label, text] of [
+    ['AGENTS.md', readme('AGENTS.md')],
+    ['docs/CONVENTIONS.md', doc('CONVENTIONS.md')],
+  ] as const) {
+    assert.match(text, /工具文案[^\n]{0,40}(不设上限|不设总量上限)/, `${label} 应写明模型工具文案总量不设上限`);
+    assert.match(text, /工具文案[^\n]{0,60}(高质量|质量优先)/, `${label} 应写明工具文案以质量优先`);
+  }
+});
